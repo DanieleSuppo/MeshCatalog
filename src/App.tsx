@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as ipc from './api/tauriClient';
+import { invalidateViewerMeshes } from './api/viewerMeshCache';
 import { useCatalogRead, userMessage } from './api/useCatalogRead';
 import { CatalogGrid, EmptyCatalog } from './components/CatalogGrid';
 import { formatNumber, Icon, modelCountLabel } from './components/CatalogLabels';
@@ -50,6 +51,7 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
       }),
       ipc.listenIndexer('indexer://batch_updated', batch => {
         if (!alive) return;
+        invalidateViewerMeshes(batch.sourceId, new Set(batch.updatedModelIds));
         for (const id of batch.updatedModelIds) changedModels.add(id);
         if (batchTimer === undefined) batchTimer = window.setTimeout(() => {
           batchTimer = undefined; refresh(changedModels); changedModels = new Set();
@@ -107,10 +109,12 @@ export function App() {
     if (!selectedItem) return;
     const keyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && quickLook) { event.preventDefault(); setQuickLook(false); return; }
-      if (event.key !== ' ' || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      if (event.key !== ' ' || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.defaultPrevented) return;
       const target = event.target;
-      if (!(target instanceof window.Element) || !target.closest(quickLook ? 'dialog.quick-look' : 'main.catalog-main')) return;
-      const control = target.closest('button,a[href],input,textarea,select,summary,[role="button"],[contenteditable]:not([contenteditable="false"])');
+      if (!(target instanceof window.Element)) return;
+      const inScope = quickLook ? target.closest('dialog.quick-look') : target === document.body || target.closest('main.catalog-main, #inspector');
+      if (!inScope) return;
+      const control = target.closest('button,a[href],input,textarea,select,summary,[role="button"],[contenteditable]');
       // Space on the selected grid card is the one exception to native control activation.
       if (control && !control.matches('.grid-viewport .item-card[aria-pressed="true"]')) return;
       event.preventDefault();
@@ -173,7 +177,12 @@ export function App() {
   };
   const removeSource = async (id: number) => {
     setBusy(id); setActionError(null);
-    try { await ipc.remove_source(id); refresh(); } catch (e) { setActionError(userMessage(e)); } finally { setBusy(null); }
+    try {
+      await ipc.remove_source(id);
+      invalidateViewerMeshes(id);
+      select(s => s?.item.sourceId === id ? null : s);
+      refresh();
+    } catch (e) { setActionError(userMessage(e)); } finally { setBusy(null); }
   };
   const inspect = (modelId: number | null, itemId: number, item: FileCardDto | ModelCardDto) => {
     opener.current = document.activeElement as HTMLElement;
@@ -206,7 +215,7 @@ export function App() {
     </main>
     <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
       detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}
-      onClose={closeInspector} quickLook={quickLook} />
+      onClose={closeInspector} quickLook={quickLook} onQuickLook={() => setQuickLook(true)} />
     {quickLook && selectedItem && <QuickLookModal title={detail.value?.displayTitle ?? modelCard?.displayTitle ?? itemFile?.filename ?? 'QuickLook'}
       file={selectedFile} pieces={pieces} preview={detail.value?.heroThumbnail ?? modelCard?.heroThumbnail} error={detail.error}
       onSelect={selectPiece} onClose={() => setQuickLook(false)} />}

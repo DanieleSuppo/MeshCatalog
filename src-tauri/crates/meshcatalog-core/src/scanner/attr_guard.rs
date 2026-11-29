@@ -55,6 +55,7 @@ pub struct EntryMetadata {
     pub is_file: bool,
     pub size_bytes: u64,
     pub mtime_unix: Option<i64>,
+    pub mtime_subsec_nanos: Option<u32>,
 }
 
 pub trait EntryMetadataInspector {
@@ -67,6 +68,7 @@ impl EntryMetadataInspector for OsMetadataInspector {
     #[cfg(not(windows))]
     fn inspect(&self, path: &Path) -> io::Result<EntryMetadata> {
         let metadata = fs::symlink_metadata(path)?;
+        let modified = metadata.modified().ok();
         Ok(EntryMetadata {
             flags: RawWin32AttrFlags {
                 file_attributes: 0,
@@ -76,7 +78,11 @@ impl EntryMetadataInspector for OsMetadataInspector {
             is_dir: metadata.is_dir(),
             is_file: metadata.is_file(),
             size_bytes: metadata.len(),
-            mtime_unix: metadata.modified().ok().map(unix_seconds),
+            mtime_unix: modified.map(unix_seconds),
+            mtime_subsec_nanos: modified.map(|time| match time.duration_since(UNIX_EPOCH) {
+                Ok(elapsed) => elapsed.subsec_nanos(),
+                Err(error) => (1_000_000_000 - error.duration().subsec_nanos()) % 1_000_000_000,
+            }),
         })
     }
 
@@ -112,7 +118,7 @@ impl EntryMetadataInspector for OsMetadataInspector {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let (file_attributes, tag, size_bytes, mtime_unix) = if path.parent().is_none() {
+        let (file_attributes, tag, size_bytes, ticks) = if path.parent().is_none() {
             // FindFirstFileW cannot query a volume root with a trailing backslash.
             // Without a tag, a reparse root fails closed like any unknown reparse point.
             let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
@@ -135,8 +141,7 @@ impl EntryMetadataInspector for OsMetadataInspector {
             let written = data.ftLastWriteTime;
             let ticks =
                 (u64::from(written.dwHighDateTime) << 32) | u64::from(written.dwLowDateTime);
-            let mtime = (ticks != 0).then(|| (ticks / 10_000_000) as i64 - 11_644_473_600);
-            (attrs, tag, size, mtime)
+            (attrs, tag, size, (ticks != 0).then_some(ticks))
         };
         let is_dir = file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         Ok(EntryMetadata {
@@ -148,7 +153,8 @@ impl EntryMetadataInspector for OsMetadataInspector {
             is_dir,
             is_file: !is_dir,
             size_bytes,
-            mtime_unix,
+            mtime_unix: ticks.map(|ticks| (ticks / 10_000_000) as i64 - 11_644_473_600),
+            mtime_subsec_nanos: ticks.map(|ticks| (ticks % 10_000_000) as u32 * 100),
         })
     }
 }
@@ -218,16 +224,26 @@ pub(crate) fn open_resident_with_status(
     expected_mtime: Option<i64>,
     inspector: &impl EntryMetadataInspector,
 ) -> Result<fs::File, CheckedReadError> {
+    check_resident_metadata(path, expected_size, expected_mtime, inspector)?;
+    Ok(fs::File::open(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => IpcError::FileNotFound,
+        _ => IpcError::CorruptMeshOrAsset,
+    })?)
+}
+
+pub(crate) fn check_resident_metadata(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_mtime: Option<i64>,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<EntryMetadata, CheckedReadError> {
     let current = inspect_resident_file(path, inspector)?;
     if expected_size.is_some_and(|size| current.size_bytes != size)
         || expected_mtime.is_some_and(|mtime| current.mtime_unix != Some(mtime))
     {
         return Err(CheckedReadError::StaleMetadata);
     }
-    Ok(fs::File::open(path).map_err(|err| match err.kind() {
-        io::ErrorKind::NotFound => IpcError::FileNotFound,
-        _ => IpcError::CorruptMeshOrAsset,
-    })?)
+    Ok(current)
 }
 
 fn inspect_resident_file(

@@ -129,7 +129,7 @@ fn phase_three_skips_large_missing_adapter_and_nonresident_assets_without_retry(
 fn headless_renderer_returns_four_rgba_views() {
     use meshcatalog_core::{
         mesh::parse_mesh,
-        thumbs::renderer::{MeshThumbnailRenderer, WgpuThumbnailRenderer},
+        thumbs::renderer::{MeshThumbnailRenderer, ThumbnailAxes, WgpuThumbnailRenderer},
     };
     let mesh = parse_mesh(
         "obj",
@@ -137,9 +137,19 @@ fn headless_renderer_returns_four_rgba_views() {
         4,
     )
     .unwrap();
-    let bytes = WgpuThumbnailRenderer::default()
-        .render_four_angles(&mesh)
+    let gpu = WgpuThumbnailRenderer::default();
+    let bytes = gpu
+        .render_four_angles_with_axes(&mesh, ThumbnailAxes::ZUp)
         .unwrap();
+    let rotated = parse_mesh(
+        "obj",
+        b"v 0 0 0\nv 2 0 0\nv 0 0 -2\nv 0 3 0\nf 1 2 3\nf 1 4 2\nf 1 3 4\nf 2 4 3\n",
+        4,
+    )
+    .unwrap();
+    assert_eq!(bytes, gpu.render_four_angles(&rotated).unwrap());
+    assert_ne!(bytes, gpu.render_four_angles(&mesh).unwrap());
+    assert_eq!(mesh.bbox_mm(), [2., 2., 3.]);
     assert_eq!(bytes.len(), 1024 * 256 * 4);
     for frame in 0..4 {
         assert!((0..256)
@@ -199,6 +209,24 @@ fn uncovered_pack_falls_back_before_secondary_meshes_and_move_reuses_render() {
     assert!(positions("a-broken.obj") < positions("b-hero.obj"));
     assert!(positions("b-hero.obj") < positions("c-small.obj"));
     assert!(positions("single.obj") < positions("c-small.obj"));
+    let geometry: Vec<_> = events
+        .progress
+        .iter()
+        .filter(|e| e.pass == IndexerPass::Geometry)
+        .collect();
+    assert_eq!(geometry.len(), 8);
+    for (i, pair) in geometry.as_chunks::<2>().0.iter().enumerate() {
+        assert_eq!(pair[0].current_item, pair[1].current_item);
+        assert_eq!(
+            (pair[0].processed, pair[1].processed),
+            (i as u64, i as u64 + 1)
+        );
+    }
+    assert!(events
+        .progress
+        .iter()
+        .filter(|e| e.pass != IndexerPass::Geometry)
+        .all(|e| e.phase_label.contains("/3")));
     assert_eq!(renderer.0.load(Ordering::SeqCst), 3);
     let id = || {
         fixture
@@ -345,8 +373,8 @@ fn complete_graphics_scan_indexes_meshes_and_resumes_only_pending_rows() {
             .progress
             .iter()
             .filter(|event| event.pass == IndexerPass::Geometry && !event.current_item.is_empty())
-            .map(|event| event.current_item.as_str())
+            .map(|event| (event.current_item.as_str(), event.processed))
             .collect::<Vec<_>>(),
-        ["small.obj"]
+        [("small.obj", 0), ("small.obj", 1)]
     );
 }

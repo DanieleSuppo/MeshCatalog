@@ -3,7 +3,10 @@ use std::io::Cursor;
 use image::{ImageFormat, ImageReader};
 use serde_json::json;
 
-use super::{is_mesh_ext, parse_mesh, MeshError, AUTOMATIC_TRIANGLE_LIMIT, MAX_VIEWER_TRIANGLES};
+use super::{
+    is_mesh_ext, is_sliced_3mf_name, parse_mesh, MeshError, AUTOMATIC_TRIANGLE_LIMIT,
+    MAX_VIEWER_TRIANGLES,
+};
 use crate::{
     db::{assets::CatalogAsset, Database},
     error::IpcError,
@@ -25,6 +28,18 @@ fn resident_asset(db: &Database, id: i64) -> Result<CatalogAsset, IpcError> {
     Ok(file)
 }
 
+/// Checks live metadata without opening the asset. A resident asset without a reliable
+/// live timestamp can be read by the guarded loader, but cannot be cached.
+pub fn validate_viewer_cache(
+    db: &Database,
+    id: i64,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<Option<String>, IpcError> {
+    let file = resident_asset(db, id)?;
+    let root = db.local_source_root(file.source_id)?;
+    file.viewer_cache_stamp(&root, inspector)
+}
+
 pub fn load_resident_mesh_msh1(
     db: &Database,
     id: i64,
@@ -34,6 +49,11 @@ pub fn load_resident_mesh_msh1(
 ) -> Result<Vec<u8>, IpcError> {
     let file = resident_asset(db, id)?;
     if !is_mesh_ext(&file.ext) {
+        return Err(IpcError::UnsupportedViewerFormat);
+    }
+    if is_sliced_3mf_name(&file.ext, &file.filename) {
+        let root = db.local_source_root(file.source_id)?;
+        file.check_container(&root, inspector)?;
         return Err(IpcError::UnsupportedViewerFormat);
     }
     if file.size > MAX_MESH_BYTES {

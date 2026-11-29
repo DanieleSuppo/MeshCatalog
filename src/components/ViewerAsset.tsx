@@ -1,9 +1,10 @@
 import { Component, lazy, Suspense, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
-import { load_image_for_viewer, load_mesh_bytes_for_viewer, parseViewerMesh } from '../api/tauriClient';
+import { load_image_for_viewer } from '../api/tauriClient';
+import { loadViewerMesh, viewerFileKey, type MeshConfirmation } from '../api/viewerMeshCache';
 import { userMessage } from '../api/useCatalogRead';
 import type { FileCardDto, GeometryMetricsDto, IpcError, ThumbnailDto, ViewerMeshData } from '../types/catalog';
-import { formatNumber } from './CatalogLabels';
+import { formatBytes, formatNumber } from './CatalogLabels';
 import { ThumbnailPreview } from './ThumbnailPreview';
 
 const ThreeViewport = lazy(() => import('./ThreeViewport'));
@@ -33,6 +34,15 @@ class ViewportBoundary extends Component<{ children: ReactNode }, { failed: bool
 
 interface AssetProps { file: FileCardDto; preview?: ThumbnailDto | null }
 
+function ViewerLoading({ file, preview, label }: AssetProps & { label: string }) {
+  return <div className="viewer-loading" role="status">
+    <ThumbnailPreview thumb={preview} />
+    <div className="viewer-loading-label"><span className="viewer-spinner" aria-hidden="true" />
+      <span>{label}</span><small>{formatBytes(file.sizeBytes)}</small>
+    </div>
+  </div>;
+}
+
 function ViewerError({ error, preview }: { error: unknown; preview?: ThumbnailDto | null }) {
   const problem = error as Partial<IpcError> | null;
   return <>
@@ -42,20 +52,22 @@ function ViewerError({ error, preview }: { error: unknown; preview?: ThumbnailDt
 }
 
 function MeshViewer({ file, preview }: AssetProps) {
-  const [confirmLarge, setConfirmed] = useState(false);
+  const [confirmation, setConfirmation] = useState<MeshConfirmation>();
   const [result, setResult] = useState<{ mesh: ViewerMeshData } | { error: unknown }>();
   useEffect(() => {
     let current = true;
-    load_mesh_bytes_for_viewer(file.id, false, confirmLarge)
-      .then(bytes => { if (current) setResult({ mesh: parseViewerMesh(bytes) }); })
+    setResult(undefined);
+    loadViewerMesh(file, confirmation)
+      .then(mesh => { if (current) setResult({ mesh }); })
       .catch(error => { if (current) setResult({ error }); });
     return () => { current = false; };
-  }, [file.id, confirmLarge]);
+    // The parent keys this component by content identity, not by detail response object.
+  }, [confirmation]);
 
-  if (!result) return <p role="status" className="muted">Caricamento geometria…</p>;
+  if (!result) return <ViewerLoading file={file} preview={preview} label="Caricamento geometria…" />;
   if ('error' in result) {
-    const problem = result.error as Partial<IpcError> | null;
-    if (problem?.code === 'CONFIRMATION_REQUIRED' && !confirmLarge) {
+    const problem = result.error as MeshConfirmation | null;
+    if (problem?.code === 'CONFIRMATION_REQUIRED') {
       let size = file.sizeBytes;
       let triangles: number | undefined;
       try {
@@ -65,15 +77,15 @@ function MeshViewer({ file, preview }: AssetProps) {
       } catch { /* Keep the catalog size if details are unavailable. */ }
       return <section className="notice" role="alert">
         <p>File pesante ({formatNumber(size / 1048576)} MiB{triangles === undefined ? '' : ` · ${formatNumber(triangles)} triangoli`}).</p>
-        <button type="button" onClick={() => { setResult(undefined); setConfirmed(true); }}>Carica comunque</button>
+        <button type="button" onClick={() => { setResult(undefined); setConfirmation(problem); }}>Carica comunque</button>
       </section>;
     }
     return <ViewerError error={result.error} preview={preview} />;
   }
   return <>
     {!file.geometry && <Metrics value={result.mesh} />}
-    <ViewportBoundary><Suspense fallback={<p role="status" className="muted">Apertura vista 3D…</p>}>
-      <ThreeViewport mesh={result.mesh} />
+    <ViewportBoundary><Suspense fallback={<ViewerLoading file={file} preview={preview} label="Apertura vista 3D…" />}>
+      <ThreeViewport mesh={result.mesh} defaultZUp={file.ext === 'stl' || file.ext === '3mf' || file.ext === 'ply'} />
     </Suspense></ViewportBoundary>
   </>;
 }
@@ -89,7 +101,7 @@ function imageUrl(bytes: ArrayBuffer, type: string) {
 }
 
 function ImageViewer({ file, preview }: AssetProps) {
-  const [failed, setFailed] = useState(false);
+  const [imageState, setImageState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [result, setResult] = useState<{ src: string } | { error: unknown }>();
   useEffect(() => {
     let current = true;
@@ -98,16 +110,19 @@ function ImageViewer({ file, preview }: AssetProps) {
     }).catch(error => { if (current) setResult({ error }); });
     return () => { current = false; };
   }, [file.id, file.ext]);
-  if (!result) return <p role="status" className="muted">Caricamento immagine…</p>;
-  if ('error' in result) return <ViewerError error={result.error} preview={preview} />;
-  return failed ? <p className="notice" role="alert">Anteprima non disponibile.</p>
-    : <img className="viewer-image" src={result.src} alt={file.filename} onError={() => setFailed(true)} />;
+  if (result && 'error' in result) return <ViewerError error={result.error} preview={preview} />;
+  if (imageState === 'failed') return <p className="notice" role="alert">Anteprima non disponibile.</p>;
+  return <>
+    {imageState === 'loading' && <ViewerLoading file={file} preview={preview} label="Caricamento immagine…" />}
+    {result && <img className="viewer-image" hidden={imageState !== 'ready'} src={result.src} alt={file.filename}
+      onLoad={() => setImageState('ready')} onError={() => setImageState('failed')} />}
+  </>;
 }
 
 export function ViewerAsset({ file, preview }: AssetProps) {
   const thumb = preview ?? file.thumbnail;
   if (isOnlineOnly(file)) return <><ThumbnailPreview thumb={thumb} /><p className="notice">File Online-Only: nessun download avviato.</p></>;
-  if (isImage(file)) return <ImageViewer key={file.id} file={file} preview={thumb} />;
-  if (isMesh(file)) return <MeshViewer key={file.id} file={file} preview={thumb} />;
+  if (isImage(file)) return <ImageViewer key={viewerFileKey(file)} file={file} preview={thumb} />;
+  if (isMesh(file)) return <MeshViewer key={viewerFileKey(file)} file={file} preview={thumb} />;
   return <p className="muted">Nessuna anteprima disponibile per questo formato.</p>;
 }

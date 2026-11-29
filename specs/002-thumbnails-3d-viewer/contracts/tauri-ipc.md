@@ -100,7 +100,8 @@ export interface ScanStatusDto {
 | `resume_index_scan` | `sourceId?: number` | `void` | Riprende l'esecuzione del worker sospeso (`isPaused = false`). |
 | `cancel_index_scan` | `sourceId?: number` | `void` | M1 esteso: sveglia immediatamente eventuali worker sospesi su `PauseGate`, annulla le code residue e termina al confine della transazione/unità corrente (lo stesso risveglio vale per `remove_source` prima dell'attesa su `released`). |
 | `start_index_scan` | `sourceId?: number` | `void` | M1 esteso: esegue in background Passata 1 $\rightarrow$ Passata 2 (hash + ZIP + anteprime + `.lyt`) $\rightarrow$ Passata 3 (Fase 3A copertine/singoli + Fase 3B dettagli pack). |
-| `load_mesh_bytes_for_viewer` | `fileId: number, allowRemoteFetch?: boolean, confirmLarge?: boolean` | `ArrayBuffer` (`tauri::ipc::Response`) | Carica in RAM una mesh 3D residente (`local_resident` o `zip_entry` tramite `attr_guard::open_resident_checked`, senza scrivere file su disco utente). In M2 `allowRemoteFetch` è ignorato/rifiutato per i file non residenti: blocca sempre `cloud_placeholder`/`dropbox_remote` con `CLOUD_PLACEHOLDER_BLOCKED` (`0` byte scaricati); blocca `> 500 MB` con `MESH_TOO_LARGE_BLOCKED`; richiede `confirmLarge: true` tramite `CONFIRMATION_REQUIRED` se `100–500 MB` o `> 3M` triangoli; restituisce payload binario `MSH1` per Three.js. |
+| `validate_viewer_cache` | `fileId: number` | `string` (timbro opaco `blake3`) oppure `null` | Verifica residenza, dimensione e `mtime` atteso (se noto) senza aprire i byte. Il timbro lega identità catalogo, contenitore ZIP e dimensione/`mtime` live, inclusi nanosecondi. Un `mtime` catalogo nullo non impedisce il timbro se il `mtime` live è disponibile. `null` indica guardia riuscita ma nessun `mtime` live completo; autorizza solo un nuovo caricamento con guardia, senza riuso né inserimento in cache. I segnaposto e i metadati obsoleti restano errori, non `null`. |
+| `load_mesh_bytes_for_viewer` | `fileId: number, allowRemoteFetch?: boolean, confirmLarge?: boolean` | `ArrayBuffer` (`tauri::ipc::Response`) | Carica in RAM una mesh 3D residente (`local_resident` o `zip_entry` tramite `attr_guard::open_resident_checked`, senza scrivere file su disco utente). In M2 `allowRemoteFetch` è ignorato/rifiutato per i file non residenti: blocca sempre `cloud_placeholder`/`dropbox_remote` con `CLOUD_PLACEHOLDER_BLOCKED` (`0` byte scaricati); blocca `> 500 MB` con `MESH_TOO_LARGE_BLOCKED`; rifiuta i job affettati `*.gcode.3mf` con `UNSUPPORTED_VIEWER_FORMAT` dopo sola guardia metadati (nessun byte letto); richiede `confirmLarge: true` tramite `CONFIRMATION_REQUIRED` se `100–500 MB` o `> 3M` triangoli; restituisce payload binario `MSH1` per Three.js. |
 | `load_image_for_viewer` | `fileId: number` | `ArrayBuffer` (`tauri::ipc::Response`) | Carica in RAM i byte di un'immagine residente (`local_resident` o `zip_entry`, max `50 MB`) per QuickLook 2D ad alta risoluzione (anche per immagini `model_id = NULL`). Blocca `cloud_placeholder` con `CLOUD_PLACEHOLDER_BLOCKED`. |
 
 ---
@@ -118,7 +119,7 @@ Restituito direttamente come `tauri::ipc::Response` (`ArrayBuffer` raw in JS, ze
 | `16..20` | `bboxYMm` | `f32` LE | Dimensione reale `Y` in millimetri |
 | `20..24` | `bboxZMm` | `f32` LE | Dimensione reale `Z` in millimetri |
 | `24..28` | `vertexCount` | `u32` LE | Numero vertici (`triangleCount * 3`) |
-| `28..28+12*V` | `positions` | `[f32; V*3]` LE | Coordinate triangoli in `mm` negli assi nativi della mesh centrate esattamente sul centro geometrico del bounding box (`(0, 0, 0)`), così che `ThreeViewport` posizioni la griglia del piano di stampa sotto il modello a `y = -bboxYMm / 2` |
+| `28..28+12*V` | `positions` | `[f32; V*3]` LE | Coordinate triangoli in `mm` negli assi nativi della mesh centrate esattamente sul centro geometrico del bounding box (`(0, 0, 0)`). Gli assi nativi sono preservati (`Z-up` per `.stl`/`.3mf`/`.ply`, `Y-up` altrimenti); `ThreeViewport` ruota solo la visualizzazione (toggle Asse Z↑, default per `.stl`/`.3mf`/`.ply`) e pone la griglia a `y = -bboxYMm / 2` (o `-bboxZMm / 2` con Z↑ attivo) |
 | `28+12*V..28+24*V` | `normals` | `[f32; V*3]` LE | Normali per vertice (calcolate da faccia se assenti nel formato sorgente) |
 
 ---
@@ -150,6 +151,13 @@ export type IpcErrorCode =
 - **`CONFIRMATION_REQUIRED`:** Includere nel payload serializzato `IpcError` un campo opzionale `details?: string` (JSON o testo strutturato, es. `{"sizeBytes":142000000,"triangleCount":4200000,"reason":"high_triangle_count"}`) così la UI mostra il dialogo *"File pesante (X MB / Y triangoli) — Carica comunque"* prima di invocare nuovamente con `confirmLarge: true`.
 
 ---
+
+### 2.3 Cache mesh frontend (`src/api/viewerMeshCache.ts`, non IPC)
+
+- LRU limitata: max 6 mesh trattenute + tetto 256 MiB sui byte `MSH1` effettivi (entrambe le viste `Float32Array` contano una sola volta l'allocazione); singole entry oltre il tetto non vengono trattenute. Ogni riuso richiede un timbro live non nullo uguale a quello salvato. Un nuovo caricamento controlla il timbro prima e dopo il trasferimento e scarta il payload se il controllo cambia o fallisce.
+- `viewerFileKey` usa ID, sorgente, stato di residenza, archivio padre, URI, percorso, nome, estensione, dimensione e `mtime` di catalogo. Un aggiornamento delle sole metriche o anteprime non rimonta il viewer né resetta la camera.
+- Coalescenza: caricamenti concorrenti con la stessa identità e lo stesso timbro non nullo condividono un solo `fill`; cambio revisione o invalidazione revocano il `fill` pendente (`Il file è cambiato`). Il consenso `CONFIRMATION_REQUIRED` non autorizza una revisione diversa né un chiamante concorrente non confermato. Senza timbro, il consenso vale per un solo nuovo caricamento con guardia dello stesso asset di catalogo, senza riuso cache.
+- Invalidazione: `invalidateViewerMeshes(sourceId, modelIds?)` su ogni `indexer://batch_updated` (rispetta `sourceId`/`modelId`, `modelId = null` incluso); i guard falliti (`CLOUD_PLACEHOLDER_BLOCKED`, `FILE_NOT_FOUND`, `CORRUPT_MESH_OR_ASSET`) sfrattano la mesh calda senza leggere byte; i file con `storageState` cloud noto non usano mai IPC.
 
 ## 5. Eventi Asincroni Backend $\rightarrow$ Frontend (`listen`)
 

@@ -118,13 +118,59 @@ fn three_mf_reads_cross_part_components_and_applies_build_transforms() {
 }
 
 #[test]
+fn three_mf_counts_triangles_in_uninstantiated_parts_before_expansion() {
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    zip.start_file("3D/3dmodel.model", SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"<model/>").unwrap();
+    for part in ["a", "b"] {
+        zip.start_file(
+            format!("3D/Objects/{part}.model"),
+            SimpleFileOptions::default(),
+        )
+        .unwrap();
+        zip.write_all(
+            br#"<model><object id="1"><triangle v1="0" v2="1" v3="2"/></object></model>"#,
+        )
+        .unwrap();
+    }
+    let archive = zip.finish().unwrap().into_inner();
+    assert!(matches!(
+        parse_mesh("3mf", &archive, 1),
+        Err(MeshError::TriangleLimit(2))
+    ));
+}
+
+#[test]
 fn heterogeneous_resident_corpus_gets_thumbnails_and_rich_mesh_wins_pack_hero() {
     use meshcatalog_core::{
+        mesh::NormalizedMesh,
         pipeline::{run_graphics_scan, GraphicsPasses, PauseGate},
         scanner::attr_guard::OsMetadataInspector,
-        thumbs::{initialize_cache, renderer::MockThumbnailRenderer},
+        thumbs::{
+            initialize_cache,
+            renderer::{MeshThumbnailRenderer, MockThumbnailRenderer, RenderError, ThumbnailAxes},
+        },
     };
+    use std::sync::Mutex;
     use tokio_util::sync::CancellationToken;
+    #[derive(Default)]
+    struct AxesRecorder(Mutex<Vec<ThumbnailAxes>>);
+    impl MeshThumbnailRenderer for AxesRecorder {
+        fn render_four_angles(&self, mesh: &NormalizedMesh) -> Result<Vec<u8>, RenderError> {
+            MockThumbnailRenderer.render_four_angles(mesh)
+        }
+
+        fn render_four_angles_with_axes(
+            &self,
+            mesh: &NormalizedMesh,
+            axes: ThumbnailAxes,
+        ) -> Result<Vec<u8>, RenderError> {
+            self.0.lock().unwrap().push(axes);
+            self.render_four_angles(mesh)
+        }
+    }
+    let renderer = AxesRecorder::default();
     let f = common::Fixture::new();
     let cache = initialize_cache(&f.root.with_file_name("app")).unwrap();
     let ply = format!("ply\nformat ascii 1.0\n{PLY_BODY}0 0 0\n2 0 0\n0 4 0\n3 0 1 2\n");
@@ -151,11 +197,20 @@ fn heterogeneous_resident_corpus_gets_thumbnails_and_rich_mesh_wins_pack_hero() 
         &mut common::Events::default(),
         GraphicsPasses {
             cache: &cache,
-            renderer: &MockThumbnailRenderer,
+            renderer: &renderer,
             gate: &PauseGate::default(),
         },
     )
     .unwrap();
+    let orientations = renderer.0.into_inner().unwrap();
+    assert_eq!(orientations.len(), 7);
+    assert_eq!(
+        orientations
+            .iter()
+            .filter(|&&axes| axes == ThumbnailAxes::ZUp)
+            .count(),
+        3
+    );
     f.db.with_reader(|db| {
         let (covered,total): (i64,i64) = db.query_row("SELECT count(thumb_id), count(*) FROM files", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(total, 7);

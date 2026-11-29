@@ -52,6 +52,7 @@ pub fn run() {
             commands::get_folder_tree,
             commands::search_catalog,
             commands::get_model_detail,
+            commands::validate_viewer_cache,
             commands::load_mesh_bytes_for_viewer,
             commands::load_image_for_viewer,
         ])

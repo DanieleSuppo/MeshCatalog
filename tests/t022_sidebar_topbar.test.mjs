@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
-import { createServer } from 'vite';
+import { createSsrTestServer } from './fixtures/viteSsr.mjs';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 let server;
@@ -10,7 +10,7 @@ let TopCommandBar;
 let sourceErrorMessage;
 
 before(async () => {
-  server = await createServer({ server: { middlewareMode: true, ws: false }, appType: 'custom' });
+  server = await createSsrTestServer();
   ({ SourceSidebar, sourceErrorMessage } = await server.ssrLoadModule('/src/components/SourceSidebar.tsx'));
   ({ TopCommandBar } = await server.ssrLoadModule('/src/components/TopCommandBar.tsx'));
 });

@@ -16,8 +16,31 @@ pub enum RenderError {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThumbnailAxes {
+    YUp,
+    ZUp,
+}
+
+impl ThumbnailAxes {
+    pub(crate) fn for_extension(ext: &str) -> Self {
+        match ext {
+            "stl" | "3mf" | "ply" => Self::ZUp,
+            _ => Self::YUp,
+        }
+    }
+}
+
 pub trait MeshThumbnailRenderer: Send + Sync {
     fn render_four_angles(&self, mesh: &NormalizedMesh) -> Result<Vec<u8>, RenderError>;
+
+    fn render_four_angles_with_axes(
+        &self,
+        mesh: &NormalizedMesh,
+        _: ThumbnailAxes,
+    ) -> Result<Vec<u8>, RenderError> {
+        self.render_four_angles(mesh)
+    }
 }
 
 /// Deterministic renderer for pipeline tests, independent of the host GPU.
@@ -38,15 +61,26 @@ pub struct WgpuThumbnailRenderer {
 }
 impl MeshThumbnailRenderer for WgpuThumbnailRenderer {
     fn render_four_angles(&self, mesh: &NormalizedMesh) -> Result<Vec<u8>, RenderError> {
+        self.render_four_angles_with_axes(mesh, ThumbnailAxes::YUp)
+    }
+
+    fn render_four_angles_with_axes(
+        &self,
+        mesh: &NormalizedMesh,
+        axes: ThumbnailAxes,
+    ) -> Result<Vec<u8>, RenderError> {
         let gpu = self
             .gpu
             .get_or_init(|| pollster::block_on(Gpu::new()).map(Mutex::new))
             .as_ref()
             .map_err(|e| *e)?;
-        gpu.lock().map_err(|_| RenderError::Failed)?.render(mesh)
+        gpu.lock()
+            .map_err(|_| RenderError::Failed)?
+            .render(mesh, axes)
     }
 }
 
+const STUDIO_SHADER: &str = include_str!("studio.wgsl");
 const VIEW: u32 = 512;
 const SIZE: Extent3d = Extent3d {
     width: VIEW * 4,
@@ -57,6 +91,52 @@ const COLOR: TextureFormat = TextureFormat::Rgba8Unorm;
 const DEPTH: TextureFormat = TextureFormat::Depth32Float;
 const STRIDE: u32 = SIZE.width * 4;
 const READBACK: u64 = (STRIDE * SIZE.height) as u64;
+
+#[cfg(test)]
+#[test]
+fn studio_shader_validates_without_a_gpu() {
+    let shader = naga::front::wgsl::parse_str(STUDIO_SHADER).unwrap();
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::empty(),
+    )
+    .validate(&shader)
+    .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn studio_z_up_basis_maps_to_y_up_without_reflection() {
+    // Inspect the shader's actual matrix, not an independent copy of its transform.
+    use naga::{Expression, Literal};
+    let shader = naga::front::wgsl::parse_str(STUDIO_SHADER).unwrap();
+    let (_, basis) = shader
+        .constants
+        .iter()
+        .find(|(_, c)| c.name.as_deref() == Some("Z_UP_TO_Y_UP"))
+        .expect("studio Z-up rotation matrix");
+    let expressions = &shader.global_expressions;
+    let Expression::Compose { components, .. } = &expressions[basis.init] else {
+        panic!("rotation must be a matrix of basis vectors");
+    };
+    let columns: Vec<Vec<f32>> = components
+        .iter()
+        .map(|&column| {
+            let Expression::Compose { components, .. } = &expressions[column] else {
+                panic!("expected basis vector");
+            };
+            components
+                .iter()
+                .map(|&scalar| match expressions[scalar] {
+                    Expression::Literal(Literal::F32(value)) => value,
+                    _ => panic!("expected a constant basis component"),
+                })
+                .collect()
+        })
+        .collect();
+    // X stays X, +Z becomes +Y, and transformed X × Y equals transformed Z.
+    assert_eq!(columns, [[1., 0., 0.], [0., 0., -1.], [0., 1., 0.]]);
+}
 
 struct Gpu {
     device: Device,
@@ -89,7 +169,7 @@ impl Gpu {
         let scope = device.push_error_scope(ErrorFilter::Validation);
         let module = device.create_shader_module(ShaderModuleDescriptor {
             label: Some("MeshCatalog studio"),
-            source: ShaderSource::Wgsl(include_str!("studio.wgsl").into()),
+            source: ShaderSource::Wgsl(STUDIO_SHADER.into()),
         });
         let pipeline = device.create_render_pipeline(&RenderPipelineDescriptor {
             label: Some("Four-view studio"),
@@ -139,7 +219,7 @@ impl Gpu {
         })
     }
 
-    fn render(&self, mesh: &NormalizedMesh) -> Result<Vec<u8>, RenderError> {
+    fn render(&self, mesh: &NormalizedMesh, axes: ThumbnailAxes) -> Result<Vec<u8>, RenderError> {
         let d = &self.device;
         let validation = d.push_error_scope(ErrorFilter::Validation);
         let oom = d.push_error_scope(ErrorFilter::OutOfMemory);
@@ -164,7 +244,12 @@ impl Gpu {
             return Err(RenderError::Failed);
         }
         let settings = buffer(
-            bytemuck::cast_slice(&[scale, 0., 0., 0.]),
+            bytemuck::cast_slice(&[
+                scale,
+                if axes == ThumbnailAxes::ZUp { 1. } else { 0. },
+                0.,
+                0.,
+            ]),
             BufferUsages::UNIFORM,
         );
         let bindings = d.create_bind_group(&BindGroupDescriptor {

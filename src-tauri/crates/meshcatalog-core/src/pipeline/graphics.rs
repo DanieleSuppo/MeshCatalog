@@ -18,14 +18,14 @@ use crate::{
         Database,
     },
     error::IpcError,
-    mesh::{is_mesh_ext, parse_mesh, MeshError, AUTOMATIC_TRIANGLE_LIMIT},
+    mesh::{is_mesh_ext, is_sliced_3mf_name, parse_mesh, MeshError, AUTOMATIC_TRIANGLE_LIMIT},
     scanner::{
         attr_guard::{CheckedReadError, EntryMetadataInspector},
         walker::WalkCoverage,
     },
     thumbs::{
         lookup_cached_image,
-        renderer::{MeshThumbnailRenderer, RenderError},
+        renderer::{MeshThumbnailRenderer, RenderError, ThumbnailAxes},
         store_rgba,
     },
 };
@@ -107,6 +107,7 @@ pub fn run_graphics_scan(
         inspector,
         control,
         sink,
+        true,
         |inventory, root, grouped| {
             let coverage = grouped.coverage;
             let mut outcome = inventory.finish(root, inspector, control, grouped)?;
@@ -158,6 +159,7 @@ pub fn run_pending_passes(
         recorded: Vec::new(),
         stats: Pass1Stats::default(),
         current_item: String::new(),
+        graphics_scan: true,
     };
     let coverage = WalkCoverage::default();
     let mut outcome = FinishOutcome::default();
@@ -225,6 +227,16 @@ fn run_geometry<S: PipelineSink>(
     let mut unreported = 0;
     let mut saved = Instant::now();
     let mut process = |asset: CatalogAsset| -> Result<bool, IpcError> {
+        let progress = |processed| IndexerProgressEvent {
+            source_id: asset.source_id,
+            pass: IndexerPass::Geometry,
+            phase_label: GEOMETRY_LABEL.to_owned(),
+            processed,
+            total,
+            current_item: asset.rel_path.clone(),
+            is_paused: None,
+        };
+        inventory.sink.progress(progress(processed));
         let saved_geometry = {
             let _guard = inventory.db.lock_thumbnail_writes()?;
             compute_geometry(inventory.db, root, &asset, inspector, graphics)
@@ -245,15 +257,7 @@ fn run_geometry<S: PipelineSink>(
             unreported += 1;
         }
         processed += 1;
-        inventory.sink.progress(IndexerProgressEvent {
-            source_id: inventory.source_id,
-            pass: IndexerPass::Geometry,
-            phase_label: GEOMETRY_LABEL.to_owned(),
-            processed,
-            total,
-            current_item: asset.rel_path,
-            is_paused: None,
-        });
+        inventory.sink.progress(progress(processed));
         if unreported > 0 && (unreported >= 25 || saved.elapsed() >= Duration::from_millis(250)) {
             inventory.sink.batch_updated(IndexerBatchUpdatedEvent {
                 source_id: inventory.source_id,
@@ -311,13 +315,20 @@ fn compute_geometry(
     {
         return Some(result);
     }
-    if asset.size > AUTOMATIC_BYTE_LIMIT {
+    let sliced = is_sliced_3mf_name(&asset.ext, &asset.filename);
+    if !sliced && asset.size > AUTOMATIC_BYTE_LIMIT {
         result.state = "skipped_size";
         result.error = Some("La mesh supera il limite automatico di 100 MiB.".into());
         return Some(result);
     }
-    let bytes = match asset.read(root, inspector, AUTOMATIC_BYTE_LIMIT) {
-        Ok(bytes) => bytes,
+    let input = if sliced {
+        asset.check_container(root, inspector).map(|_| None)
+    } else {
+        asset.read(root, inspector, AUTOMATIC_BYTE_LIMIT).map(Some)
+    };
+    let bytes = match input {
+        Ok(None) => return Some(result),
+        Ok(Some(bytes)) => bytes,
         // Keep the row pending until Pass 1 can refresh the catalog metadata.
         Err(CheckedReadError::StaleMetadata) => return None,
         Err(CheckedReadError::Other(err)) => {
@@ -328,6 +339,7 @@ fn compute_geometry(
     };
     let mesh = match parse_mesh(&asset.ext, &bytes, AUTOMATIC_TRIANGLE_LIMIT) {
         Ok(mesh) => mesh,
+        Err(MeshError::Unsupported) => return Some(result),
         Err(err) => {
             result.state = if matches!(err, MeshError::TriangleLimit(_)) {
                 "skipped_triangles"
@@ -343,11 +355,18 @@ fn compute_geometry(
     if asset.has_thumbnail {
         return Some(result);
     }
-    let key = format!("wgpu_v1:{}", blake3::hash(&bytes).to_hex());
+    let axes = ThumbnailAxes::for_extension(&asset.ext);
+    let hash = blake3::Hasher::new_derive_key(match axes {
+        ThumbnailAxes::YUp => "MeshCatalog wgpu v2 Y-up",
+        ThumbnailAxes::ZUp => "MeshCatalog wgpu v2 Z-up",
+    })
+    .update(&bytes)
+    .finalize();
+    let key = format!("wgpu_v2:{}", hash.to_hex());
     drop(bytes);
     match lookup_cached_image(db, graphics.cache, &key) {
         Ok(Some(image)) => result.thumb = Some(image),
-        Ok(None) => match graphics.renderer.render_four_angles(&mesh) {
+        Ok(None) => match graphics.renderer.render_four_angles_with_axes(&mesh, axes) {
             Ok(pixels) => match store_rgba(graphics.cache, key, &pixels, 4) {
                 Ok(image) => result.thumb = Some(image),
                 Err(err) => {

@@ -32,6 +32,7 @@ export const pause_index_scan = (sourceId?: number) =>
   invoke<void>('pause_index_scan', sourceId === undefined ? undefined : { sourceId });
 export const resume_index_scan = (sourceId?: number) =>
   invoke<void>('resume_index_scan', sourceId === undefined ? undefined : { sourceId });
+export const validate_viewer_cache = (fileId: number) => invoke<string | null>('validate_viewer_cache', { fileId });
 export const load_mesh_bytes_for_viewer = (fileId: number, allowRemoteFetch = false, confirmLarge = false) =>
   invoke<ArrayBuffer>('load_mesh_bytes_for_viewer', { fileId, allowRemoteFetch, confirmLarge });
 export const load_image_for_viewer = (fileId: number) => invoke<ArrayBuffer>('load_image_for_viewer', { fileId });

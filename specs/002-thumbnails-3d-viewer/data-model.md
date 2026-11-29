@@ -3,7 +3,7 @@
 **Branch**: `002-thumbnails-3d-viewer` | **Date**: 2026-11-27  
 **Spec**: [spec.md](./spec.md) | **M1 Baseline**: [specs/001-core-local-indexer/data-model.md](../001-core-local-indexer/data-model.md) | **Master DDL**: [docs/02-ARCHITECTURE.md](../../docs/02-ARCHITECTURE.md)
 
-Il modello dati di M2 estende in modo strettamente **non distruttivo** lo schema SQLite di M1 (`user_version = 3` $\rightarrow$ `4` tramite `004_m2_thumbnails_and_geometry.sql`), popolando le tabelle e colonne già predisposte (`thumbnails`, `models.hero_thumb_id`, `files.thumb_id`, `files.triangle_count`, `files.bbox_x_mm`, `files.bbox_y_mm`, `files.bbox_z_mm`, `files.index_pass`) e aggiungendo lo stato terminale di Passata 2/3 su `files`, i riferimenti `.lyt` in `file_references` e le garanzie di non riassegnazione degli ID miniatura.
+Il modello dati di M2 estende in modo strettamente **non distruttivo** lo schema SQLite di M1 (`user_version = 3` $\rightarrow$ `4` tramite `004_m2_thumbnails_and_geometry.sql`, poi `\rightarrow 5` tramite `005_m2_zup_and_sliced_3mf.sql`), popolando le tabelle e colonne già predisposte (`thumbnails`, `models.hero_thumb_id`, `files.thumb_id`, `files.triangle_count`, `files.bbox_x_mm`, `files.bbox_y_mm`, `files.bbox_z_mm`, `files.index_pass`) e aggiungendo lo stato terminale di Passata 2/3 su `files`, i riferimenti `.lyt` in `file_references` e le garanzie di non riassegnazione degli ID miniatura.
 
 ---
 
@@ -67,6 +67,11 @@ CREATE INDEX idx_file_references_file ON file_references(file_id);
 - Tutti i record `local_resident` e `zip_entry` già presenti in un database M1 mantengono `id`, `model_id`, `content_hash`, `uri`, `FTS5` intatti ed ereditano `preview_state = 'pending'` e `geometry_state = 'pending'`.
 - Al primo avvio della build M2, `ScannerService` rileva tali righe pendenti e riprende automaticamente Passata 2 (estrazione anteprime) e Passata 3 (geometria + rendering) senza rieseguire Passata 1.
 
+**Upgrade da `user_version = 4` con `005`:**
+- Scollega tutte le miniature `wgpu_v1` dai file, inclusi i job sliced; riaccoda la geometria e ricalcola solo gli hero obsoleti. Mantiene gli altri riferimenti a miniature valide.
+- Riaccoda Passata 2 per ogni `.3mf` che perde la sua unica miniatura `wgpu_v1`. Se trova una piastra supportata, usa `3mf_plate`. Un job sliced privo di piastra e senza altra immagine supportata rimane senza copertina: Passata 3 non genera una miniatura sintetica per un job sliced.
+- Riaccoda anche i `.3mf` con geometria `failed`, senza ritentare Passata 2 quando la miniatura esistente è ancora valida. Le righe e i WebP `wgpu_v1` orfani restano fino al prune della prossima scansione grafica completa, non quello della ripresa automatica delle sole passate pendenti.
+
 ---
 
 ## 3. Entità e Campi Principali in M2
@@ -76,7 +81,7 @@ CREATE INDEX idx_file_references_file ON file_references(file_id);
 | Colonna | Tipo SQLite | Vincoli / Significato M2 |
 | :--- | :--- | :--- |
 | `id` | `INTEGER PRIMARY KEY AUTOINCREMENT` | Identificativo positivo, esatto in JavaScript, mai riassegnato dopo la rimozione; referenziato da `models.hero_thumb_id` e `files.thumb_id` |
-| `cache_key` | `TEXT NOT NULL UNIQUE` | Chiave deterministica basata su impronta contenuto (es. `img:<blake3>`, `3mf_plate:<blake3>`, `lys_preview:<blake3>`, `wgpu_v1:<blake3>`) |
+| `cache_key` | `TEXT NOT NULL UNIQUE` | Chiave deterministica basata su impronta contenuto (es. `img:<blake3>`, `3mf_plate:<blake3>`, `lys_preview:<blake3>`, `wgpu_v2:<blake3>` con domain separation `MeshCatalog wgpu v2 Y-up` / `MeshCatalog wgpu v2 Z-up`) |
 | `rel_webp_path` | `TEXT NOT NULL` | Percorso privato al backend sotto `%LOCALAPPDATA%\MeshCatalog\cache\thumbs\` nel formato `<ab>/<hash>.webp`; `ab` è il prefisso dell'hash BLAKE3 dei byte WebP |
 | `origin` | `TEXT NOT NULL` | `'creator_image' \| '3mf_plate' \| 'lys_preview' \| 'wgpu_render' \| 'dropbox_thumb'` |
 | `frame_count` | `INTEGER NOT NULL DEFAULT 1` | `1` per immagini/plate/preview statiche; `4` per striscia multi-angolo `wgpu` |

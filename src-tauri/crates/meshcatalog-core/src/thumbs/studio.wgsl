@@ -1,5 +1,6 @@
 struct Settings {
     scale: f32,
+    z_up: f32,
 };
 @group(0) @binding(0) var<uniform> settings: Settings;
 
@@ -8,7 +9,15 @@ struct VertexOut {
     @location(0) normal: vec3<f32>,
 };
 
-fn camera(v: vec3<f32>, frame: u32) -> vec3<f32> {
+// Rotate both positions and normals by -90° about X before yaw.
+const Z_UP_TO_Y_UP = mat3x3<f32>(
+    vec3<f32>(1.0, 0.0, 0.0),
+    vec3<f32>(0.0, 0.0, -1.0),
+    vec3<f32>(0.0, 1.0, 0.0),
+);
+
+fn camera(native: vec3<f32>, frame: u32) -> vec3<f32> {
+    let v = select(native, Z_UP_TO_Y_UP * native, settings.z_up != 0.0);
     var p = v;
     switch frame {
         case 1u: { p = vec3<f32>(-v.z, v.y, v.x); }

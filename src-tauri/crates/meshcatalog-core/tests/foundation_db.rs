@@ -1,3 +1,5 @@
+mod common;
+
 use meshcatalog_core::db::Database;
 use rusqlite::{params, Connection, ErrorCode};
 
@@ -60,7 +62,7 @@ fn database_reopens_without_losing_data_and_readers_cannot_write() {
     let db = Database::open(&path).unwrap();
     db.with_writer(|writer| {
         assert_eq!(writer.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
-        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 4)] {
+        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 5)] {
             assert_eq!(writer.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?, value);
         }
         let tx = writer.transaction()?;
@@ -190,6 +192,153 @@ fn upgrades_v3_without_reassigning_pruned_thumbnail_ids() {
         assert!(c.execute("INSERT INTO thumbnails VALUES (42,'new','new.webp','creator_image',1,256,256,1)", []).is_err());
         c.execute("INSERT INTO thumbnails(cache_key,rel_webp_path,origin,width,height,created_at) VALUES('new','new.webp','creator_image',256,256,1)", [])?;
         assert_eq!(c.last_insert_rowid(), 43);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn upgrades_real_v4_and_resumes_geometry_without_replacing_embedded_thumbnails() {
+    use meshcatalog_core::{
+        pipeline::{run_pending_passes, GraphicsPasses, PauseGate},
+        scanner::attr_guard::{EntryMetadataInspector, OsMetadataInspector},
+        thumbs::{initialize_cache, renderer::MockThumbnailRenderer},
+    };
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    let fixture = common::Fixture::new();
+    let path = fixture.root.with_file_name("v4.db");
+    let root_uri = &fixture.db.list_sources().unwrap()[0].root_uri;
+    let v4 = Connection::open(&path).unwrap();
+    for migration in [
+        include_str!("../migrations/001_initial_schema.sql"),
+        include_str!("../migrations/002_allow_unassociated_images.sql"),
+        include_str!("../migrations/003_folder_visibility.sql"),
+        include_str!("../migrations/004_m2_thumbnails_and_geometry.sql"),
+    ] {
+        v4.execute_batch(migration).unwrap();
+    }
+    v4.execute(
+        "INSERT INTO sources (id,kind,name,root_uri,created_at) VALUES (1,'local_dir','V4',?1,0)",
+        [root_uri],
+    )
+    .unwrap();
+    v4.execute_batch(
+        "PRAGMA user_version=4;
+        INSERT INTO thumbnails VALUES
+          (41,'wgpu_v1:old','old.webp','wgpu_render',4,1024,256,0),
+          (42,'img:old','creator.webp','creator_image',1,256,256,0),
+          (43,'3mf_plate:old','plate.webp','3mf_plate',1,256,256,0),
+          (44,'lys_preview:old','lys.webp','lys_preview',1,256,256,0);",
+    )
+    .unwrap();
+    for (model, hero) in [(11, 41), (12, 41), (13, 42), (14, 44), (15, 41), (16, 41)] {
+        v4.execute("INSERT INTO models (id,source_id,container_kind,canonical_uri,display_title,raw_name,hero_thumb_id,updated_at)
+            VALUES (?1,1,'folder_pack',?2,'Pack','Pack',?3,0)", params![model, format!("{root_uri}/pack{model}"), hero]).unwrap();
+    }
+    let mut sliced = ZipWriter::new(Cursor::new(Vec::new()));
+    sliced
+        .start_file("Metadata/plate_1.gcode", SimpleFileOptions::default())
+        .unwrap();
+    sliced.write_all(b"G0").unwrap();
+    let mut png = Vec::new();
+    image::ImageEncoder::write_image(
+        image::codecs::png::PngEncoder::new(&mut png),
+        &[255, 0, 0],
+        1,
+        1,
+        image::ExtendedColorType::Rgb8,
+    )
+    .unwrap();
+    sliced
+        .start_file("Metadata/plate_1.png", SimpleFileOptions::default())
+        .unwrap();
+    sliced.write_all(&png).unwrap();
+    let sliced = sliced.finish().unwrap().into_inner();
+    let mut no_plate = ZipWriter::new(Cursor::new(Vec::new()));
+    no_plate
+        .start_file("Metadata/plate_1.gcode", SimpleFileOptions::default())
+        .unwrap();
+    no_plate.write_all(b"G0").unwrap();
+    let no_plate = no_plate.finish().unwrap().into_inner();
+    for (id, model, name, ext, thumb, state) in [
+        (21, 11, "a.obj", "obj", 41, "done"),
+        (22, 12, "b.obj", "obj", 41, "done"),
+        (23, 12, "sliced.3mf", "3mf", 43, "failed"),
+        (24, 13, "creator.png", "png", 42, "not_applicable"),
+        (25, 13, "c.obj", "obj", 41, "done"),
+        (26, 14, "preview.lys", "lys", 44, "not_applicable"),
+        (27, 15, "recover.gcode.3mf", "3mf", 41, "done"),
+        (28, 16, "bare.gcode.3mf", "3mf", 41, "done"),
+    ] {
+        let bytes: &[u8] = match ext {
+            "obj" => b"v 0 0 0\nv 2 0 0\nv 0 3 0\nf 1 2 3\n",
+            "3mf" if id == 28 => &no_plate,
+            "3mf" => &sliced,
+            _ => b"preview already cached",
+        };
+        fixture.file(name, bytes);
+        let metadata = OsMetadataInspector
+            .inspect(&fixture.root.join(name))
+            .unwrap();
+        let preview = if ext == "obj" {
+            "not_applicable"
+        } else {
+            "extracted"
+        };
+        v4.execute("INSERT INTO files (id,model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,mtime_unix,
+            thumb_id,index_pass,geometry_state,preview_state,pass3_error) VALUES
+            (?1,?2,1,?3,?4,?4,?5,'local_resident',?6,?7,?8,3,?9,?10,CASE WHEN ?9='failed' THEN 'old error' END)",
+            params![id, model, format!("{root_uri}/{name}"), name, ext, metadata.size_bytes as i64, metadata.mtime_unix, thumb, state, preview]).unwrap();
+    }
+    drop(v4);
+    let db = Database::open(&path).unwrap();
+    db.with_reader(|c| {
+        for (sql, count) in [
+            ("SELECT count(*) FROM files WHERE ext='obj' AND thumb_id IS NULL AND geometry_state='pending' AND index_pass=2", 3),
+            ("SELECT count(*) FROM files WHERE id=23 AND thumb_id=43 AND preview_state='extracted' AND geometry_state='pending' AND index_pass=2 AND pass3_error IS NULL", 1),
+            ("SELECT count(*) FROM files WHERE id IN (27,28) AND thumb_id IS NULL AND preview_state='pending'", 2),
+            ("SELECT count(*) FROM models WHERE id IN (15,16) AND hero_thumb_id IS NULL", 2),
+            ("SELECT count(*) FROM files WHERE (id=24 AND thumb_id=42 OR id=26 AND thumb_id=44) AND geometry_state='not_applicable' AND index_pass=3", 2),
+            ("SELECT count(*) FROM models WHERE (id=11 AND hero_thumb_id IS NULL) OR (id=12 AND hero_thumb_id=43) OR (id=13 AND hero_thumb_id=42) OR (id=14 AND hero_thumb_id=44)", 4),
+            ("SELECT count(*) FROM thumbnails WHERE id BETWEEN 41 AND 44", 4),
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, count, "{sql}");
+        }
+        Ok(())
+    }).unwrap();
+    let cache = initialize_cache(&fixture.root.with_file_name("app")).unwrap();
+    let sources = db.sources_with_pending_graphics().unwrap();
+    assert_eq!(sources, [fixture.source]);
+    let mut events = common::Events::default();
+    for source in sources {
+        run_pending_passes(
+            &db,
+            source,
+            &OsMetadataInspector,
+            &tokio_util::sync::CancellationToken::new(),
+            &mut events,
+            GraphicsPasses {
+                cache: &cache,
+                renderer: &MockThumbnailRenderer,
+                gate: &PauseGate::default(),
+            },
+        )
+        .unwrap();
+    }
+    assert!(events.errors.is_empty());
+    assert!(db.sources_with_pending_graphics().unwrap().is_empty());
+    db.with_reader(|c| {
+        assert_eq!(c.query_row("SELECT count(*) FROM files f JOIN thumbnails t ON t.id=f.thumb_id
+            WHERE ext='obj' AND index_pass=3 AND geometry_state='done' AND t.cache_key GLOB 'wgpu_v2:*' AND t.id>44", [], |r|r.get::<_, i64>(0))?, 3);
+        assert_eq!(c.query_row("SELECT count(*) FROM models WHERE (id=11 AND hero_thumb_id>44) OR (id=12 AND hero_thumb_id=43) OR (id=13 AND hero_thumb_id=42) OR (id=14 AND hero_thumb_id=44)", [], |r|r.get::<_, i64>(0))?, 4);
+        assert_eq!(c.query_row("SELECT count(*) FROM files WHERE id=23 AND index_pass=3 AND geometry_state='not_applicable' AND pass3_error IS NULL AND thumb_id=43", [], |r|r.get::<_, i64>(0))?, 1);
+        assert_eq!(c.query_row("SELECT count(*) FROM files f JOIN models m ON m.id=f.model_id
+            JOIN thumbnails t ON t.id=f.thumb_id WHERE f.id=27 AND f.preview_state='extracted'
+            AND f.geometry_state='not_applicable' AND t.origin='3mf_plate' AND m.hero_thumb_id=t.id", [], |r|r.get::<_, i64>(0))?, 1);
+        assert_eq!(c.query_row("SELECT count(*) FROM files f JOIN models m ON m.id=f.model_id
+            WHERE f.id=28 AND f.preview_state='not_applicable' AND f.geometry_state='not_applicable'
+            AND f.thumb_id IS NULL AND m.hero_thumb_id IS NULL", [], |r|r.get::<_, i64>(0))?, 1);
         Ok(())
     }).unwrap();
 }

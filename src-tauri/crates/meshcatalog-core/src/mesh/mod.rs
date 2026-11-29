@@ -84,6 +84,15 @@ pub fn is_mesh_ext(ext: &str) -> bool {
     matches!(ext, "stl" | "obj" | "ply" | "glb" | "3mf")
 }
 
+pub(crate) fn is_sliced_3mf_name(ext: &str, filename: &str) -> bool {
+    const SUFFIX: &[u8; 10] = b".gcode.3mf";
+    ext == "3mf"
+        && filename
+            .as_bytes()
+            .last_chunk::<{ SUFFIX.len() }>()
+            .is_some_and(|suffix| suffix.eq_ignore_ascii_case(SUFFIX))
+}
+
 pub fn parse_mesh(ext: &str, bytes: &[u8], triangle_limit: u64) -> MeshResult<NormalizedMesh> {
     let mut mesh = MeshBuilder {
         positions: Vec::new(),

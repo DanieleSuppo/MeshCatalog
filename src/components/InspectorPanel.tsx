@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { FileCardDto, ModelCardDto, ModelDetailDto } from '../types/catalog';
 import { CloudBadge, containers, formatBytes, formatNumber, Icon, storage } from './CatalogLabels';
@@ -28,10 +28,12 @@ interface InspectorProps {
   onSelectFile: (id: number) => void;
   onClose: () => void;
   quickLook: boolean;
+  onQuickLook: () => void;
 }
 
-export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFile, onClose, quickLook }: InspectorProps) {
+export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFile, onClose, quickLook, onQuickLook }: InspectorProps) {
   const heading = useRef<HTMLHeadingElement>(null);
+  const stage = useRef<HTMLDivElement>(null);
   const [show3d, setShow3d] = useState(false);
   useEffect(() => { if (item) heading.current?.focus({ preventScroll: true }); }, [item]);
   useEffect(() => { if (quickLook) setShow3d(false); }, [quickLook]);
@@ -41,6 +43,13 @@ export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFil
   const thumb = standalone ? file?.thumbnail : hero ?? file?.thumbnail;
   const name = detail?.displayTitle ?? model?.displayTitle ?? file?.filename;
   const active3d = show3d && !quickLook && file && isMesh(file) && !isOnlineOnly(file);
+  useLayoutEffect(() => {
+    const node = stage.current, pane = node?.parentElement;
+    if (!active3d || !node || !pane) return;
+    node.focus({ preventScroll: true });
+    const viewport = node.getBoundingClientRect(), bounds = pane.getBoundingClientRect();
+    if (viewport.bottom > bounds.bottom || viewport.top < bounds.top) pane.scrollTop += viewport.top - bounds.top;
+  }, [active3d]);
   return <aside id="inspector" className="inspector" data-selected={!!item} aria-labelledby="inspector-title" onKeyDown={e => {
     if (e.key === 'Escape' && item && !quickLook) onClose();
   }}>
@@ -58,11 +67,15 @@ export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFil
         {file && isOnlineOnly(file) && <p className="notice">File Online-Only: nessun download avviato.</p>}
         {file && <Metrics value={file.geometry} />}
         {file?.lytReferences?.length ? <section><h4>Riferimenti Lychee</h4><ul>{file.lytReferences.map((path, i) => <li key={i}>{path}</li>)}</ul></section> : null}
-        {file && isMesh(file) && !isOnlineOnly(file) && <div className="inspector-switch" role="group" aria-label="Vista Inspector">
-          <button type="button" aria-pressed={!active3d} onClick={() => setShow3d(false)}>Anteprima 2D</button>
-          <button type="button" aria-pressed={!!active3d} onClick={() => setShow3d(true)}>Carica vista 3D</button>
-        </div>}
-        {file && (active3d || (standalone && !thumb && !quickLook && isImage(file) && !isOnlineOnly(file))) && <ViewerAsset file={file} />}
+        <div className="inspector-switch" role="group" aria-label="Vista Inspector">
+          {file && isMesh(file) && !isOnlineOnly(file) && <>
+            <button type="button" aria-pressed={!active3d} onClick={() => setShow3d(false)}>Anteprima 2D</button>
+            <button type="button" aria-pressed={!!active3d} onClick={() => setShow3d(true)}>Carica vista 3D</button>
+          </>}
+          <button type="button" aria-haspopup="dialog" aria-keyshortcuts="Space" onClick={onQuickLook}>Apri QuickLook</button>
+        </div>
+        {file && (active3d || (standalone && !thumb && !quickLook && isImage(file) && !isOnlineOnly(file))) &&
+          <div ref={stage} tabIndex={-1} role="region" aria-label="Anteprima del file"><ViewerAsset file={file} preview={thumb} /></div>}
         {(detail || file) && <dl>
           <div><dt>Nome originale</dt><dd>{detail?.rawName ?? file?.filename}</dd></div>
           <div><dt>Percorso canonico</dt><dd>{detail?.canonicalUri ?? file?.uri}</dd></div>

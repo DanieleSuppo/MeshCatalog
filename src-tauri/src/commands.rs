@@ -6,7 +6,10 @@ use meshcatalog_core::{
         SourceFilter, INDEXER_BATCH_UPDATED, INDEXER_COMPLETED, INDEXER_ERROR, INDEXER_PROGRESS,
     },
     error::IpcError,
-    mesh::viewer_loader::{load_resident_image_bytes, load_resident_mesh_msh1},
+    mesh::viewer_loader::{
+        load_resident_image_bytes, load_resident_mesh_msh1,
+        validate_viewer_cache as validate_cache_metadata,
+    },
     scanner::attr_guard::OsMetadataInspector,
 };
 use tauri::{ipc::Response, AppHandle, Emitter, State};
@@ -130,6 +133,15 @@ pub(crate) async fn get_model_detail(
 ) -> Result<ModelDetailDto, IpcError> {
     let db = state.db.clone();
     blocking(move || db.get_model_detail(model_id)).await
+}
+
+#[tauri::command]
+pub(crate) async fn validate_viewer_cache(
+    state: State<'_, AppState>,
+    file_id: i64,
+) -> Result<Option<String>, IpcError> {
+    let db = state.db.clone();
+    blocking(move || validate_cache_metadata(&db, file_id, &OsMetadataInspector)).await
 }
 
 #[tauri::command]

@@ -34,7 +34,9 @@ use crate::{
 
 const BATCH_SIZE: usize = 500;
 pub const INVENTORY_LABEL: &str = "Passata 1/2 — Inventario cartelle";
+pub const GRAPHICS_INVENTORY_LABEL: &str = "Passata 1/3 — Inventario cartelle";
 const METADATA_LABEL: &str = "Passata 2/2 — Analisi ZIP e impronte";
+const GRAPHICS_METADATA_LABEL: &str = "Passata 2/3 — Analisi ZIP e impronte";
 
 pub trait PipelineSink {
     fn progress(&mut self, event: IndexerProgressEvent);
@@ -63,6 +65,7 @@ pub fn run_pass1(
         inspector,
         FlowControl::unpaused(cancel),
         sink,
+        false,
         |_, _, _| Ok(FinishOutcome::default()),
     )
 }
@@ -80,6 +83,7 @@ pub fn run_scan(
         inspector,
         FlowControl::unpaused(cancel),
         sink,
+        false,
         |inventory, root, grouped| {
             inventory.finish(root, inspector, FlowControl::unpaused(cancel), grouped)
         },
@@ -100,6 +104,7 @@ pub fn run_scan_with_previews(
         inspector,
         FlowControl::unpaused(cancel),
         sink,
+        false,
         |inventory, root, grouped| {
             let coverage = grouped.coverage;
             let mut outcome =
@@ -128,6 +133,7 @@ fn run<S: PipelineSink>(
     inspector: &impl EntryMetadataInspector,
     control: FlowControl<'_>,
     sink: &mut S,
+    graphics_scan: bool,
     finish: impl FnOnce(
         &mut Inventory<'_, S>,
         &Path,
@@ -152,6 +158,7 @@ fn run<S: PipelineSink>(
         recorded: Vec::new(),
         stats: Pass1Stats::default(),
         current_item: String::new(),
+        graphics_scan,
     };
     inventory.progress(0);
     let mut unavailable = false;
@@ -334,6 +341,7 @@ struct Inventory<'a, S> {
     recorded: Vec<InventoryEntry>,
     stats: Pass1Stats,
     current_item: String,
+    graphics_scan: bool,
 }
 
 impl<S: PipelineSink> Inventory<'_, S> {
@@ -563,7 +571,12 @@ impl<S: PipelineSink> Inventory<'_, S> {
         self.sink.progress(IndexerProgressEvent {
             source_id: self.source_id,
             pass: IndexerPass::Metadata,
-            phase_label: METADATA_LABEL.to_owned(),
+            phase_label: if self.graphics_scan {
+                GRAPHICS_METADATA_LABEL
+            } else {
+                METADATA_LABEL
+            }
+            .to_owned(),
             processed,
             total,
             current_item: path.to_owned(),
@@ -575,7 +588,12 @@ impl<S: PipelineSink> Inventory<'_, S> {
         self.sink.progress(IndexerProgressEvent {
             source_id: self.source_id,
             pass: IndexerPass::Inventory,
-            phase_label: INVENTORY_LABEL.to_owned(),
+            phase_label: if self.graphics_scan {
+                GRAPHICS_INVENTORY_LABEL
+            } else {
+                INVENTORY_LABEL
+            }
+            .to_owned(),
             processed: self.stats.files_indexed,
             total,
             current_item: self.current_item.clone(),

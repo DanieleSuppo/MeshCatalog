@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { createServer } from 'vite';
+import { createSsrTestServer } from './fixtures/viteSsr.mjs';
 
 let server;
 let client;
@@ -22,7 +22,7 @@ before(async () => {
     },
     __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
   };
-  server = await createServer({ server: { middlewareMode: true, ws: false }, appType: 'custom' });
+  server = await createSsrTestServer();
   client = await server.ssrLoadModule('/src/api/tauriClient.ts');
 });
 

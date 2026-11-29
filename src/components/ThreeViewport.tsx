@@ -14,8 +14,8 @@ export function createMeshResources(mesh: ViewerMeshData) {
   return { geometry, material, dispose: () => { geometry.dispose(); material.dispose(); } };
 }
 
-export default function ThreeViewport({ mesh }: { mesh: ViewerMeshData }) {
-  const [wireframe, setWireframe] = useState(false);
+export default function ThreeViewport({ mesh, defaultZUp = false }: { mesh: ViewerMeshData; defaultZUp?: boolean }) {
+  const [zUp, setZUp] = useState(defaultZUp);
   const [grid, setGrid] = useState(true);
   const [axes, setAxes] = useState(false);
   const controls = useRef<ComponentRef<typeof OrbitControls>>(null);
@@ -25,10 +25,10 @@ export default function ThreeViewport({ mesh }: { mesh: ViewerMeshData }) {
   // Release immediately when switching surfaces, before another view creates a context.
   useLayoutEffect(() => () => { renderer.current?.dispose(); renderer.current?.forceContextLoss(); renderer.current = null; }, []);
   const size = Math.max(1, Math.hypot(mesh.bboxXMm, mesh.bboxYMm, mesh.bboxZMm));
-  const ground = -mesh.bboxYMm / 2;
+  const ground = -(zUp ? mesh.bboxZMm : mesh.bboxYMm) / 2;
   return <section className="three-viewport" aria-label="Visualizzatore 3D">
     <div className="viewer-tools" role="group" aria-label="Controlli 3D">
-      <button type="button" aria-pressed={wireframe} onClick={() => setWireframe(v => !v)}>Wireframe</button>
+      <button type="button" aria-pressed={zUp} onClick={() => setZUp(v => !v)}>Asse Z↑</button>
       <button type="button" aria-pressed={grid} onClick={() => setGrid(v => !v)}>Griglia</button>
       <button type="button" aria-pressed={axes} onClick={() => setAxes(v => !v)}>Assi</button>
       <button type="button" onClick={() => controls.current?.reset()}>Reimposta vista</button>
@@ -44,9 +44,9 @@ export default function ThreeViewport({ mesh }: { mesh: ViewerMeshData }) {
         <ambientLight intensity={1.3} />
         <directionalLight position={[size, size, size]} intensity={2.2} />
         <directionalLight position={[-size, 0, -size]} intensity={1.2} />
-        <mesh>
+        <mesh rotation={[zUp ? -Math.PI / 2 : 0, 0, 0]}>
           <primitive object={resources.geometry} attach="geometry" />
-          <primitive object={resources.material} attach="material" wireframe={wireframe} />
+          <primitive object={resources.material} attach="material" />
         </mesh>
         {grid && <gridHelper position={[0, ground, 0]} args={[size * 2, 20, '#424b56', '#272c33']} />}
         {axes && <axesHelper args={[size * .6]} />}

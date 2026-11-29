@@ -10,7 +10,10 @@ use zip::ZipArchive;
 use super::{writer::source_relative, Database};
 use crate::{
     error::IpcError,
-    scanner::attr_guard::{open_resident_with_status, CheckedReadError, EntryMetadataInspector},
+    scanner::attr_guard::{
+        check_resident_metadata, open_resident_with_status, CheckedReadError, EntryMetadata,
+        EntryMetadataInspector,
+    },
 };
 
 pub(crate) struct CatalogAsset {
@@ -28,12 +31,17 @@ pub(crate) struct CatalogAsset {
     local_size: u64,
     local_mtime: Option<i64>,
     archive_offset: Option<u64>,
+    mtime: Option<i64>,
+    archive_parent: Option<i64>,
+    archive_csize: Option<i64>,
+    archive_method: Option<i64>,
 }
 
 const ASSET_COLUMNS: &str = "f.id,f.model_id,f.source_id,f.rel_path,f.filename,f.ext,
     f.storage_state,f.size_bytes,coalesce(p.uri,f.uri),coalesce(p.size_bytes,f.size_bytes),
     CASE WHEN p.id IS NULL THEN f.mtime_unix ELSE p.mtime_unix END,f.zip_entry_offset,
-    s.root_uri,p.storage_state,f.thumb_id IS NOT NULL,(f.model_id IS NULL OR m.hero_thumb_id IS NULL)";
+    s.root_uri,p.storage_state,f.thumb_id IS NOT NULL,(f.model_id IS NULL OR m.hero_thumb_id IS NULL),
+    f.mtime_unix,f.parent_archive_id,f.zip_entry_csize,f.zip_entry_method";
 const ASSET_TABLES: &str = "files f JOIN sources s ON s.id=f.source_id
     LEFT JOIN files p ON p.id=f.parent_archive_id AND p.source_id=f.source_id
     LEFT JOIN models m ON m.id=f.model_id";
@@ -70,6 +78,10 @@ fn map_asset(row: &Row<'_>) -> rusqlite::Result<CatalogAsset> {
         local_size: unsigned(row.get::<_, i64>(9)?)?,
         local_mtime: row.get(10)?,
         archive_offset: row.get::<_, Option<i64>>(11)?.map(unsigned).transpose()?,
+        mtime: row.get(16)?,
+        archive_parent: row.get(17)?,
+        archive_csize: row.get(18)?,
+        archive_method: row.get(19)?,
     })
 }
 
@@ -122,13 +134,9 @@ impl Database {
 }
 
 impl CatalogAsset {
-    pub(crate) fn open_container(
-        &self,
-        root: &Path,
-        inspector: &impl EntryMetadataInspector,
-    ) -> Result<File, CheckedReadError> {
+    fn container_path(&self, root: &Path) -> Result<std::path::PathBuf, IpcError> {
         if !matches!(self.storage.as_str(), "local_resident" | "zip_entry") {
-            return Err(IpcError::CloudPlaceholderBlocked.into());
+            return Err(IpcError::CloudPlaceholderBlocked);
         }
         let mut path = root.to_owned();
         for component in self.local_path.split('/') {
@@ -136,11 +144,67 @@ impl CatalogAsset {
                 || matches!(component, "." | "..")
                 || component.contains(['\\', ':', '\0'])
             {
-                return Err(IpcError::CorruptMeshOrAsset.into());
+                return Err(IpcError::CorruptMeshOrAsset);
             }
             path.push(component);
         }
-        open_resident_with_status(&path, Some(self.local_size), self.local_mtime, inspector)
+        Ok(path)
+    }
+
+    pub(crate) fn open_container(
+        &self,
+        root: &Path,
+        inspector: &impl EntryMetadataInspector,
+    ) -> Result<File, CheckedReadError> {
+        open_resident_with_status(
+            &self.container_path(root)?,
+            Some(self.local_size),
+            self.local_mtime,
+            inspector,
+        )
+    }
+
+    pub(crate) fn check_container(
+        &self,
+        root: &Path,
+        inspector: &impl EntryMetadataInspector,
+    ) -> Result<EntryMetadata, CheckedReadError> {
+        check_resident_metadata(
+            &self.container_path(root)?,
+            Some(self.local_size),
+            self.local_mtime,
+            inspector,
+        )
+    }
+
+    pub(crate) fn viewer_cache_stamp(
+        &self,
+        root: &Path,
+        inspector: &impl EntryMetadataInspector,
+    ) -> Result<Option<String>, IpcError> {
+        let live = self.check_container(root, inspector)?;
+        let (Some(seconds), Some(subsec)) = (live.mtime_unix, live.mtime_subsec_nanos) else {
+            return Ok(None);
+        };
+        let identity = serde_json::to_vec(&(
+            (self.id, self.source_id, root, &self.local_path),
+            (
+                &self.rel_path,
+                &self.ext,
+                &self.storage,
+                self.size,
+                self.mtime,
+            ),
+            (
+                self.archive_parent,
+                self.archive_offset,
+                self.archive_csize,
+                self.archive_method,
+            ),
+            (live.size_bytes, seconds, subsec),
+        ))
+        .map_err(|_| IpcError::InternalError)?;
+        Ok(Some(blake3::hash(&identity).to_hex().to_string()))
     }
 
     pub(crate) fn read(

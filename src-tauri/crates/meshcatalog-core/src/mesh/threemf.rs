@@ -31,6 +31,27 @@ struct Part {
 
 pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| MeshError::Corrupt)?;
+    if zip.index_for_name(ROOT).is_none() {
+        // A named model part (even with unexpected casing) is not a sliced-only job.
+        if zip.file_names().any(|name| name.eq_ignore_ascii_case(ROOT)) {
+            return Err(MeshError::Corrupt);
+        }
+        for index in 0..zip.len() {
+            let Some(name) = zip.name_for_index(index) else {
+                return Err(MeshError::Corrupt);
+            };
+            if name
+                .rsplit_once('.')
+                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gcode"))
+            {
+                let entry = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
+                if entry.is_file() && entry.enclosed_name().is_some() {
+                    return Err(MeshError::Unsupported);
+                }
+            }
+        }
+        return Err(MeshError::Corrupt);
+    }
     let mut paths: Vec<_> = zip
         .file_names()
         .filter(|name| {
@@ -44,6 +65,7 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
     }
     let mut parts = BTreeMap::new();
     let mut remaining = MAX_XML_BYTES;
+    let mut triangles = 0;
     for path in paths {
         let entry = zip.by_name(&path).map_err(|_| MeshError::Corrupt)?;
         if !entry.is_file() || entry.enclosed_name().is_none() {
@@ -52,7 +74,7 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
         let size = entry.size();
         let data = read_bounded(entry, size, remaining).map_err(|_| MeshError::Corrupt)?;
         remaining -= size;
-        parts.insert(path, parse_part(&data)?);
+        parts.insert(path, parse_part(&data, &mut triangles, mesh.limit)?);
     }
     let root = parts.get(ROOT).ok_or(MeshError::Corrupt)?;
     let mut traversal = Traversal {
@@ -114,7 +136,7 @@ impl<'a> Traversal<'a> {
     }
 }
 
-fn parse_part(bytes: &[u8]) -> MeshResult<Part> {
+fn parse_part(bytes: &[u8], triangles: &mut u64, triangle_limit: u64) -> MeshResult<Part> {
     let mut reader = Reader::from_reader(bytes);
     let mut part = Part {
         scale: 1.0,
@@ -172,6 +194,10 @@ fn parse_part(bytes: &[u8]) -> MeshResult<Part> {
                         obj.vertices.push(v);
                     }
                     b"triangle" => {
+                        *triangles += 1;
+                        if *triangles > triangle_limit {
+                            return Err(MeshError::TriangleLimit(*triangles));
+                        }
                         let indices = [
                             number(&element, b"v1")?,
                             number(&element, b"v2")?,

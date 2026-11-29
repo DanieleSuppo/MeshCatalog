@@ -86,6 +86,22 @@ Questa guida definisce i prerequisiti, i comandi di verifica automatica in **WSL
 
 ---
 
+## 2b. Evidenza WSL2 della nuova revisione (T042 refinements, non ancora T042 nativo)
+
+- `cargo fmt --all --check --manifest-path src-tauri/Cargo.toml`: passato.
+- `cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings`: passato, nessun warning.
+- `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core`: 85 passati, 0 falliti, 1 ignorato (`headless_renderer_returns_four_rgba_views`, richiede un adapter `wgpu` nativo). La prova CPU analizza la matrice effettiva di `studio.wgsl` e verifica il passaggio da +Z a +Y senza riflessione; non sostituisce il render DX12/WARP.
+- Con Node `22.23.2` e npm `10.9.8`: `npm ci` e `npm run build` (`tsc --noEmit` + Vite) passati; chunk `ThreeViewport` 195,81 kB e `three` 687,49 kB separati. Rimane l'avviso di dimensione per `three`.
+- Storia frontend: il peer review ha ottenuto 31/31. Prima della correzione dei test, l'aggregato ha riprodotto gli errori Vite `vite:dep-scan` in chiusura pur passando 31/31. Disabilitare la sola discovery lasciava attivo l'optimizer del plugin React; una prova si è fermata prima del riepilogo. Le suite puramente SSR ora usano un server senza la configurazione e l'optimizer client. Esito finale: `npm test` aggregato 34/34 in cinque esecuzioni consecutive e 34/34 dopo `npm ci` e build, senza gli errori `vite:dep-scan`. Il precedente errore React `window is not defined` di T041 non si è ripresentato; `tests/viewer-resources.test.mjs` è invariato.
+- Regressioni mirate: `005` scollega tutti i `wgpu_v1`, inclusi i job sliced, e riaccoda Passata 2 per recuperare eventuali piastre `.3mf`; preserva le anteprime valide. Un job sliced senza piastra né altra immagine supportata non ha copertina sintetica. Gli orfani `wgpu_v1` (righe e WebP) restano fino al prune della prossima scansione grafica completa, non della ripresa automatica.
+- Un refresh delle sole metriche mantiene il viewport attivo; un nuovo asset o stato cloud rimonta o blocca il viewer. `validate_viewer_cache` usa il `mtime` live anche con `mtime` di catalogo nullo. Se il timbro manca, la lettura resta protetta e non riusa né salva mesh; i segnaposto restano bloccati.
+
+## 2c. Evidenza nativa fornita dall'operatore su `bd45be4` (NON evidenza della nuova revisione)
+
+- Riferimento operatore su revisione `bd45be4`: 85/85 test nativi Windows passati, inclusi WebView2 `mcthumb` e rendering `wgpu` DX12, con Passata 3 eseguita su 2653 file residenti.
+- Questa evidenza resta attribuita a `bd45be4`. La nuova revisione (refinement T042: assi Z↑, `wgpu_v2`/`005`, sliced, guardia + LRU, focus/QuickLook/loading/progress) non eredita tale esito: T042 resta aperto e richiede riesecuzione nativa degli Scenari A/B/C sulla nuova revisione.
+- Scenari nativi non verificati in WSL2 per la nuova revisione: adapter `wgpu` DX12/WARP reale, WebView2 `mcthumb` + scroll `< 16 ms` + Hover Scrub misurati, budget QuickLook/Inspector `< 1,5 s` / `< 1 s` su 20 cicli, idratazione Dropbox Smart Sync a `0 byte` su segnaposto live, scorciatoie/focus nativi e memoria WebGL/disposal su GPU reale.
+
 ## 3. Validazione End-to-End su Windows 10/11 (`x86_64-pc-windows-msvc`)
 
 Dopo `git pull` su Windows, compilare ed eseguire i test del workspace completo inclusi `wgpu` e `meshcatalog-app`:
@@ -111,10 +127,11 @@ Eseguire il test d'integrazione del protocollo Tauri registrato con i test del w
 3. Spostare un pack e un `.zip` in Esplora File e rieseguire la scansione.
 4. **Esito atteso:**
    - Al riavvio Passata 3 riprende automaticamente dagli elementi pendenti senza rieseguire Passata 1 e senza riaccodare i file già saltati (`> 100 MB` / `.gcode` / `.step`).
-   - Le copertine rispettano la priorità `creator_image` > `3mf_plate` > `lys_preview` > mesh principale `wgpu`; gli spostamenti riusano istantaneamente le `.webp` in cache.
+   - Le copertine rispettano la priorità `creator_image` > `3mf_plate` > `lys_preview` > mesh principale `wgpu`; gli spostamenti riusano istantaneamente le `.webp` in cache. Dopo `005`, verificare un job sliced con piastra da recuperare e uno senza piastra né altra immagine: solo il primo ottiene una nuova copertina. Il prune degli orfani `wgpu_v1` attende la prossima scansione grafica completa.
 
 ### Scenario C — Griglia `< 16 ms`, *Hover Scrub* 4-Viste & Viewer 3D On-Demand (`SC-004`, `SC-005`)
 1. Popolare/aprire una vista con `10.000+` elementi dotati di miniature in cache; scorrere velocemente e passare il cursore orizzontalmente sulle schede generate da `wgpu`.
 2. Selezionare un pack multi-file (o `.zip`) nell'Inspector: verificare apertura iniziale in **2D/metadati**, attivare **"Carica vista 3D"**, verificare cambio pezzo dentro lo `.zip` e ritorno a **2D** selezionando un'altra scheda.
-3. Premere `Spazio` sulla griglia per aprire **QuickLook**: verificare orbita/pan/zoom/reset, toggle **wireframe / griglia / assi**, lettura `mm` e triangoli, conferma esplicita su mesh tra `100–500 MB`, anteprima 2D su immagine singola (`modelId === null`), chiusura con `Spazio` o `Esc` e stabilità memoria su 20 aperture/chiusure consecutive.
-4. Verificare che `Spazio` inserisca normalmente un carattere nella barra di ricerca. Con una scheda selezionata, verificare che `Spazio` attivi il pulsante con focus (per esempio `Pausa`, `Carica vista 3D` o `Chiudi QuickLook`) senza intercettazione da parte della scorciatoia.
+3. Premere `Spazio` sulla griglia per aprire **QuickLook**: verificare orbita/pan/zoom/reset, toggle **Asse Z↑ (default per `.stl`/`.3mf`/`.ply`) / griglia / assi** (nessun wireframe), assi nativi preservati in `MSH1` con griglia a `-bboxZMm / 2` quando Z↑ è attivo, lettura `mm` e triangoli, conferma esplicita su mesh tra `100–500 MB`, blocco `*.gcode.3mf` sliced, pannelli `Caricamento geometria…` / `Apertura vista 3D…` con miniatura cached + spinner + dimensione, anteprima 2D su immagine singola (`modelId === null`), chiusura con `Spazio` o `Esc` e stabilità memoria su 20 aperture/chiusure consecutive.
+4. Verificare guardia e cache mesh: ogni riuso richiede un timbro live non nullo; i nuovi trasferimenti rivalidano prima e dopo la lettura. Verificare LRU max 6 mesh / 256 MiB, invalidazione su `batch_updated`, camera stabile al refresh delle sole metriche, focus Inspector sulla regione anteprima e pulsante `Apri QuickLook`.
+5. Verificare che `Spazio` inserisca normalmente un carattere nella barra di ricerca. Con una scheda selezionata, verificare che `Spazio` attivi il pulsante con focus (per esempio `Pausa`, `Carica vista 3D` o `Chiudi QuickLook`) senza intercettazione da parte della scorciatoia.

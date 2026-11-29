@@ -14,7 +14,7 @@ use meshcatalog_core::{
     error::IpcError,
     pipeline::{
         run_graphics_scan, run_pending_passes, GraphicsPasses, PauseGate, PipelineSink,
-        INVENTORY_LABEL,
+        GRAPHICS_INVENTORY_LABEL,
     },
     scanner::attr_guard::OsMetadataInspector,
     thumbs::renderer::MeshThumbnailRenderer,
@@ -256,7 +256,7 @@ fn starting_label(pass: IndexerPass) -> &'static str {
     if pass == IndexerPass::Metadata {
         "Passata 2/3 — Ripresa anteprime"
     } else {
-        INVENTORY_LABEL
+        GRAPHICS_INVENTORY_LABEL
     }
 }
 
