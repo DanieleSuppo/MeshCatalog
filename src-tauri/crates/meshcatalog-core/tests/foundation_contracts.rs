@@ -17,14 +17,16 @@ fn search_contract_preserves_distinct_path_names_and_untagged_items() {
         "id": 2, "sourceId": 1, "folderId": null, "containerKind": "zip_archive",
         "canonicalUri": "local://D:/Pack.zip", "displayTitle": "Pack", "rawName": "Pack.zip",
         "relativePath": "Pack.zip", "primaryExt": "zip", "hasCloudPlaceholder": false,
-        "fileCount": 2, "totalBytes": 100, "updatedAt": 1000
+        "fileCount": 2, "totalBytes": 100, "updatedAt": 1000,
+        "heroThumbnail": {"id": 42, "origin": "3mf_plate", "frameCount": 1, "width": 256, "height": 256}
     }));
     assert_wire::<SearchResultPage>(json!({
         "totalModels": 1, "totalFiles": 2, "subfolders": [],
         "items": [{"id": 4, "modelId": 2, "sourceId": 1, "folderId": null, "parentArchiveId": 3,
                    "parentArchiveName": "Pack.zip", "uri": "zip://local://D:/Pack.zip#part.stl",
                    "relPath": "Pack.zip/part.stl", "filename": "part.stl", "ext": "stl",
-                   "storageState": "zip_entry", "sizeBytes": 30, "mtimeUnix": null}],
+                   "storageState": "zip_entry", "sizeBytes": 30, "mtimeUnix": null,
+                   "thumbnail": null, "geometry": {"triangleCount": 4, "bboxXMm": 2.0, "bboxYMm": 4.0, "bboxZMm": 8.0}}],
         "facetCounts": {"format": [{"slug": "stl", "labelIt": "STL", "count": 1}]}, "queryTimeMs": 0.25
     }));
 }
@@ -41,14 +43,16 @@ fn search_requires_the_nullable_folder_id() {
 #[test]
 fn status_and_events_use_numeric_passes_and_omit_optional_paths() {
     assert_wire::<ScanStatusDto>(json!({
-        "isRunning": true, "activeSourceId": 1, "pass": 2, "phaseLabel": "Hash",
+        "isRunning": true, "isPaused": true, "activeSourceId": 1, "pass": 3, "phaseLabel": "Geometry",
         "processed": 0, "total": 2, "currentItem": null,
         "recentErrors": [{ "sourceId": 1, "message": "Unreadable archive", "recoverable": true }]
     }));
     assert_wire::<IndexerProgressEvent>(json!({
         "sourceId": 1, "pass": 3, "phaseLabel": "Geometry", "processed": 1, "total": 2, "currentItem": "Pack"
     }));
-    assert!(serde_json::from_value::<ScanPass>(json!(3)).is_err());
+    assert_wire::<IndexerProgressEvent>(json!({
+        "sourceId": 1, "pass": 3, "phaseLabel": "Geometry", "processed": 1, "total": 2, "currentItem": "Pack", "isPaused": true
+    }));
     assert!(serde_json::from_value::<IndexerPass>(json!(0)).is_err());
     assert_wire::<IndexerBatchUpdatedEvent>(
         json!({"sourceId": 1, "updatedFolderIds": [2], "updatedModelIds": [3]}),
@@ -72,6 +76,17 @@ fn errors_expose_stable_codes_without_leaking_database_errors() {
             "DATABASE_ERROR",
         ),
         (IpcError::InternalError, "INTERNAL_ERROR"),
+        (IpcError::FileNotFound, "FILE_NOT_FOUND"),
+        (
+            IpcError::CloudPlaceholderBlocked,
+            "CLOUD_PLACEHOLDER_BLOCKED",
+        ),
+        (
+            IpcError::UnsupportedViewerFormat,
+            "UNSUPPORTED_VIEWER_FORMAT",
+        ),
+        (IpcError::MeshTooLargeBlocked, "MESH_TOO_LARGE_BLOCKED"),
+        (IpcError::CorruptMeshOrAsset, "CORRUPT_MESH_OR_ASSET"),
     ];
     for (error, code) in examples {
         let wire = serde_json::to_value(error).unwrap();
@@ -80,4 +95,13 @@ fn errors_expose_stable_codes_without_leaking_database_errors() {
         assert!(!wire.to_string().contains("private-dir"));
         assert!(wire.get("details").is_none());
     }
+}
+
+#[test]
+fn confirmation_exposes_only_structured_details() {
+    let details =
+        r#"{"sizeBytes":142000000,"triangleCount":4200000,"reason":"high_triangle_count"}"#;
+    let wire = serde_json::to_value(IpcError::ConfirmationRequired(details.to_string())).unwrap();
+    assert_eq!(wire["code"], "CONFIRMATION_REQUIRED");
+    assert_eq!(wire["details"], details);
 }

@@ -10,6 +10,10 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "security": {
+      "assetProtocol": { "enable": false },
+      "csp": "img-src 'self' mcthumb: http://mcthumb.localhost https://mcthumb.localhost data: blob:"
+    },
     "windows": [
       { "label": "main", "title": "MeshCatalog", "width": 1280, "height": 800 }
     ]

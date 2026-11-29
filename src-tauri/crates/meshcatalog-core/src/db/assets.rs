@@ -1,0 +1,198 @@
+use std::{
+    fs::File,
+    io::{BufReader, Read},
+    path::Path,
+};
+
+use rusqlite::{OptionalExtension, Row};
+use zip::ZipArchive;
+
+use super::{writer::source_relative, Database};
+use crate::{
+    error::IpcError,
+    scanner::attr_guard::{open_resident_with_status, CheckedReadError, EntryMetadataInspector},
+};
+
+pub(crate) struct CatalogAsset {
+    pub id: i64,
+    pub model_id: Option<i64>,
+    pub source_id: i64,
+    pub rel_path: String,
+    pub filename: String,
+    pub ext: String,
+    pub storage: String,
+    pub has_thumbnail: bool,
+    pub model_uncovered: bool,
+    pub size: u64,
+    pub local_path: String,
+    local_size: u64,
+    local_mtime: Option<i64>,
+    archive_offset: Option<u64>,
+}
+
+const ASSET_COLUMNS: &str = "f.id,f.model_id,f.source_id,f.rel_path,f.filename,f.ext,
+    f.storage_state,f.size_bytes,coalesce(p.uri,f.uri),coalesce(p.size_bytes,f.size_bytes),
+    CASE WHEN p.id IS NULL THEN f.mtime_unix ELSE p.mtime_unix END,f.zip_entry_offset,
+    s.root_uri,p.storage_state,f.thumb_id IS NOT NULL,(f.model_id IS NULL OR m.hero_thumb_id IS NULL)";
+const ASSET_TABLES: &str = "files f JOIN sources s ON s.id=f.source_id
+    LEFT JOIN files p ON p.id=f.parent_archive_id AND p.source_id=f.source_id
+    LEFT JOIN models m ON m.id=f.model_id";
+const RESIDENT_ASSET: &str = "f.storage_state IN ('local_resident','zip_entry')
+    AND (f.storage_state='local_resident' OR p.storage_state='local_resident')";
+
+pub(super) fn effective_storage<'a>(storage: &'a str, parent_storage: Option<&str>) -> &'a str {
+    if storage == "zip_entry" && parent_storage != Some("local_resident") {
+        "cloud_placeholder"
+    } else {
+        storage
+    }
+}
+
+fn map_asset(row: &Row<'_>) -> rusqlite::Result<CatalogAsset> {
+    let uri: String = row.get(8)?;
+    let root: String = row.get(12)?;
+    let storage = row.get_ref(6)?.as_str()?;
+    let parent_storage = row.get_ref(13)?.as_str_or_null()?;
+    let local_path = source_relative(&root, &uri).unwrap_or_default().to_owned();
+    let unsigned = |value| u64::try_from(value).map_err(|_| rusqlite::Error::InvalidQuery);
+    Ok(CatalogAsset {
+        id: row.get(0)?,
+        model_id: row.get(1)?,
+        source_id: row.get(2)?,
+        rel_path: row.get(3)?,
+        filename: row.get(4)?,
+        ext: row.get(5)?,
+        storage: effective_storage(storage, parent_storage).to_owned(),
+        has_thumbnail: row.get(14)?,
+        model_uncovered: row.get(15)?,
+        size: unsigned(row.get::<_, i64>(7)?)?,
+        local_path,
+        local_size: unsigned(row.get::<_, i64>(9)?)?,
+        local_mtime: row.get(10)?,
+        archive_offset: row.get::<_, Option<i64>>(11)?.map(unsigned).transpose()?,
+    })
+}
+
+impl Database {
+    pub fn sources_with_pending_graphics(&self) -> Result<Vec<i64>, IpcError> {
+        self.with_reader(|conn| {
+            let eligible = "FROM files f LEFT JOIN files p ON p.id=f.parent_archive_id AND p.source_id=f.source_id";
+            let mut stmt = conn.prepare_cached(&format!("SELECT s.id FROM sources s WHERE s.kind='local_dir' AND (
+                EXISTS(SELECT 1 {eligible} WHERE f.source_id=s.id AND {RESIDENT_ASSET} AND f.preview_state='pending') OR
+                EXISTS(SELECT 1 {eligible} WHERE f.source_id=s.id AND {RESIDENT_ASSET} AND f.geometry_state='pending')) ORDER BY s.id"))?;
+            let rows = stmt.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub(crate) fn pending_previews(&self, source: i64) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.pending_assets(source, "preview_state")
+    }
+
+    pub(crate) fn pending_geometry(&self, source: i64) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.pending_assets(source, "geometry_state")
+    }
+
+    fn pending_assets(
+        &self,
+        source: i64,
+        state: &'static str,
+    ) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.with_reader(|conn| {
+            let sql = format!(
+                "SELECT {ASSET_COLUMNS} FROM {ASSET_TABLES}
+                WHERE f.source_id=?1 AND {RESIDENT_ASSET} AND f.{state}='pending'
+                ORDER BY f.id"
+            );
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map([source], map_asset)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub(crate) fn catalog_asset(&self, id: i64) -> Result<CatalogAsset, IpcError> {
+        self.with_reader(|conn| {
+            let sql = format!("SELECT {ASSET_COLUMNS} FROM {ASSET_TABLES} WHERE f.id=?1");
+            conn.prepare_cached(&sql)?
+                .query_row([id], map_asset)
+                .optional()?
+                .ok_or(IpcError::FileNotFound)
+        })
+    }
+}
+
+impl CatalogAsset {
+    pub(crate) fn open_container(
+        &self,
+        root: &Path,
+        inspector: &impl EntryMetadataInspector,
+    ) -> Result<File, CheckedReadError> {
+        if !matches!(self.storage.as_str(), "local_resident" | "zip_entry") {
+            return Err(IpcError::CloudPlaceholderBlocked.into());
+        }
+        let mut path = root.to_owned();
+        for component in self.local_path.split('/') {
+            if component.is_empty()
+                || matches!(component, "." | "..")
+                || component.contains(['\\', ':', '\0'])
+            {
+                return Err(IpcError::CorruptMeshOrAsset.into());
+            }
+            path.push(component);
+        }
+        open_resident_with_status(&path, Some(self.local_size), self.local_mtime, inspector)
+    }
+
+    pub(crate) fn read(
+        &self,
+        root: &Path,
+        inspector: &impl EntryMetadataInspector,
+        limit: u64,
+    ) -> Result<Vec<u8>, CheckedReadError> {
+        if self.size > limit {
+            return Err(IpcError::MeshTooLargeBlocked.into());
+        }
+        let file = self.open_container(root, inspector)?;
+        if self.storage == "zip_entry" {
+            let mut archive =
+                ZipArchive::new(BufReader::new(file)).map_err(|_| IpcError::CorruptMeshOrAsset)?;
+            let name = if archive.index_for_name(&self.rel_path).is_some() {
+                self.rel_path.clone()
+            } else {
+                self.rel_path.replace('/', "\\")
+            };
+            let entry = archive
+                .by_name(&name)
+                .map_err(|_| IpcError::CorruptMeshOrAsset)?;
+            if entry.size() != self.size
+                || self.archive_offset != Some(entry.header_start())
+                || !entry.is_file()
+                || entry.enclosed_name().is_none()
+            {
+                return Err(IpcError::CorruptMeshOrAsset.into());
+            }
+            Ok(read_bounded(entry, self.size, limit)?)
+        } else {
+            Ok(read_bounded(file, self.size, limit)?)
+        }
+    }
+}
+
+pub(crate) fn read_bounded(
+    reader: impl Read,
+    expected: u64,
+    limit: u64,
+) -> Result<Vec<u8>, IpcError> {
+    if expected > limit {
+        return Err(IpcError::CorruptMeshOrAsset);
+    }
+    let mut bytes = Vec::new();
+    reader
+        .take(expected + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| IpcError::CorruptMeshOrAsset)?;
+    if bytes.len() as u64 != expected {
+        return Err(IpcError::CorruptMeshOrAsset);
+    }
+    Ok(bytes)
+}

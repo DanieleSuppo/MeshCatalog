@@ -20,8 +20,7 @@ export type ThumbnailOrigin =
   | 'dropbox_thumb';
 
 export interface ThumbnailDto {
-  id: number;
-  relWebpPath: string; // percorso relativo sotto thumbsRoot, es. "ab/0123...webp"
+  id: number; // intero positivo esatto in JavaScript, immutabile per contenuto
   origin: ThumbnailOrigin;
   frameCount: 1 | 4;   // 1 = anteprima statica, 4 = striscia orizzontale 1024x256 per hover scrub
   width: number;
@@ -83,21 +82,20 @@ export interface ScanStatusDto {
 
 ---
 
-## 2. Protocollo Asset & Comandi Tauri (`#[tauri::command]`)
+## 2. Protocollo Miniature & Comandi Tauri (`#[tauri::command]`)
 
-### 2.1 Asset Protocol (Cache Miniature `.webp`)
+### 2.1 Protocollo asincrono `mcthumb` (Cache Miniature `.webp`)
 
-- In `src-tauri/tauri.conf.json`:
-  - `app.security.assetProtocol.enable = true`
-  - `app.security.assetProtocol.scope = ["$APPLOCALDATA/cache/thumbs/**"]`
-  - `app.security.csp` include `img-src 'self' asset: http://asset.localhost data: blob:`
-- **Invariante di Sicurezza:** Nessuna cartella utente o Dropbox entra nello scope di `assetProtocol`. Il frontend valida che `relWebpPath` non contenga `..` e risolve gli URL solo tramite `convertFileSrc` a partire dal percorso restituito da `get_thumbs_root()`.
+- Registrare `register_asynchronous_uri_scheme_protocol("mcthumb", ...)`. Lasciare `app.security.assetProtocol.enable = false` senza scope. La CSP include `img-src 'self' mcthumb: http://mcthumb.localhost https://mcthumb.localhost data: blob:`.
+- Il frontend usa `convertFileSrc(String(thumb.id), "mcthumb")`. Nessun percorso/cache root nelle DTO o in IPC; nessun `invoke`, `Blob` o `ObjectURL` per miniatura.
+- Accettare solo GET per l'ID decimale canonico `[1-9][0-9]*` (massimo `Number.MAX_SAFE_INTEGER`) nell'unico segmento del percorso. Verificare metodo, forma URI e ID in memoria prima di qualsiasi lookup; rifiutare percorsi, percent encoding e query. Il lookup SQLite usa un parametro ID.
+- Validare il percorso del record backend con `^[0-9a-f]{2}/[0-9a-f]{64}\.webp$` e verificare che lo shard coincida con il prefisso dell'hash. Leggere solo sotto la cache locale dell'app con `attr_guard` su radice, antenati e file, senza canonicalizzare l'input. Eseguire lookup e lettura limitata fuori dal thread WebView.
+- Solo una risposta riuscita restituisce `image/webp` e `Cache-Control: public, max-age=31536000, immutable`. L'ID non può mai identificare byte diversi, anche dopo potatura e rigenerazione. Gli errori usano `Cache-Control: no-store` e non espongono percorsi.
 
 ### 2.2 Nuovi Comandi M2 (e Comandi M1 Estesi)
 
 | Comando | Input | Output | Comportamento / Invarianti |
 | :--- | :--- | :--- | :--- |
-| `get_thumbs_root` | `—` | `string` | Restituisce il percorso canonico assoluto della directory `%LOCALAPPDATA%\MeshCatalog\cache\thumbs` (creata se assente). Chiamato una sola volta all'avvio UI. |
 | `pause_index_scan` | `sourceId?: number` | `void` | Sospende in sicurezza il worker attivo / la coda Passata 1–3 associata (`PauseGate`) senza perdere il lavoro già salvato su SQLite; aggiorna `ScanStatusDto.isPaused = true`. |
 | `resume_index_scan` | `sourceId?: number` | `void` | Riprende l'esecuzione del worker sospeso (`isPaused = false`). |
 | `cancel_index_scan` | `sourceId?: number` | `void` | M1 esteso: sveglia immediatamente eventuali worker sospesi su `PauseGate`, annulla le code residue e termina al confine della transazione/unità corrente (lo stesso risveglio vale per `remove_source` prima dell'attesa su `released`). |
@@ -109,7 +107,7 @@ export interface ScanStatusDto {
 
 ## 3. Formato Binario `MSH1` (`load_mesh_bytes_for_viewer`)
 
-Restituito direttamente come `tauri::ipc::Response` (`ArrayBuffer` raw in JS, zero serializzazione JSON):
+Restituito direttamente come `tauri::ipc::Response` (`ArrayBuffer` raw in JS, zero serializzazione JSON). Il tetto di 500 MiB si applica anche al payload espanso per impedire allocazioni illimitate da mesh compresse o istanziate:
 
 | Offset (byte) | Campo | Tipo | Descrizione |
 | :---: | :--- | :--- | :--- |

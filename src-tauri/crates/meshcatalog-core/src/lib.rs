@@ -3,5 +3,7 @@ pub mod contracts;
 pub mod db;
 pub mod error;
 pub mod hasher;
+pub mod mesh;
 pub mod pipeline;
 pub mod scanner;
+pub mod thumbs;

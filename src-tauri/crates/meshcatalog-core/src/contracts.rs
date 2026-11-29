@@ -93,6 +93,36 @@ pub struct FolderCardDto {
     pub has_cloud_placeholder: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailOrigin {
+    CreatorImage,
+    #[serde(rename = "3mf_plate")]
+    ThreeMfPlate,
+    LysPreview,
+    WgpuRender,
+    DropboxThumb,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbnailDto {
+    pub id: i64,
+    pub origin: ThumbnailOrigin,
+    pub frame_count: u8,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GeometryMetricsDto {
+    pub triangle_count: u32,
+    pub bbox_x_mm: f32,
+    pub bbox_y_mm: f32,
+    pub bbox_z_mm: f32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelCardDto {
@@ -109,6 +139,7 @@ pub struct ModelCardDto {
     pub file_count: i64,
     pub total_bytes: i64,
     pub updated_at: i64,
+    pub hero_thumbnail: Option<ThumbnailDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,6 +158,10 @@ pub struct FileCardDto {
     pub storage_state: StorageState,
     pub size_bytes: i64,
     pub mtime_unix: Option<i64>,
+    pub thumbnail: Option<ThumbnailDto>,
+    pub geometry: Option<GeometryMetricsDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lyt_references: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -185,6 +220,7 @@ pub struct ModelDetailDto {
     pub file_count: i64,
     pub total_bytes: i64,
     pub updated_at: i64,
+    pub hero_thumbnail: Option<ThumbnailDto>,
     pub files: Vec<FileCardDto>,
 }
 
@@ -192,38 +228,15 @@ pub struct ModelDetailDto {
 #[serde(rename_all = "camelCase")]
 pub struct ScanStatusDto {
     pub is_running: bool,
+    #[serde(default)]
+    pub is_paused: bool,
     pub active_source_id: Option<i64>,
-    pub pass: Option<ScanPass>,
+    pub pass: Option<IndexerPass>,
     pub phase_label: Option<String>,
     pub processed: u64,
     pub total: u64,
     pub current_item: Option<String>,
     pub recent_errors: Vec<IndexerErrorEvent>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(try_from = "u8", into = "u8")]
-pub enum ScanPass {
-    Inventory = 1,
-    Metadata = 2,
-}
-
-impl TryFrom<u8> for ScanPass {
-    type Error = &'static str;
-
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
-        match value {
-            1 => Ok(Self::Inventory),
-            2 => Ok(Self::Metadata),
-            _ => Err("expected scan pass 1 or 2"),
-        }
-    }
-}
-
-impl From<ScanPass> for u8 {
-    fn from(pass: ScanPass) -> Self {
-        pass as Self
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +280,8 @@ pub struct IndexerProgressEvent {
     pub processed: u64,
     pub total: u64,
     pub current_item: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_paused: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

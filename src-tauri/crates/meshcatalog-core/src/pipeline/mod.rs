@@ -1,5 +1,9 @@
 //! Background indexing passes.
 
+mod graphics;
+use graphics::FlowControl;
+pub use graphics::{run_graphics_scan, run_pending_passes, GraphicsPasses, PauseGate};
+
 use std::{collections::BTreeSet, fs, io::Seek, path::Path, thread};
 
 use rayon::prelude::*;
@@ -14,17 +18,18 @@ use crate::{
     db::{
         writer::{
             cached_analysis, finish_scan, legacy_root_children, scan_history, write_analysis,
-            write_groups, write_inventory_batch, FileAnalysis, ModelHistory,
+            write_groups, write_inventory_batch, write_previews, FileAnalysis, ModelHistory,
         },
         Database,
     },
     error::IpcError,
     hasher::content_hash,
     scanner::{
-        attr_guard::{open_resident, EntryMetadata, EntryMetadataInspector},
+        attr_guard::{open_resident, CheckedReadError, EntryMetadata, EntryMetadataInspector},
         grouping::{group, Grouping},
         walker::{check_source_directory, walk_inventory, InventoryEntry, WalkCoverage},
     },
+    thumbs::{extractors::extract_preview, prune_orphan_cache},
 };
 
 const BATCH_SIZE: usize = 500;
@@ -52,9 +57,14 @@ pub fn run_pass1(
     cancel: &CancellationToken,
     sink: &mut impl PipelineSink,
 ) -> Result<Pass1Stats, IpcError> {
-    run(db, source_id, inspector, cancel, sink, |_, _, _| {
-        Ok(FinishOutcome::default())
-    })
+    run(
+        db,
+        source_id,
+        inspector,
+        FlowControl::unpaused(cancel),
+        sink,
+        |_, _, _| Ok(FinishOutcome::default()),
+    )
 }
 
 pub fn run_scan(
@@ -68,9 +78,47 @@ pub fn run_scan(
         db,
         source_id,
         inspector,
-        cancel,
+        FlowControl::unpaused(cancel),
         sink,
-        |inventory, root, grouped| inventory.finish(root, inspector, cancel, grouped),
+        |inventory, root, grouped| {
+            inventory.finish(root, inspector, FlowControl::unpaused(cancel), grouped)
+        },
+    )
+}
+
+pub fn run_scan_with_previews(
+    db: &Database,
+    source_id: i64,
+    cache: &Path,
+    inspector: &(impl EntryMetadataInspector + Sync),
+    cancel: &CancellationToken,
+    sink: &mut impl PipelineSink,
+) -> Result<Pass1Stats, IpcError> {
+    run(
+        db,
+        source_id,
+        inspector,
+        FlowControl::unpaused(cancel),
+        sink,
+        |inventory, root, grouped| {
+            let coverage = grouped.coverage;
+            let mut outcome =
+                inventory.finish(root, inspector, FlowControl::unpaused(cancel), grouped)?;
+            if !outcome.unavailable && !cancel.is_cancelled() {
+                inventory.previews(
+                    root,
+                    cache,
+                    coverage,
+                    inspector,
+                    FlowControl::unpaused(cancel),
+                    &mut outcome,
+                )?;
+                if !coverage.incomplete && !cancel.is_cancelled() {
+                    inventory.prune_cache(cache, &mut outcome)?;
+                }
+            }
+            Ok(outcome)
+        },
     )
 }
 
@@ -78,7 +126,7 @@ fn run<S: PipelineSink>(
     db: &Database,
     source_id: i64,
     inspector: &impl EntryMetadataInspector,
-    cancel: &CancellationToken,
+    control: FlowControl<'_>,
     sink: &mut S,
     finish: impl FnOnce(
         &mut Inventory<'_, S>,
@@ -87,7 +135,8 @@ fn run<S: PipelineSink>(
     ) -> Result<FinishOutcome, IpcError>,
 ) -> Result<Pass1Stats, IpcError> {
     let root = db.local_source_root(source_id)?;
-    if cancel.is_cancelled() {
+    let cancel = control.cancel;
+    if !control.wait() {
         return Ok(Pass1Stats {
             cancelled: true,
             ..Pass1Stats::default()
@@ -112,6 +161,9 @@ fn run<S: PipelineSink>(
     let mut walk_notices = Notices::default();
     let mut metadata_notices = Notices::default();
     let result = walk_inventory(&root, inspector, cancel, |entry| {
+        if !control.wait() {
+            return Ok(());
+        }
         match entry {
             Ok(entry) => {
                 if let InventoryEntry::File { rel_path, .. } = &entry {
@@ -303,7 +355,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
         &mut self,
         root: &Path,
         inspector: &(impl EntryMetadataInspector + Sync),
-        cancel: &CancellationToken,
+        control: FlowControl<'_>,
         GroupedInventory {
             recorded,
             grouping,
@@ -311,6 +363,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
             coverage,
         }: GroupedInventory<'_>,
     ) -> Result<FinishOutcome, IpcError> {
+        let cancel = control.cancel;
         let mut outcome = FinishOutcome::default();
         let cached = cached_analysis(self.db, self.source_id)?;
         let files: Vec<_> = recorded
@@ -349,7 +402,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
             let mut updates = Vec::with_capacity(BATCH_SIZE);
             let mut rows = 0;
             for chunk in files.chunks(workers) {
-                if cancel.is_cancelled() {
+                if !control.wait() {
                     break;
                 }
                 let batch = pool.install(|| {
@@ -409,6 +462,59 @@ impl<S: PipelineSink> Inventory<'_, S> {
         Ok(outcome)
     }
 
+    fn previews(
+        &mut self,
+        root: &Path,
+        cache: &Path,
+        coverage: &WalkCoverage,
+        inspector: &impl EntryMetadataInspector,
+        control: FlowControl<'_>,
+        outcome: &mut FinishOutcome,
+    ) -> Result<(), IpcError> {
+        let assets: Vec<_> = self
+            .db
+            .pending_previews(self.source_id)?
+            .into_iter()
+            .filter(|asset| !coverage.protects_history(&asset.local_path))
+            .collect();
+        let total = assets.len() as u64;
+        let mut assets = assets.into_iter().enumerate().peekable();
+        let mut batch = Vec::with_capacity(25);
+        while assets.peek().is_some() && control.wait() {
+            let guard = self.db.lock_thumbnail_writes()?;
+            let started = std::time::Instant::now();
+            while control.ready() && batch.len() < 25 && started.elapsed().as_millis() < 250 {
+                let Some((i, asset)) = assets.next() else {
+                    break;
+                };
+                let preview = extract_preview(self.db, cache, root, &asset, inspector);
+                if let Err(CheckedReadError::Other(err)) = &preview {
+                    self.report_error(root, &asset.local_path, err.to_string(), outcome);
+                }
+                self.sink.progress(IndexerProgressEvent {
+                    source_id: self.source_id,
+                    pass: IndexerPass::Metadata,
+                    phase_label: "Passata 2/3 — Estrazione anteprime".to_owned(),
+                    processed: i as u64 + 1,
+                    total,
+                    current_item: asset.rel_path.clone(),
+                    is_paused: None,
+                });
+                // Only Pass 1 can refresh stale catalog metadata.
+                if !matches!(preview, Err(CheckedReadError::StaleMetadata)) {
+                    batch.push((asset, preview.map_err(IpcError::from)));
+                }
+            }
+            if !batch.is_empty() {
+                let event = write_previews(self.db, self.source_id, &batch)?;
+                batch.clear();
+                drop(guard);
+                self.sink.batch_updated(event);
+            }
+        }
+        Ok(())
+    }
+
     fn flush_analysis(&mut self, updates: &mut Vec<FileAnalysis<'_>>) -> Result<(), IpcError> {
         let event = write_analysis(self.db, self.source_id, updates)?;
         self.stats.files_indexed += updates
@@ -421,6 +527,17 @@ impl<S: PipelineSink> Inventory<'_, S> {
             self.sink.batch_updated(event);
         }
         Ok(())
+    }
+
+    fn prune_cache(&mut self, cache: &Path, outcome: &mut FinishOutcome) -> Result<(), IpcError> {
+        prune_orphan_cache(self.db, cache, |relative, error| {
+            self.report_error(
+                cache,
+                relative,
+                format!("Impossibile rimuovere la miniatura dalla cache: {error}"),
+                outcome,
+            );
+        })
     }
 
     fn report_error(
@@ -450,6 +567,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
             processed,
             total,
             current_item: path.to_owned(),
+            is_paused: None,
         });
     }
 
@@ -461,6 +579,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
             processed: self.stats.files_indexed,
             total,
             current_item: self.current_item.clone(),
+            is_paused: None,
         });
     }
 }

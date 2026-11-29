@@ -67,19 +67,19 @@ Implementare in `meshcatalog-core::mesh` un layer unificato di parsing in stream
 
 ---
 
-## 4. Scoped Thumbnail Serving (`assetProtocol`) & Zero-Latency Hover Scrub
+## 4. Protocollo Miniature per ID (`mcthumb`) & Zero-Latency Hover Scrub
 
 ### Decisione
-- **Protocollo Asset Tauri v2 con scope minimo:** Abilitare in `src-tauri/tauri.conf.json` `app.security.assetProtocol` con `enable: true` e `scope: ["$APPLOCALDATA/cache/thumbs/**"]` (aggiornando la CSP `img-src` per consentire `asset: http://asset.localhost`). Le cartelle utente e Dropbox **non** vengono mai aggiunte allo scope del protocollo asset.
-- **Risoluzione URL O(1) senza IPC per card:** All'avvio, il frontend invoca una sola volta `get_thumbs_root()` per ottenere il percorso canonico di `%LOCALAPPDATA%\MeshCatalog\cache\thumbs`; ogni card compone l'URL locale tramite `convertFileSrc` combinando `thumbsRoot` e `thumbnail.relWebpPath` (`<ab>/<hash>.webp`).
+- **Protocollo URI asincrono Tauri v2:** Registrare `mcthumb` con `register_asynchronous_uri_scheme_protocol` e lasciare `assetProtocol` disabilitato. Accettare solo ID numerici positivi canonici prima di accedere a SQLite o al filesystem. Il lookup parametrizzato restituisce un percorso backend validato, letto con limiti di dimensione e `attr_guard` fuori dal thread WebView; si veda il [contratto](./contracts/tauri-ipc.md#21-protocollo-asincrono-mcthumb-cache-miniature-webp).
+- **URL per ID senza IPC per card:** `convertFileSrc(String(thumb.id), "mcthumb")` consente al browser di caricare e riusare gli asset immutabili. Nessun percorso, `invoke`, `Blob` o `ObjectURL` per miniatura.
 - **Hover Scrub a 4 angolazioni a zero re-render React:** Quando `thumbnail.frameCount === 4`, `ModelOrFileCard` usa un contenitore CSS con `background-image`, `background-size: 400% 100%` e `background-position-x: calc(var(--scrub-frame, 0) * 33.3333%)`. Il listener `onPointerMove` aggiorna direttamente la CSS custom property `--scrub-frame` (`0..3`) sul nodo DOM senza `setState` né re-render React, garantendo `< 16 ms` durante lo scorrimento e lo scrub.
 
 ### Rationale
 - Garantisce zero traffico IPC durante lo scroll e zero contesti WebGL nella griglia (Principio III).
-- Impedisce strutturalmente che la WebView possa mai accedere via `asset://` a file fuori dalla cache miniature locale (Principi I e II).
+- Un ID non offre accesso al filesystem e non cambia significato dopo la potatura. Solo le risposte WebP validate sono cacheabili come immutabili (Principi I–III).
 
 ### Alternatives Considered
-- **Custom URI scheme `thumb://` in Rust:** Valida alternativa, ma `assetProtocol` nativo di Tauri v2 è già gestito nativamente da `convertFileSrc` su Windows WebView2 e rispetta lo scope dichiarativo `$APPLOCALDATA/cache/thumbs/**` senza implementare range/MIME/caching HTTP manuali.
+- **`assetProtocol` con scope di directory:** Scartato perché espone percorsi al frontend e non consente di applicare la validazione di ID, record e attributi di residenza richiesta per ciascuna lettura.
 
 ---
 

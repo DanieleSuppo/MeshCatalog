@@ -238,7 +238,8 @@ fn metadata_only_pipeline_indexes_placeholders_and_cascades_without_writing_sour
         let actual: Vec<(String, String, i64, Option<String>, i64)> = conn.prepare(
             "SELECT filename, storage_state, index_pass, content_hash, size_bytes FROM files ORDER BY filename"
         )?.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?.collect::<Result<_, _>>()?;
-        assert_eq!(actual, vec![("Dragon.STL".into(), "local_resident".into(), 1, None, 8), ("placeholder-only.zip".into(), "cloud_placeholder".into(), 2, None, 11)]);
+        assert_eq!(actual, vec![("Dragon.STL".into(), "local_resident".into(), 1, None, 8), ("placeholder-only.zip".into(), "cloud_placeholder".into(), 3, None, 11)]);
+        assert_eq!(conn.query_row("SELECT preview_state || '/' || geometry_state FROM files WHERE storage_state='cloud_placeholder'", [], |r| r.get::<_, String>(0))?, "not_applicable/not_applicable");
         let root_name: String = conn.query_row("SELECT name FROM folders WHERE parent_id IS NULL AND rel_path = ''", [], |r| r.get(0))?;
         assert_eq!(root_name, "Test Library");
         let cloud: (String, bool, Option<String>) = conn.query_row("SELECT container_kind, has_cloud_placeholder, fingerprint FROM models WHERE primary_ext = 'zip'", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;

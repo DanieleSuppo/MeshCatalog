@@ -4,9 +4,11 @@ import { useCatalogRead, userMessage } from './api/useCatalogRead';
 import { CatalogGrid, EmptyCatalog } from './components/CatalogGrid';
 import { formatNumber, Icon, modelCountLabel } from './components/CatalogLabels';
 import { SourceSidebar } from './components/SourceSidebar';
-import { TextInspectorPanel } from './components/TextInspectorPanel';
+import { InspectorPanel } from './components/InspectorPanel';
+import { QuickLookModal } from './components/QuickLookModal';
+import { isImage, isMesh, isOnlineOnly } from './components/ViewerAsset';
 import { TopCommandBar } from './components/TopCommandBar';
-import type { FolderTreeNode, IndexerProgressEvent, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
+import type { FileCardDto, FolderTreeNode, IndexerProgressEvent, ModelCardDto, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
 
 function pathTo(nodes: FolderTreeNode[], id: number | null): FolderTreeNode[] {
   if (id === null) return [];
@@ -37,7 +39,7 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
       progressTimer = undefined;
       if (!alive || !latest) return;
       const p = latest;
-      setStatus(prev => ({ isRunning: true, activeSourceId: p.sourceId, pass: p.pass === 3 ? 2 : p.pass,
+      setStatus(prev => ({ isRunning: true, isPaused: p.isPaused ?? prev?.isPaused ?? false, activeSourceId: p.sourceId, pass: p.pass,
         phaseLabel: p.phaseLabel, processed: p.processed, total: p.total, currentItem: p.currentItem, recentErrors: prev?.recentErrors ?? [] }));
     };
     const subscriptions = [
@@ -73,16 +75,53 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
     setScanError(null);
     try { await ipc.start_index_scan(sourceId); await syncStatus(); refresh(); } catch (e) { setScanError(userMessage(e)); }
   };
-  const cancel = async () => { try { await ipc.cancel_index_scan(); await syncStatus(); } catch (e) { setScanError(userMessage(e)); } };
-  return { status, scanError, scan, cancel };
+  const control = async (action: () => Promise<void>) => {
+    try { await action(); await syncStatus(); } catch (e) { setScanError(userMessage(e)); }
+  };
+  return { status, scanError, scan, cancel: () => control(ipc.cancel_index_scan),
+    pause: () => control(ipc.pause_index_scan), resume: () => control(ipc.resume_index_scan) };
 }
 
 export function App() {
   const [revision, setRevision] = useState(0);
-  const [selection, select] = useState<{ modelId: number; itemId: number; revision: number } | null>(null);
+  const [selection, select] = useState<{ modelId: number | null; itemId: number; item: FileCardDto | ModelCardDto; revision: number } | null>(null);
+  const [pieceId, selectPiece] = useState<number>();
+  const [quickLook, setQuickLook] = useState(false);
+  const modelId = selection?.modelId ?? null;
+  const loadDetail = useCallback(() => modelId === null ? Promise.resolve(null) : ipc.get_model_detail(modelId), [modelId]);
+  const detail = useCatalogRead(loadDetail, selection?.revision ?? 0);
+  const selectedItem = selection?.item;
+  const itemFile = selectedItem && 'modelId' in selectedItem ? selectedItem : undefined;
+  const modelCard = selectedItem && 'containerKind' in selectedItem ? selectedItem : undefined;
+  const { files, pieces, defaultPiece } = useMemo(() => {
+    const files = detail.value?.files ?? [];
+    const pieces = files.filter(piece => isMesh(piece) || isImage(piece));
+    const defaultPiece = pieces.find(piece => isMesh(piece) && !isOnlineOnly(piece))
+      ?? pieces.find(piece => !isOnlineOnly(piece)) ?? pieces[0] ?? files[0];
+    return { files, pieces, defaultPiece };
+  }, [detail.value]);
+  const requestedFile = pieceId ?? itemFile?.id;
+  const matchedFile = useMemo(() => requestedFile === undefined ? undefined : files.find(piece => piece.id === requestedFile), [files, requestedFile]);
+  const selectedFile = matchedFile ?? itemFile ?? defaultPiece;
+  useEffect(() => {
+    if (!selectedItem) return;
+    const keyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && quickLook) { event.preventDefault(); setQuickLook(false); return; }
+      if (event.key !== ' ' || event.repeat || event.altKey || event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      const target = event.target;
+      if (!(target instanceof window.Element) || !target.closest(quickLook ? 'dialog.quick-look' : 'main.catalog-main')) return;
+      const control = target.closest('button,a[href],input,textarea,select,summary,[role="button"],[contenteditable]:not([contenteditable="false"])');
+      // Space on the selected grid card is the one exception to native control activation.
+      if (control && !control.matches('.grid-viewport .item-card[aria-pressed="true"]')) return;
+      event.preventDefault();
+      setQuickLook(open => !open);
+    };
+    window.addEventListener('keydown', keyDown);
+    return () => window.removeEventListener('keydown', keyDown);
+  }, [selectedItem, quickLook]);
   const refresh = useCallback((changedModels?: ReadonlySet<number>) => {
     setRevision(v => v + 1);
-    select(s => s && (!changedModels || changedModels.has(s.modelId)) ? { ...s, revision: s.revision + 1 } : s);
+    select(s => s && (!changedModels || (s.modelId !== null && changedModels.has(s.modelId))) ? { ...s, revision: s.revision + 1 } : s);
   }, []);
   const indexer = useIndexer(refresh);
   const [activeSourceFilter, setFilter] = useState<SourceFilter>('all');
@@ -104,16 +143,16 @@ export function App() {
   const scope = trail.at(-1)?.name ?? source?.name ?? (activeSourceFilter === 'local' ? 'Sorgenti locali' : 'Tutte le sorgenti');
 
   const navigate = (sourceId: number | null, folderId: number | null) => {
-    setSource(sourceId); setFolder(folderId); select(null); setNavOpen(false); heading.current?.focus({ preventScroll: true });
+    setSource(sourceId); setFolder(folderId); select(null); setQuickLook(false); setNavOpen(false); heading.current?.focus({ preventScroll: true });
   };
   const changeFilter = (filter: SourceFilter) => { setFilter(filter); navigate(null, null); };
   useEffect(() => {
     if (activeSourceId === null || !tree.value || !sources.value) return;
-    if (!source) { setSource(null); setFolder(null); select(null); return; }
+    if (!source) { setSource(null); setFolder(null); select(null); setQuickLook(false); return; }
     // Pass 2 may absorb a provisional folder. Stay inside the source instead of showing a dead scope.
     if (!trail.length) {
       const rootId = tree.value.find(n => n.sourceId === activeSourceId)?.id ?? null;
-      if (rootId !== activeFolderId) { setFolder(rootId); select(null); }
+      if (rootId !== activeFolderId) { setFolder(rootId); select(null); setQuickLook(false); }
     }
   }, [activeSourceId, activeFolderId, tree.value, sources.value, source, trail]);
   useEffect(() => {
@@ -136,16 +175,17 @@ export function App() {
     setBusy(id); setActionError(null);
     try { await ipc.remove_source(id); refresh(); } catch (e) { setActionError(userMessage(e)); } finally { setBusy(null); }
   };
-  const inspect = (modelId: number, itemId: number) => {
+  const inspect = (modelId: number | null, itemId: number, item: FileCardDto | ModelCardDto) => {
     opener.current = document.activeElement as HTMLElement;
-    select({ modelId, itemId, revision: 0 });
+    select({ modelId, itemId, item, revision: 0 }); selectPiece(undefined); setQuickLook(false);
   };
-  const closeInspector = () => { select(null); (opener.current?.isConnected ? opener.current : heading.current)?.focus(); };
+  const closeInspector = () => { select(null); setQuickLook(false); (opener.current?.isConnected ? opener.current : heading.current)?.focus(); };
   const firstRun = sources.value?.length === 0;
   const hasContent = page && (page.subfolders.length > 0 || page.items.length > 0);
   return <div className="studio-shell" data-nav-open={navOpen}>
     <TopCommandBar status={indexer.status} scanError={indexer.scanError} onScanAll={() => void indexer.scan()} onCancelScan={indexer.cancel}
-      viewMode={viewMode} onView={mode => { setView(mode); select(null); }} searchText={searchText} onSearch={value => { setSearchText(value); select(null); }}
+      onPauseScan={indexer.pause} onResumeScan={indexer.resume}
+      viewMode={viewMode} onView={mode => { setView(mode); select(null); setQuickLook(false); }} searchText={searchText} onSearch={value => { setSearchText(value); select(null); setQuickLook(false); }}
       queryTimeMs={page?.queryTimeMs} hasSources={!!sources.value?.length} navOpen={navOpen} onToggleNav={() => setNavOpen(open => !open)} />
     <SourceSidebar sources={sources.value ?? []} tree={tree.value ?? []} activeFolderId={activeFolderId} activeSourceId={activeSourceId} activePath={trail}
       filter={activeSourceFilter} onFilter={changeFilter} onNavigate={navigate} actionError={actionError || sources.error || tree.error || null}
@@ -164,6 +204,11 @@ export function App() {
           {text ? <button onClick={() => setSearchText('')}>Cancella ricerca</button> : firstRun ? <button onClick={addFolder}>Aggiungi cartella</button> : null}
         </EmptyCatalog> : null}
     </main>
-    <TextInspectorPanel modelId={selection?.modelId ?? null} revision={selection?.revision ?? 0} onClose={closeInspector} />
+    <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
+      detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}
+      onClose={closeInspector} quickLook={quickLook} />
+    {quickLook && selectedItem && <QuickLookModal title={detail.value?.displayTitle ?? modelCard?.displayTitle ?? itemFile?.filename ?? 'QuickLook'}
+      file={selectedFile} pieces={pieces} preview={detail.value?.heroThumbnail ?? modelCard?.heroThumbnail} error={detail.error}
+      onSelect={selectPiece} onClose={() => setQuickLook(false)} />}
   </div>;
 }

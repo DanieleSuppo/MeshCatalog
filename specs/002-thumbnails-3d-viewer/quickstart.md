@@ -14,7 +14,7 @@ Questa guida definisce i prerequisiti, i comandi di verifica automatica in **WSL
 - **Node.js 22 LTS** (`>= 22.12.0`) + `npm` con `package-lock.json` aggiornato (`three`, `@react-three/fiber` v9, `@react-three/drei` v10).
 - Nessun server grafico X11/Wayland o GPU hardware richiesto per i test di `meshcatalog-core` (i test di pipeline Passata 2/3 usano il renderer deterministico `MockThumbnailRenderer`).
 
-### Su Windows 10/11 (Headless `wgpu`, Asset Protocol, Three.js WebView2 & Smart Sync)
+### Su Windows 10/11 (Headless `wgpu`, `mcthumb`, Three.js WebView2 & Smart Sync)
 - **Rust toolchain (`x86_64-pc-windows-msvc`)** + Visual Studio C++ Build Tools.
 - **Node.js LTS** + **Edge WebView2 Runtime** con supporto WebGL2.
 - **Tauri CLI v2** (`npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked`).
@@ -25,12 +25,14 @@ Questa guida definisce i prerequisiti, i comandi di verifica automatica in **WSL
 
 1. **Verifica formattazione, lint e test di `meshcatalog-core`:**
    ```bash
-   cargo fmt --check --manifest-path src-tauri/Cargo.toml
+   export PATH="$HOME/.cargo/bin:$PATH"
+   cargo fmt --all --check --manifest-path src-tauri/Cargo.toml
    cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings
    cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core
    ```
    **Esiti attesi:**
    - **Migrazione `004` & Upgrade M1 $\rightarrow$ M2:** Apertura di un database M1 v3 aggiorna a v4 preservando modelli/file/FTS5, marcando i `local_resident`/`zip_entry` esistenti come pendenti per Passata 2/3 e i `cloud_placeholder` come `not_applicable`; la riesecuzione dell'auto-resume non riaccoda i file in stato terminale (`skipped_size`, `skipped_triangles`, `failed`, `not_applicable`).
+   - **Consegna miniature:** testare il servizio con ID non canonici, percorsi DB non validi, cache non residente, lettura limitata e assenza di riuso degli ID dopo la potatura.
    - **Estrattore Passata 2 (`FR-001`..`FR-003`):**
      - Immagini creator valide (`.jpg`/`.png`/`.webp`, anche da `.zip` e non associate `model_id = NULL`) convertite in `%LOCALAPPDATA%\MeshCatalog\cache\thumbs\<ab>\<hash>.webp`; banner/loghi e icone `< 48 px` scartati quando esistono render validi.
      - `.3mf` con `Metadata/plate_1.png` estratto in memoria senza scrivere su disco utente.
@@ -54,6 +56,34 @@ Questa guida definisce i prerequisiti, i comandi di verifica automatica in **WSL
    - Zero errori `tsc --noEmit`; Three.js (`ThreeViewport`) isolato in chunk lazy separato nel build Vite.
    - Test automatizzati su `ModelOrFileCard` (hover scrub 4 viste, fallback pulito, selezionabilità immagini `modelId === null` senza chiamare `get_model_detail`), `TopCommandBar` (`Pausa` / `Riprendi` / `Annulla` su Passata 1–3), gating `QuickLook` con `Spazio` fuori dai campi di input e coordinamento singola istanza 3D tra Inspector e QuickLook.
 
+### Evidenza WSL2 — recupero T031–T040
+
+- `cargo fmt --all --check --manifest-path src-tauri/Cargo.toml` e `cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings`: passati.
+- `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core`: 66 passati, 0 falliti, 1 ignorato (richiede un adapter `wgpu` nativo). I due test binari `m2_viewer_loader_tests` e `thumbnail_serving_tests` hanno totalizzato 7 test passati.
+- Node `22.23.2`, npm `10.9.8`: `npm ci`, `npm test` (19 passati, 0 falliti) e `npm run build` passati. `tsc --noEmit` senza errori; `ThreeViewport` e `three` restano chunk lazy (196 e 687 kB minificati). Vite segnala la dimensione di `three` e può segnalare la chiusura dello scanner di dipendenze nei test SSR senza far fallire il comando.
+- `mcthumb`: verificati il collegamento del callback asincrono nell'app, CSP e `assetProtocol` disattivato. I test WSL2 coprono gli ID canonici, il percorso hash confinato, il guard, l'integrità dei byte e il mancato riuso degli ID. Il probe registrato `thumbnail_webview.rs` e i test HTTP dell'adapter restano da eseguire su Windows.
+- Audit statico T041 (Principi I–V): scritture applicative nel data root, letture dati utente sotto `attr_guard`, `assetProtocol` disattivato e `mcthumb` per soli ID con letture protette della cache. Nessun WebGL nelle card; Inspector e QuickLook si escludono per il montaggio di `ThreeViewport`. Nessun configuratore di tassonomia né SDK proprietario nuovo.
+- JSDOM verifica che Spazio non venga intercettato nei campi editabili, non l'inserimento nativo del carattere. Restano T042 e i rilievi reali WebView2/Win32/Dropbox, `wgpu`, memoria WebGL e tempi dello Scenario C.
+
+---
+
+### Evidenza WSL2 — T041, confinamento SQLite all'avvio
+
+- `Database::open` verifica la directory e gli antenati con `attr_guard`, poi controlla `catalog.db`, `-journal`, `-wal` e `-shm` prima di aprire SQLite. Accetta file assenti o file regolari residenti con un solo hard link. Su Win32 rifiuta reparse/recall sui file; per il conteggio degli hard link usa un handle di soli metadati, senza seguire reparse point. Writer e reader usano `SQLITE_OPEN_NOFOLLOW` come difesa aggiuntiva dove supportata dal VFS; `temp_store=MEMORY` resta invariato.
+- `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --test sqlite_startup_confinement`: prima della correzione 4 test falliti e 1 passato; dopo, 7 passati. Coperti symlink anche pendenti, hard link a target esterni, antenato collegato, sidecar non regolari e riapertura WAL con `-wal`/`-shm` regolari esistenti. I test negativi verificano che SQLite non crei o modifichi i target e non rimuova i link. Passato anche il test con attributi Win32 simulati di recall e reparse.
+- Con `PATH="$HOME/.cargo/bin:$PATH"`: `cargo fmt --all --check --manifest-path src-tauri/Cargo.toml`, `cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings` e `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core` passati (72 passati, 1 ignorato per adapter `wgpu` nativo). Con Node `22.23.2` e npm `10.9.8`, `npm ci && npm run build && npm test` è passato. Due riesecuzioni di `npm test` hanno riportato 19 passati e 1 fallito: attività asincrona dopo il teardown in `tests/viewer-resources.test.mjs` (`ReferenceError: window is not defined`). Il frontend non è stato modificato per T041; restano anche le segnalazioni Vite non bloccanti già note.
+- Il controllo copre gli elementi preesistenti. Non rende atomici i successivi accessi del VFS se un altro processo rimpiazza directory o file; non è una sandbox per contenuti SQLite manomessi. Il ramo NTFS/Win32 non è stato eseguito nativamente in questo gate WSL2.
+
+---
+
+### Evidenza WSL2 — correzioni della revisione peer
+
+- Regressioni riprodotte prima delle correzioni: perdita miniatura su transizione *Online-Only*, metadati obsoleti marcati `failed`, apertura SQLite con solo nome file rifiutata, rimozione cache bloccata che interrompe la scansione e `Spazio` intercettato sul pulsante Inspector. Dopo la correzione passano anche i test per badge e blocco IPC delle voci ZIP ancora presenti dopo Passata 1. Una prima variante conservava quelle voci dopo una scansione completa: il test M1 `incomplete_or_cancelled_scans_cannot_prune_unobserved_history` ha rilevato il cambio. Ripristinata la rimozione M1 a scansione completa; nessuna apertura ZIP *Online-Only*.
+- Con `PATH="$HOME/.cargo/bin:$PATH"`, passati `cargo fmt --all --check --manifest-path src-tauri/Cargo.toml`, `cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings` e `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core` (78 passati, 0 falliti, 1 ignorato per adapter `wgpu` nativo). Coperti anche bootstrap solo sotto la base dati esistente, riapertura con percorso relativo e avviso recuperabile su rimozione cache negata (errore I/O simulato, nessun file utente).
+- Riprodotto `ReferenceError: window is not defined` dopo il teardown di `viewer-resources` durante una ripetizione della suite prima della correzione. Il test ora attende `act` per commit e unmount prima di rimuovere JSDOM; disattiva la discovery Vite inutilizzata dal suo server SSR. Non intercetta eccezioni asincrone e verifica ancora il numero esatto di `dispose()`.
+- Node `22.23.2`, npm `10.9.8`: `npm run build` e `npm test` passati (21/21 in tre esecuzioni complete, incluso il nuovo test di regressione Spazio sulla card immagine non selezionata). `node --test tests/viewer_and_scrub.test.mjs` verde anche in esecuzione focalizzata (7/7); `node --test tests/viewer-resources.test.mjs` passato 3 volte (1/1 ciascuna). Chunk `ThreeViewport` lazy (195,77 kB) e `three` separato (687,49 kB); restano gli avvisi non bloccanti Vite su dimensioni e discovery negli altri test SSR.
+- T042 resta aperto: WebView2, scorciatoie native, Win32/NTFS, DX12/WARP, misure di idratazione Dropbox e budget di tempo/memoria non verificati in WSL2. Se la directory dati di sistema è assente o non sicura, l'app si ferma senza crearla né attraversarla.
+
 ---
 
 ## 3. Validazione End-to-End su Windows 10/11 (`x86_64-pc-windows-msvc`)
@@ -67,6 +97,8 @@ cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-win
 cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace
 npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked
 ```
+
+Eseguire il test d'integrazione del protocollo Tauri registrato con i test del workspace. Verificare in WebView2 che la griglia usi URL `mcthumb` per soli ID, che le risposte WebP valide siano `immutable` e che i fallimenti non lo siano. `assetProtocol` deve restare disattivato.
 
 ### Scenario A — Zero-Hydration & Integrità Read-Only in Passata 2 e 3 (`SC-001`, `SC-002`)
 1. Aprire una sorgente locale mista contenente file/ZIP residenti e segnaposto Dropbox *Online-Only* (immagini, `.3mf`, `.lys`, `.lyt`, `.stl`, `.zip`).
@@ -85,4 +117,4 @@ npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked
 1. Popolare/aprire una vista con `10.000+` elementi dotati di miniature in cache; scorrere velocemente e passare il cursore orizzontalmente sulle schede generate da `wgpu`.
 2. Selezionare un pack multi-file (o `.zip`) nell'Inspector: verificare apertura iniziale in **2D/metadati**, attivare **"Carica vista 3D"**, verificare cambio pezzo dentro lo `.zip` e ritorno a **2D** selezionando un'altra scheda.
 3. Premere `Spazio` sulla griglia per aprire **QuickLook**: verificare orbita/pan/zoom/reset, toggle **wireframe / griglia / assi**, lettura `mm` e triangoli, conferma esplicita su mesh tra `100–500 MB`, anteprima 2D su immagine singola (`modelId === null`), chiusura con `Spazio` o `Esc` e stabilità memoria su 20 aperture/chiusure consecutive.
-4. Verificare che premendo `Spazio` dentro la barra di ricerca venga inserito normalmente uno spazio senza aprire il QuickLook.
+4. Verificare che `Spazio` inserisca normalmente un carattere nella barra di ricerca. Con una scheda selezionata, verificare che `Spazio` attivi il pulsante con focus (per esempio `Pausa`, `Carica vista 3D` o `Chiudi QuickLook`) senza intercettazione da parte della scorciatoia.

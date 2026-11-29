@@ -63,6 +63,8 @@ ul, ol { list-style: none; padding: 0; }
 .status-dot { flex: 0 0 6px; height: 6px; border-radius: 50%; background: var(--muted); }
 .status-dot.running, progress { accent-color: var(--accent); }
 .status-dot.running { background: var(--accent); }
+.status-dot.paused { background: var(--warning); }
+.scan-controls { display: inline-flex; gap: 4px; }
 progress { width: 64px; height: 5px; }
 .query-time { margin-left: auto; white-space: nowrap; }
 .query-time .number { color: var(--studio-text); margin-left: 4px; }
@@ -114,6 +116,9 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .section-row .number, .file-heading .number { margin-left: 7px; }
 .catalog-card { display: flex; flex-direction: column; min-width: 0; padding: 14px; text-align: start; color: var(--studio-text); background: var(--studio-surface); border: 1px solid var(--studio-border); border-radius: 7px; overflow: hidden; }
 .catalog-card[aria-pressed='true'] { border-color: var(--accent); }
+.item-card[role='button'] { cursor: pointer; }
+.item-card .thumbnail { width: min(100%, 126px); }
+.item-card:has(.thumbnail) .card-title { margin-top: 5px; }
 .card-line, .card-foot { display: flex; align-items: center; gap: 7px; }
 .folder-card .card-line > .icon { color: var(--accent); }
 .folder-card .card-line > .icon:last-child { margin-left: auto; width: 12px; color: var(--muted); }
@@ -126,6 +131,11 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .format-badge { padding: 3px 7px; font-size: .75rem; font-weight: 650; letter-spacing: .035em; color: var(--badge-format-text); background: var(--badge-format-background); }
 .cloud-badge { color: var(--badge-cloud-text); background: var(--badge-cloud-background); font-size: .6875rem; padding: 2px 5px; }
 .card-title { margin-top: 13px; }
+.thumbnail { position: relative; display: block; aspect-ratio: 1; width: min(100%, 152px); margin: 0 auto 8px; overflow: hidden; border-radius: 4px; background: var(--studio-background) center / contain no-repeat; }
+.thumbnail[data-frames='4'] { background-size: 400% 100%; background-position-x: calc(var(--scrub-frame, 0) * 33.333333%); }
+.scrub-dots { position: absolute; inset: auto 0 5px; display: flex; justify-content: center; gap: 4px; pointer-events: none; }
+.scrub-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); }
+.scrub-dots::after { content: ''; position: absolute; left: calc(50% - 16px + var(--scrub-frame, 0) * 9px); width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
 .empty-catalog { margin: auto; padding: 32px; max-width: 420px; text-align: center; }
 .empty-catalog > .icon { width: 42px; height: 42px; color: var(--accent); }
 .empty-catalog h2 { margin: 10px 0 5px; font-size: 1.25rem; }
@@ -148,6 +158,20 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .inspector-files { flex: 1; overflow: auto; min-height: 60px; }
 .inspector-files li { display: grid; align-content: center; gap: 3px; min-height: 64px; padding: 6px 16px; border-bottom: 1px solid var(--studio-border); font-size: .8125rem; }
 .inspector-files small { font-size: .75rem; }
+.inspector-switch { display: flex; align-items: center; gap: 4px; }
+.inspector-switch [aria-pressed='true'] { background: var(--active); color: var(--accent); }
+.quick-look { max-width: min(960px, 96vw); width: 100%; max-height: 92vh; padding: 16px; overflow: auto; border: 1px solid var(--control-edge); border-radius: 8px; color: var(--studio-text); background: var(--studio-surface); }
+.quick-look::backdrop { background: rgb(0 0 0 / 65%); }
+.viewer-image { display: block; max-width: 100%; max-height: 72vh; margin-inline: auto; object-fit: contain; }
+.viewer-tools { display: flex; flex-wrap: wrap; gap: 4px; margin: 8px 0; }
+.viewer-tools [aria-pressed='true'], .inspector-piece[aria-pressed='true'] { color: var(--accent); background: var(--active); }
+.viewport-canvas { width: 100%; height: clamp(200px, 40vh, 420px); overflow: hidden; border-radius: 5px; background: var(--studio-surface); }
+.quick-look .viewport-canvas { height: min(60vh, 640px); }
+.inspector-switch, .mesh-metrics, .viewer-piece-label { margin: 8px 0; }
+.mesh-metrics { color: var(--muted); font-variant-numeric: tabular-nums; }
+.viewer-piece-label { display: flex; align-items: center; gap: 8px; }
+.viewer-piece-label select { min-width: 0; max-width: 100%; color: inherit; background: var(--studio-background); padding: 5px; border: 1px solid var(--control-edge); border-radius: 4px; }
+.inspector-piece { display: grid; text-align: start; padding: 2px 4px; border-color: transparent; }
 @media (min-width: 1500px) { :root { --rail: 244px; --inspector: 290px; --gutter: 28px; } }
 @media (max-width: 1080px) {
   :root { --rail: 194px; --inspector: 216px; --gutter: 16px; }

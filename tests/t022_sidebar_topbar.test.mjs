@@ -78,7 +78,7 @@ test('T022 sidebar maps overlap and invalid path codes to user-facing messages',
 test('T022 topbar renders scan-all action and idle pill', () => {
   const html = renderToStaticMarkup(
     TopCommandBar({
-      status: { isRunning: false, activeSourceId: null, pass: null, phaseLabel: null, processed: 0, total: 0, currentItem: null, recentErrors: [] },
+      status: { isRunning: false, isPaused: false, activeSourceId: null, pass: null, phaseLabel: null, processed: 0, total: 0, currentItem: null, recentErrors: [] },
       onScanAll: noop,
       onCancelScan: noop,
     }),
@@ -90,12 +90,15 @@ test('T022 topbar renders scan-all action and idle pill', () => {
 test('T022 topbar renders running progress pill with cancel', () => {
   const html = renderToStaticMarkup(
     TopCommandBar({
-      status: { isRunning: true, activeSourceId: 1, pass: 1, phaseLabel: 'Inventario cartelle', processed: 40, total: 100, currentItem: 'D:\\Stampa3D', recentErrors: [] },
+      status: { isRunning: true, isPaused: false, activeSourceId: 1, pass: 1, phaseLabel: 'Inventario cartelle', processed: 40, total: 100, currentItem: 'D:\\Stampa3D', recentErrors: [] },
       onScanAll: noop,
       onCancelScan: noop,
+      onPauseScan: noop,
+      onResumeScan: noop,
     }),
   );
   assert.match(html, /Passata 1/);
+  assert.match(html, /Pausa/);
   assert.match(html, /Inventario cartelle/);
   assert.match(html, /40/);
   assert.match(html, /Annulla/);

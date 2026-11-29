@@ -1,19 +1,23 @@
 use std::{
     collections::{BTreeMap, VecDeque},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
     time::Instant,
 };
 
 use meshcatalog_core::{
     contracts::{
-        IndexerBatchUpdatedEvent, IndexerCompletedEvent, IndexerErrorEvent, IndexerProgressEvent,
-        ScanPass, ScanStatusDto,
+        IndexerBatchUpdatedEvent, IndexerCompletedEvent, IndexerErrorEvent, IndexerPass,
+        IndexerProgressEvent, ScanStatusDto,
     },
     db::Database,
     error::IpcError,
-    pipeline::{run_scan, PipelineSink, INVENTORY_LABEL},
+    pipeline::{
+        run_graphics_scan, run_pending_passes, GraphicsPasses, PauseGate, PipelineSink,
+        INVENTORY_LABEL,
+    },
     scanner::attr_guard::OsMetadataInspector,
+    thumbs::renderer::MeshThumbnailRenderer,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -24,6 +28,8 @@ pub(crate) struct ScannerService(Arc<Service>);
 
 struct Service {
     db: Arc<Database>,
+    cache: PathBuf,
+    renderer: Arc<dyn MeshThumbnailRenderer>,
     // Serialize source selection and removal without blocking progress/status readers on the DB.
     source_gate: Mutex<()>,
     state: Mutex<ScanState>,
@@ -38,6 +44,8 @@ struct ScanState {
 
 struct ActiveSource {
     token: Arc<CancellationToken>,
+    gate: Arc<PauseGate>,
+    starting_pass: IndexerPass,
     running: bool,
     progress: Option<IndexerProgressEvent>,
 }
@@ -50,9 +58,15 @@ pub(crate) enum ScanEvent {
 }
 
 impl ScannerService {
-    pub(crate) fn new(db: Arc<Database>) -> Self {
+    pub(crate) fn new(
+        db: Arc<Database>,
+        cache: PathBuf,
+        renderer: Arc<dyn MeshThumbnailRenderer>,
+    ) -> Self {
         Self(Arc::new(Service {
             db,
+            cache,
+            renderer,
             source_gate: Mutex::new(()),
             state: Mutex::default(),
             released: Condvar::new(),
@@ -85,6 +99,32 @@ impl ScannerService {
         if source_id.is_some() && ids.is_empty() {
             return Err(IpcError::SourceNotFound);
         }
+        self.schedule(ids, source_id, IndexerPass::Inventory, emit)
+    }
+
+    pub(crate) fn resume_pending_at_startup(
+        &self,
+        emit: impl FnMut(ScanEvent) + Send + 'static,
+    ) -> Result<(), IpcError> {
+        let _gate = self.source_gate();
+        self.schedule(
+            self.0.db.sources_with_pending_graphics()?,
+            None,
+            IndexerPass::Metadata,
+            emit,
+        )
+    }
+
+    fn schedule(
+        &self,
+        ids: Vec<i64>,
+        source_id: Option<i64>,
+        starting_pass: IndexerPass,
+        emit: impl FnMut(ScanEvent) + Send + 'static,
+    ) -> Result<(), IpcError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         let mut state = self.state();
         if ids.iter().any(|id| state.active.contains_key(id)) {
             return Err(IpcError::ScanAlreadyRunning);
@@ -100,6 +140,8 @@ impl ScannerService {
                 id,
                 ActiveSource {
                     token,
+                    gate: Arc::new(PauseGate::default()),
+                    starting_pass,
                     running: false,
                     progress: None,
                 },
@@ -118,11 +160,44 @@ impl ScannerService {
         self.state().active.retain(|&id, source| {
             if source_id.is_none_or(|selected| selected == id) {
                 source.token.cancel();
+                source.gate.wake();
                 source.running
             } else {
                 true
             }
         });
+    }
+
+    pub(crate) fn set_paused(
+        &self,
+        source_id: Option<i64>,
+        paused: bool,
+    ) -> Vec<IndexerProgressEvent> {
+        self.state()
+            .active
+            .iter_mut()
+            .filter_map(|(&id, source)| {
+                if source_id.is_some_and(|selected| selected != id) {
+                    return None;
+                }
+                source.gate.set_paused(paused);
+                let mut event = source
+                    .progress
+                    .clone()
+                    .unwrap_or_else(|| IndexerProgressEvent {
+                        source_id: id,
+                        pass: source.starting_pass,
+                        phase_label: starting_label(source.starting_pass).into(),
+                        processed: 0,
+                        total: 0,
+                        current_item: String::new(),
+                        is_paused: None,
+                    });
+                event.is_paused = Some(paused);
+                source.progress = Some(event.clone());
+                Some(event)
+            })
+            .collect()
     }
 
     pub(crate) fn remove(&self, source_id: i64) -> Result<(), IpcError> {
@@ -147,13 +222,14 @@ impl ScannerService {
         let progress = current.and_then(|(_, active)| active.progress.as_ref());
         ScanStatusDto {
             is_running: current.is_some(),
+            is_paused: current.is_some_and(|(_, source)| source.gate.is_paused()),
             active_source_id: current.map(|(&id, _)| id),
-            pass: current.map(|_| match progress.map(|p| p.pass) {
-                Some(meshcatalog_core::contracts::IndexerPass::Metadata) => ScanPass::Metadata,
-                _ => ScanPass::Inventory,
-            }),
-            phase_label: current.map(|_| {
-                progress.map_or_else(|| INVENTORY_LABEL.to_owned(), |p| p.phase_label.clone())
+            pass: current.map(|(_, source)| progress.map_or(source.starting_pass, |p| p.pass)),
+            phase_label: current.map(|(_, source)| {
+                progress.map_or_else(
+                    || starting_label(source.starting_pass).into(),
+                    |p| p.phase_label.clone(),
+                )
             }),
             processed: progress.map_or(0, |p| p.processed),
             total: progress.map_or(0, |p| p.total),
@@ -173,6 +249,14 @@ impl ScannerService {
 
     fn state(&self) -> MutexGuard<'_, ScanState> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+fn starting_label(pass: IndexerPass) -> &'static str {
+    if pass == IndexerPass::Metadata {
+        "Passata 2/3 — Ripresa anteprime"
+    } else {
+        INVENTORY_LABEL
     }
 }
 
@@ -216,26 +300,41 @@ impl Job {
             },
         };
         while let Some((&id, token)) = self.pending.first_key_value() {
-            let claimed = self
-                .service
-                .state()
-                .reservation(id, token)
-                .map(|source| {
-                    source.running = true;
-                })
-                .is_some();
-            if !claimed {
+            let reservation = self.service.state().reservation(id, token).map(|source| {
+                source.running = true;
+                (source.starting_pass, source.gate.clone())
+            });
+            let Some((starting_pass, gate)) = reservation else {
                 sink.completed.cancelled = true;
                 self.pending.remove(&id);
                 continue;
-            }
-            match run_scan(
-                &self.service.0.db,
-                id,
-                &OsMetadataInspector,
-                token,
-                &mut sink,
-            ) {
+            };
+            let service = &self.service.0;
+            let graphics = GraphicsPasses {
+                cache: &service.cache,
+                renderer: service.renderer.as_ref(),
+                gate: &gate,
+            };
+            let stats = if starting_pass == IndexerPass::Metadata {
+                run_pending_passes(
+                    &service.db,
+                    id,
+                    &OsMetadataInspector,
+                    token,
+                    &mut sink,
+                    graphics,
+                )
+            } else {
+                run_graphics_scan(
+                    &service.db,
+                    id,
+                    &OsMetadataInspector,
+                    token,
+                    &mut sink,
+                    graphics,
+                )
+            };
+            match stats {
                 Ok(stats) => {
                     sink.completed.cancelled |= stats.cancelled;
                     sink.completed.models_indexed += stats.models_indexed;
@@ -275,8 +374,9 @@ struct EventSink<F> {
 }
 
 impl<F: FnMut(ScanEvent)> PipelineSink for EventSink<F> {
-    fn progress(&mut self, event: IndexerProgressEvent) {
+    fn progress(&mut self, mut event: IndexerProgressEvent) {
         if let Some(source) = self.service.state().active.get_mut(&event.source_id) {
+            event.is_paused = Some(source.gate.is_paused());
             source.progress = Some(event.clone());
         }
         (self.emit)(ScanEvent::Progress(event));
@@ -302,7 +402,16 @@ impl<F: FnMut(ScanEvent)> PipelineSink for EventSink<F> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meshcatalog_core::thumbs::{initialize_cache, renderer::MockThumbnailRenderer};
     use std::{fs, sync::mpsc, time::Duration};
+
+    fn test_service(db: &Arc<Database>, root: &Path) -> ScannerService {
+        ScannerService::new(
+            db.clone(),
+            initialize_cache(&root.join("app")).unwrap(),
+            Arc::new(MockThumbnailRenderer),
+        )
+    }
 
     #[test]
     fn scan_all_rejects_an_overlapping_run_without_reserving_other_sources() {
@@ -317,7 +426,7 @@ mod tests {
         fs::write(b.join("other.obj"), []).unwrap();
         let a = db.add_local_source(&a, None).unwrap();
         let b = db.add_local_source(&b, None).unwrap();
-        let service = ScannerService::new(db.clone());
+        let service = test_service(&db, &root);
         let (first_tx, first_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
         let mut first_progress = true;
@@ -373,7 +482,7 @@ mod tests {
         fs::write(b.join("mesh.stl"), b"mesh").unwrap();
         let a_id = db.add_local_source(&a, None).unwrap();
         let b_id = db.add_local_source(&b, None).unwrap();
-        let service = ScannerService::new(db.clone());
+        let service = test_service(&db, &root);
         let deadline = Duration::from_secs(5);
         let (first_tx, first_rx) = mpsc::channel();
         let (resume_tx, resume_rx) = mpsc::channel();
@@ -462,11 +571,11 @@ mod tests {
         let resident = root.join("resident");
         fs::create_dir(&missing).unwrap();
         fs::create_dir(&resident).unwrap();
-        fs::write(resident.join("model.stl"), []).unwrap();
+        fs::write(resident.join("model.stl"), b"solid test\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid test\n").unwrap();
         let unavailable_id = db.add_local_source(&missing, None).unwrap();
         let resident_id = db.add_local_source(&resident, None).unwrap();
         fs::remove_dir(&missing).unwrap();
-        let service = ScannerService::new(db.clone());
+        let service = test_service(&db, &root);
         let (tx, rx) = mpsc::channel();
         service
             .start(None, move |event| tx.send(event).unwrap())

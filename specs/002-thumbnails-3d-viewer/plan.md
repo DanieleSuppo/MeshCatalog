@@ -8,7 +8,7 @@
 La Milestone M2 completa la pipeline grafica locale di **MeshCatalog** in continuità diretta con il core M1 (`001-core-local-indexer`), mantenendo rigorosamente l'invariante di sola lettura e l'anti-idratazione Win32:
 - **Passata 2 (Estrazione Anteprime Native & Tier 1):** Riconoscimento ed estrazione in RAM (senza scrivere o estrarre file nelle cartelle utente) di immagini creator `.jpg`/`.jpeg`/`.png`/`.webp` (con filtro euristico anti-banner/loghi e supporto alle immagini non associate `model_id = NULL`), render di piastra `Metadata/plate_*.png` dai `.3mf`, anteprime `preview.png` dai `.lys` senza SDK proprietari e riferimenti `.stl` dai `.lyt` (persistiti in `file_references`), salvati come `.webp` `256×256` deduplicati per `cache_key` esclusivamente sotto `%LOCALAPPDATA%\MeshCatalog\cache\thumbs\<ab>\<hash>.webp`.
 - **Passata 3 (Analisi Geometrica & Rendering Headless `wgpu` a Due Fasi):** Parsing open-source di `.stl` (binario e ASCII), `.obj`, `.ply`, `.glb` (`m -> mm`) e `.3mf` (`unit` -> `mm` + trasformazioni componenti) per calcolo di `triangle_count`, `bbox_x/y/z_mm` e selezione del pezzo principale (`triangoli × diagonale`, evitando micro-pezzi `< 2.000` triangoli). Rendering headless multi-angolo a 4 viste (`1024×256` `.webp` clay studio) eseguito prima sulle copertine mancanti / `single_file` (Fase 3A) e poi sulle restanti mesh dei pack (Fase 3B), saltando in stato terminale file `> 100 MB` o `> 3M` triangoli. Ripresa automatica all'avvio per record pendenti e controlli UI **Pausa / Riprendi / Annulla**.
-- **Griglia Zero-Latency & Singolo Viewer 3D On-Demand:** Servizio sicuro delle miniature tramite `assetProtocol` Tauri v2 limitato al solo `$APPLOCALDATA/cache/thumbs/**`, card con *Hover Scrub* a 4 angolazioni a zero WebGL (`< 16 ms` per fotogramma) e singola istanza lazy-loaded di `Three.js` (`@react-three/fiber` v9 + `@react-three/drei` v10) montata su richiesta nell'Inspector (sempre aperto in 2D al cambio scheda) o nel **QuickLook** (`Spazio` / `Esc`), con caricamento binario `MSH1` da disco o `.zip` residente, soglie `100 MB / 500 MB / 3M triangoli`, anteprima 2D per immagini e blocco sicuro su *Online-Only*.
+- **Griglia Zero-Latency & Singolo Viewer 3D On-Demand:** Servizio sicuro delle miniature tramite protocollo asincrono Tauri v2 `mcthumb`, con soli ID immutabili e accesso limitato alla cache locale, card con *Hover Scrub* a 4 angolazioni a zero WebGL (`< 16 ms` per fotogramma) e singola istanza lazy-loaded di `Three.js` (`@react-three/fiber` v9 + `@react-three/drei` v10) montata su richiesta nell'Inspector (sempre aperto in 2D al cambio scheda) o nel **QuickLook** (`Spazio` / `Esc`), con caricamento binario `MSH1` da disco o `.zip` residente, soglie `100 MB / 500 MB / 3M triangoli`, anteprima 2D per immagini e blocco sicuro su *Online-Only*.
 
 ---
 
@@ -16,7 +16,7 @@ La Milestone M2 completa la pipeline grafica locale di **MeshCatalog** in contin
 
 **Language/Version**: Rust (stable, Edition 2021) per `meshcatalog-core` e `meshcatalog-app`; TypeScript `~5.9` + React `19.0` per frontend (`Node.js 22 LTS >= 22.12.0`).  
 **Primary Dependencies**:
-- **Backend (`src-tauri/crates/meshcatalog-core` + `src-tauri`):** `tauri` v2 (`assetProtocol`), `rusqlite` (`bundled`, `WAL`, `FTS5`), `blake3`, `zip`, `image` (MIT/Apache-2.0, feature `jpeg`, `png`, `webp` per decoding e encoding `.webp` pure-Rust; opzionalmente `webp` / `libwebp` BSD-3-Clause valutato in [research.md](./research.md)), `quick-xml` (MIT/Apache-2.0 per `.3mf`), `tobj` (MIT per `.obj`), `gltf` (MIT/Apache-2.0 per `.glb`), parser pure-Rust dedicati `.stl`/`.ply`/`.lys`/`.lyt`, `wgpu` (MIT/Apache-2.0 per rendering headless off-screen in `meshcatalog-core` dietro trait `MeshThumbnailRenderer` testabile con `MockThumbnailRenderer`), `tokio`, `tokio-util`, `rayon`, `serde`, `serde_json`, `thiserror`.
+- **Backend (`src-tauri/crates/meshcatalog-core` + `src-tauri`):** `tauri` v2 (protocollo URI asincrono `mcthumb`), `rusqlite` (`bundled`, `WAL`, `FTS5`), `blake3`, `zip`, `image` (MIT/Apache-2.0, feature `jpeg`, `png`, `webp` per decoding e encoding `.webp` pure-Rust; opzionalmente `webp` / `libwebp` BSD-3-Clause valutato in [research.md](./research.md)), `quick-xml` (MIT/Apache-2.0 per `.3mf`), `tobj` (MIT per `.obj`), `gltf` (MIT/Apache-2.0 per `.glb`), parser pure-Rust dedicati `.stl`/`.ply`/`.lys`/`.lyt`, `wgpu` (MIT/Apache-2.0 per rendering headless off-screen in `meshcatalog-core` dietro trait `MeshThumbnailRenderer` testabile con `MockThumbnailRenderer`), `tokio`, `tokio-util`, `rayon`, `serde`, `serde_json`, `thiserror`.
 - **Frontend (`src/`):** `react` 19, `react-dom` 19, `@tanstack/react-virtual`, `@tauri-apps/api` v2 (`convertFileSrc`, `invoke`, `listen`), `three` (`^0.170`), `@react-three/fiber` (`^9.x` compatibile React 19), `@react-three/drei` (`^10.x`), `@types/three`, Vite 6.  
 **Storage**: SQLite locale (`%LOCALAPPDATA%\MeshCatalog\catalog.db`, migrazione additiva `004_m2_thumbnails_and_geometry.sql` `user_version = 4`) + cache miniature `.webp` esclusiva in `%LOCALAPPDATA%\MeshCatalog\cache\thumbs\<ab>\<hash>.webp`. Zero scritture o file temporanei nelle cartelle utente.  
 **Testing**:
@@ -43,13 +43,15 @@ La Milestone M2 completa la pipeline grafica locale di **MeshCatalog** in contin
 
 | Principio | Stato Pre-Design | Stato Post-Design | Verifica e Controlli Specifici in M2 |
 | :--- | :---: | :---: | :--- |
-| **I. Read-Only User Filesystem (Zero Sidecars)** | PASS | PASS | Nessuna estrazione `.zip`/`.3mf` su disco utente; lettura entry in RAM limitata; miniature `.webp` e `catalog.db` salvati esclusivamente in `%LOCALAPPDATA%\MeshCatalog\`. `assetProtocol` limitato rigorosamente a `$APPLOCALDATA/cache/thumbs/**`. |
+| **I. Read-Only User Filesystem (Zero Sidecars)** | PASS | PASS | Nessuna estrazione `.zip`/`.3mf` su disco utente; lettura entry in RAM limitata; miniature `.webp` e `catalog.db` salvati esclusivamente in `%LOCALAPPDATA%\MeshCatalog\`. `assetProtocol` disattivato; `mcthumb` serve esclusivamente record validati della cache miniature tramite `attr_guard`. |
 | **II. Dropbox Zero-Explosion (Win32 Anti-Hydration Guard)** | PASS | PASS | Ogni apertura file in Passata 2, Passata 3, `load_mesh_bytes_for_viewer` e `load_image_for_viewer` passa da `attr_guard::open_resident_checked`. I record `cloud_placeholder` vengono marcati `not_applicable` nella migrazione `004` e in `write_inventory_batch`, non entrano nelle code background e sono bloccati in IPC con `CLOUD_PLACEHOLDER_BLOCKED` (anche se `allowRemoteFetch` è impostato; `0` byte scaricati). |
 | **III. Zero-Latency 2D Browsing vs On-Demand 3D Viewport** | PASS | PASS | Griglia e *Hover Scrub* a 4 angolazioni leggono solo SQLite (`WAL`) e file `.webp` locali via CSS `background-position` senza WebGL né parser mesh nelle card (`< 16 ms`). Un unico componente `ThreeViewport` (`React.lazy`) è montato on-demand nell'Inspector (che torna sempre in 2D al cambio scheda) o nel QuickLook (`Spazio`), con `dispose()` completo alla chiusura. |
 | **IV. Code-Driven Automatic Bilingual Taxonomy (No Rule-Builder UI)** | PASS | PASS | M2 non introduce pannelli UI di configurazione regole né tagging manuale; le euristiche di filtraggio banner/loghi e di significatività geometrica (`< 2.000` triangoli, `triangoli × diagonale`) sono deterministiche e versionate nel codice Rust. Lo schema `tags` / `model_tags` / `fingerprint_overrides` di M3 resta intatto. |
 | **V. Zero Proprietary Licenses & Cross-OS WSL2 <-> Windows Verification** | PASS | PASS | Esclusivamente librerie open-source royalty-free (`image`, `quick-xml`, `tobj`, `gltf`, `wgpu`, `three`, `@react-three/fiber` v9, `@react-three/drei` v10); supporto `.lys`/`.lyt` limitato al Tier 1 clean-room senza SDK proprietari Mango3D. Il trait `MeshThumbnailRenderer` permette di testare tutta la pipeline Passata 2/3 in WSL2 senza hardware grafico, lasciando a Windows MSVC la verifica nativa `wgpu`/DX12/WebView2. |
 
-**Verifica Migrazione & Continuità M1:** La migrazione [004_m2_thumbnails_and_geometry.sql](./data-model.md#2-migrazione-additiva-004_m2_thumbnails_and_geometrysql) aggiunge solo `preview_state`, `geometry_state`, `pass3_error` su `files` e la tabella `file_references`, preservando al 100% `sources`, `folders`, `models`, `files`, `thumbnails`, `models_fts`, `files_fts` e gli ID M1 esistenti. Nessuna violazione della Costituzione presente: *Complexity Tracking* resta vuoto.
+**Confinamento SQLite all'avvio (FR-016):** `db/storage_guard.rs` verifica directory, antenati, DB e sidecar prima di migrazioni o recovery. Su Windows usa metadati Win32 (incluso conteggio hard link senza richiamare il contenuto). Il bootstrap crea solo directory private dell'app sotto la base dati esistente; il VFS riceve `SQLITE_OPEN_NOFOLLOW`. Il controllo preliminare non è atomico con le aperture VFS e non protegge da sostituzioni concorrenti dei percorsi o da un database manomesso.
+
+**Verifica Migrazione & Continuità M1:** La migrazione [004_m2_thumbnails_and_geometry.sql](./data-model.md#2-migrazione-additiva-004_m2_thumbnails_and_geometrysql) aggiunge `preview_state`, `geometry_state`, `pass3_error` e `preview_rank` su `files`, `file_references` e protezioni per gli ID immutabili delle miniature, preservando al 100% `sources`, `folders`, `models`, `files`, `thumbnails`, `models_fts`, `files_fts` e gli ID M1 esistenti. Nessuna violazione della Costituzione presente: *Complexity Tracking* resta vuoto.
 
 ---
 
@@ -61,11 +63,11 @@ La Milestone M2 completa la pipeline grafica locale di **MeshCatalog** in contin
 specs/002-thumbnails-3d-viewer/
 ├── spec.md                    # Specifica funzionale M2 e chiarificazioni (input)
 ├── plan.md                    # Questo file (/speckit-plan)
-├── research.md                # Scelte tecniche, parser, wgpu trait, assetProtocol, R3F v9
+├── research.md                # Scelte tecniche, parser, wgpu trait, mcthumb, R3F v9
 ├── data-model.md              # Migrazione 004, stati Passata 2/3, deduplicazione cache, file_references
 ├── quickstart.md              # Scenari di verifica automatici WSL2 + E2E Windows 10/11
 └── contracts/
-    └── tauri-ipc.md           # Estensioni additive DTO, assetProtocol, binary MSH1, comandi Pause/Resume/Viewer
+    └── tauri-ipc.md           # Estensioni additive DTO, mcthumb, binary MSH1, comandi Pause/Resume/Viewer
 ```
 
 ### Source Code (repository root)
@@ -73,14 +75,14 @@ specs/002-thumbnails-3d-viewer/
 ```text
 package.json                   # Aggiunta three, @react-three/fiber@^9, @react-three/drei@^10, @types/three
 src/
-├── App.tsx                    # Stato esclusivo Inspector (reset 2D su cambio card) <-> QuickLook (Spazio/Esc), thumbsRoot, Pause/Resume
+├── App.tsx                    # Stato esclusivo Inspector (reset 2D su cambio card) <-> QuickLook (Spazio/Esc), Pause/Resume
 ├── api/
-│   ├── tauriClient.ts         # Estensioni IPC: get_thumbs_root, pause/resume_index_scan, load_mesh_bytes_for_viewer, load_image_for_viewer
+│   ├── tauriClient.ts         # Estensioni IPC: pause/resume_index_scan, load_mesh_bytes_for_viewer, load_image_for_viewer
 │   └── useCatalogRead.ts      # Mapping nuovi codici IpcErrorCode (CLOUD_PLACEHOLDER_BLOCKED, CONFIRMATION_REQUIRED, ecc.)
 ├── components/
 │   ├── TopCommandBar.tsx      # Supporto Passata 1/2/3 e controlli Pausa / Riprendi / Annulla
 │   ├── CatalogGrid.tsx        # Altezza riga item adattata per card con miniature, onInspect(modelId | null, itemId) e virtualizzazione fissa
-│   ├── ModelOrFileCard.tsx    # Miniatura .webp da assetProtocol + Hover Scrub CSS 4-angoli + click/<article> compatibile per immagini modelId=null
+│   ├── ModelOrFileCard.tsx    # Miniatura .webp per ID da mcthumb + Hover Scrub CSS 4-angoli + click/<article> compatibile per immagini modelId=null
 │   ├── InspectorPanel.tsx     # Evoluzione di TextInspectorPanel: 2D/metadati default, lytReferences, metriche mm/triangoli, switch 3D on-demand + selettore pezzi pack/ZIP
 │   ├── QuickLookModal.tsx     # Modale rapido (Spazio/Esc): 3D on-demand o anteprima 2D immagini, blocco sicuro Online-Only, conferma >100MB / >3M tri
 │   └── ThreeViewport.tsx      # Lazy-loaded (@react-three/fiber): parser binario MSH1, clay/matcap studio, OrbitControls + reset, wireframe/griglia/assi, dispose() completo
@@ -91,7 +93,7 @@ src/
 
 src-tauri/
 ├── Cargo.toml                 # Eventuali feature/dipendenze condivise workspace
-├── tauri.conf.json            # security.assetProtocol enable + scope ["$APPLOCALDATA/cache/thumbs/**"] + CSP img-src
+├── tauri.conf.json            # security.assetProtocol disabilitato + CSP img-src per mcthumb
 └── crates/
     └── meshcatalog-core/
         ├── Cargo.toml         # Aggiunta image, quick-xml, tobj, gltf, wgpu (con feature minime)
@@ -119,8 +121,9 @@ src-tauri/
                 ├── mod.rs        # Estensione Pass 2 (preview + lyt) & Pass 3 (Fase 3A + Fase 3B) + run_pending_passes + PauseGate
                 └── ...
 ├── src/
-│   ├── lib.rs                 # Setup cache/thumbs dir, startup auto-resume pending Pass 2/3, registrazione comandi M2
-│   ├── commands.rs            # get_thumbs_root, pause_index_scan, resume_index_scan, load_mesh_bytes_for_viewer, load_image_for_viewer
+│   ├── lib.rs                 # Setup cache/thumbs dir, registrazione mcthumb e comandi M2, startup auto-resume pending Pass 2/3
+│   ├── thumbnail_protocol.rs # Validazione URI prima del lookup, adapter asincrono e risposte HTTP
+│   ├── commands.rs            # pause_index_scan, resume_index_scan, load_mesh_bytes_for_viewer, load_image_for_viewer
 │   └── scanner_service.rs     # Integrazione PauseGate, auto-resume all'avvio e throttling batch Pass 2/3
 └── tests/ (meshcatalog-core/tests/ + tests/*.test.mjs)
     ├── m2_preview_extractors_tests.rs
@@ -129,7 +132,7 @@ src-tauri/
     └── viewer_and_scrub.test.mjs
 ```
 
-**Structure Decision**: Mantenuta invariata la separazione M1 **Cargo Workspace (`meshcatalog-core` + `meshcatalog-app`) + Frontend Vite React/TypeScript (`src/`)**. Tutti i parser mesh, gli estrattori `.3mf`/`.lys`/`.lyt`, la cache `.webp`, la coda Passata 3 a due fasi e l'astrazione `MeshThumbnailRenderer` vivono in `meshcatalog-core` così da garantire verifica automatica completa in WSL2; `src-tauri/src/` ospita il solo adattatore IPC Tauri (`tauri::ipc::Response`, `assetProtocol` scope, `ScannerService` auto-resume e pause gate).
+**Structure Decision**: Mantenuta invariata la separazione M1 **Cargo Workspace (`meshcatalog-core` + `meshcatalog-app`) + Frontend Vite React/TypeScript (`src/`)**. Tutti i parser mesh, gli estrattori `.3mf`/`.lys`/`.lyt`, la cache `.webp`, la coda Passata 3 a due fasi e l'astrazione `MeshThumbnailRenderer` vivono in `meshcatalog-core` così da garantire verifica automatica completa in WSL2; `src-tauri/src/` ospita il solo adattatore IPC Tauri (`tauri::ipc::Response`, protocollo `mcthumb` e relativo test di registrazione sul target Windows, `ScannerService` auto-resume e pause gate).
 
 ---
 

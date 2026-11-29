@@ -15,14 +15,14 @@ const model = (index) => ({
   id: 20 + index, sourceId: 1, folderId: 12, canonicalUri: `local://D:/Atelier/Strumenti/Astro_${index}.zip`,
   displayTitle: `Astrolabio ${index}`, rawName: `Astro_${index}.zip`, containerKind: 'zip_archive',
   primaryExt: 'zip', hasCloudPlaceholder: false, fileCount: 2, totalBytes: 3072,
-  relativePath: `Strumenti/Astro_${index}.zip`, updatedAt: 0,
+  relativePath: `Strumenti/Astro_${index}.zip`, updatedAt: 0, heroThumbnail: null,
 });
 const file = (id, relPath, modelId) => ({ id, sourceId: 1, folderId: 12, modelId,
   relPath, filename: relPath.split('/').at(-1), ext: relPath.split('.').at(-1),
   uri: `local://D:/Atelier/${relPath}`, parentArchiveId: null, parentArchiveName: null,
-  mtimeUnix: 0, sizeBytes: 1024, storageState: modelId === null ? 'cloud_placeholder' : 'local_resident',
+  mtimeUnix: 0, sizeBytes: 1024, thumbnail: null, geometry: null, storageState: modelId === null ? 'cloud_placeholder' : 'local_resident',
 });
-export const idle = { isRunning: false, pass: null, currentItem: null, activeSourceId: null,
+export const idle = { isRunning: false, isPaused: false, pass: null, currentItem: null, activeSourceId: null,
   phaseLabel: null, processed: 0, total: 0, recentErrors: [] };
 export function catalogFixture(command, args) {
   switch (command) {
@@ -41,7 +41,7 @@ export function catalogFixture(command, args) {
           : Array.from({ length: Math.min(limit, 50010 - offset) }, (_, i) => model(offset + i)),
         queryTimeMs: 7.4, facetCounts: {} };
     }
-    case 'cancel_index_scan': case 'start_index_scan': return;
+    case 'pause_index_scan': case 'resume_index_scan': case 'cancel_index_scan': case 'start_index_scan': return;
     default: throw new Error(`Unexpected IPC command: ${command}`);
   }
 }

@@ -12,6 +12,12 @@ pub enum IpcErrorCode {
     ModelNotFound,
     DatabaseError,
     InternalError,
+    FileNotFound,
+    CloudPlaceholderBlocked,
+    UnsupportedViewerFormat,
+    ConfirmationRequired,
+    MeshTooLargeBlocked,
+    CorruptMeshOrAsset,
 }
 
 #[derive(Debug, Error)]
@@ -34,8 +40,22 @@ pub enum IpcError {
     UnsupportedSchema(i64),
     #[error("Impossibile attivare la modalità WAL per il catalogo.")]
     WalUnavailable,
+    #[error("Il percorso del catalogo o di un suo file ausiliario non è sicuro.")]
+    UnsafeDatabasePath(#[source] std::io::Error),
     #[error("Errore interno.")]
     InternalError,
+    #[error("File non trovato.")]
+    FileNotFound,
+    #[error("Il file non è disponibile localmente senza scaricarlo.")]
+    CloudPlaceholderBlocked,
+    #[error("Formato non supportato dal visualizzatore.")]
+    UnsupportedViewerFormat,
+    #[error("Conferma richiesta per caricare un file pesante.")]
+    ConfirmationRequired(String),
+    #[error("Il file supera il limite del visualizzatore.")]
+    MeshTooLargeBlocked,
+    #[error("Il file è cambiato, è corrotto o non può essere letto.")]
+    CorruptMeshOrAsset,
 }
 
 impl IpcError {
@@ -47,19 +67,36 @@ impl IpcError {
             Self::InvalidPath => IpcErrorCode::InvalidPath,
             Self::ScanAlreadyRunning => IpcErrorCode::ScanAlreadyRunning,
             Self::ModelNotFound => IpcErrorCode::ModelNotFound,
-            Self::DatabaseError(_) | Self::UnsupportedSchema(_) | Self::WalUnavailable => {
-                IpcErrorCode::DatabaseError
-            }
+            Self::DatabaseError(_)
+            | Self::UnsupportedSchema(_)
+            | Self::WalUnavailable
+            | Self::UnsafeDatabasePath(_) => IpcErrorCode::DatabaseError,
             Self::InternalError => IpcErrorCode::InternalError,
+            Self::FileNotFound => IpcErrorCode::FileNotFound,
+            Self::CloudPlaceholderBlocked => IpcErrorCode::CloudPlaceholderBlocked,
+            Self::UnsupportedViewerFormat => IpcErrorCode::UnsupportedViewerFormat,
+            Self::ConfirmationRequired(_) => IpcErrorCode::ConfirmationRequired,
+            Self::MeshTooLargeBlocked => IpcErrorCode::MeshTooLargeBlocked,
+            Self::CorruptMeshOrAsset => IpcErrorCode::CorruptMeshOrAsset,
         }
     }
 }
 
 impl Serialize for IpcError {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut state = serializer.serialize_struct("IpcError", 2)?;
+        let mut state = serializer.serialize_struct(
+            "IpcError",
+            if matches!(self, Self::ConfirmationRequired(_)) {
+                3
+            } else {
+                2
+            },
+        )?;
         state.serialize_field("code", &self.code())?;
         state.serialize_field("message", &self.to_string())?;
+        if let Self::ConfirmationRequired(details) = self {
+            state.serialize_field("details", details)?;
+        }
         state.end()
     }
 }

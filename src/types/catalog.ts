@@ -42,6 +42,29 @@ export interface FolderCardDto {
   hasCloudPlaceholder: boolean;
 }
 
+export type ThumbnailOrigin = 'creator_image' | '3mf_plate' | 'lys_preview' | 'wgpu_render' | 'dropbox_thumb';
+
+export interface ThumbnailDto {
+  id: number;
+  origin: ThumbnailOrigin;
+  frameCount: 1 | 4;
+  width: number;
+  height: number;
+}
+
+export interface GeometryMetricsDto {
+  triangleCount: number;
+  bboxXMm: number;
+  bboxYMm: number;
+  bboxZMm: number;
+}
+
+export interface ViewerMeshData extends GeometryMetricsDto {
+  vertexCount: number;
+  positions: Float32Array;
+  normals: Float32Array;
+}
+
 export interface ModelCardDto {
   id: number;
   sourceId: number;
@@ -56,6 +79,7 @@ export interface ModelCardDto {
   fileCount: number;
   totalBytes: number;
   updatedAt: number;
+  heroThumbnail: ThumbnailDto | null;
 }
 
 export interface FileCardDto {
@@ -72,6 +96,9 @@ export interface FileCardDto {
   storageState: StorageState;
   sizeBytes: number;
   mtimeUnix: number | null;
+  thumbnail: ThumbnailDto | null;
+  geometry: GeometryMetricsDto | null;
+  lytReferences?: string[];
 }
 
 export interface SearchQuery {
@@ -107,13 +134,15 @@ export interface ModelDetailDto {
   fileCount: number;
   totalBytes: number;
   updatedAt: number;
+  heroThumbnail: ThumbnailDto | null;
   files: FileCardDto[];
 }
 
 export interface ScanStatusDto {
   isRunning: boolean;
+  isPaused: boolean;
   activeSourceId: number | null;
-  pass: 1 | 2 | null;
+  pass: 1 | 2 | 3 | null;
   phaseLabel: string | null;
   processed: number;
   total: number;
@@ -129,7 +158,13 @@ export type IpcErrorCode =
   | 'SCAN_ALREADY_RUNNING'
   | 'MODEL_NOT_FOUND'
   | 'DATABASE_ERROR'
-  | 'INTERNAL_ERROR';
+  | 'INTERNAL_ERROR'
+  | 'FILE_NOT_FOUND'
+  | 'CLOUD_PLACEHOLDER_BLOCKED'
+  | 'UNSUPPORTED_VIEWER_FORMAT'
+  | 'CONFIRMATION_REQUIRED'
+  | 'MESH_TOO_LARGE_BLOCKED'
+  | 'CORRUPT_MESH_OR_ASSET';
 
 export interface IpcError {
   code: IpcErrorCode;
@@ -144,6 +179,7 @@ export interface IndexerProgressEvent {
   processed: number;
   total: number;
   currentItem: string;
+  isPaused?: boolean;
 }
 
 export interface IndexerBatchUpdatedEvent {

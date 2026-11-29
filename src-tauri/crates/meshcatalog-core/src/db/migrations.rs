@@ -6,6 +6,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/001_initial_schema.sql"),
     include_str!("../../migrations/002_allow_unassociated_images.sql"),
     include_str!("../../migrations/003_folder_visibility.sql"),
+    include_str!("../../migrations/004_m2_thumbnails_and_geometry.sql"),
 ];
 
 pub(super) fn run(connection: &mut Connection) -> Result<(), IpcError> {

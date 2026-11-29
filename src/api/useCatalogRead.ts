@@ -10,6 +10,12 @@ export function userMessage(error: unknown): string {
       SOURCE_UNAVAILABLE: 'Sorgente non disponibile: controlla il disco o il percorso.',
       SCAN_ALREADY_RUNNING: 'Scansione già in corso per questa sorgente.',
       MODEL_NOT_FOUND: 'Il modello non è più nel catalogo.',
+      FILE_NOT_FOUND: 'Il file non è più disponibile.',
+      CLOUD_PLACEHOLDER_BLOCKED: 'File Online-Only: nessun download avviato.',
+      UNSUPPORTED_VIEWER_FORMAT: 'Formato non supportato dal visualizzatore.',
+      CONFIRMATION_REQUIRED: 'Conferma richiesta per caricare un file pesante.',
+      MESH_TOO_LARGE_BLOCKED: 'Il file supera il limite del visualizzatore.',
+      CORRUPT_MESH_OR_ASSET: 'Il file è cambiato, è corrotto o non può essere letto.',
     };
     if ('code' in error && messages[error.code as IpcError['code']]) return messages[error.code as IpcError['code']]!;
     if (error instanceof TypeError) return 'Catalogo non raggiungibile. Apri MeshCatalog nell’app desktop e riprova.';
