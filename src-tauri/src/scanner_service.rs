@@ -13,8 +13,8 @@ use meshcatalog_core::{
     db::Database,
     error::IpcError,
     pipeline::{
-        run_graphics_scan, run_pending_passes, GraphicsPasses, PauseGate, PipelineSink,
-        GRAPHICS_INVENTORY_LABEL,
+        run_graphics_scan, run_pending_passes, run_pending_taxonomy, GraphicsPasses, Pass1Stats,
+        PauseGate, PipelineSink, GRAPHICS_INVENTORY_LABEL, TAXONOMY_LABEL,
     },
     scanner::attr_guard::OsMetadataInspector,
     thumbs::renderer::MeshThumbnailRenderer,
@@ -45,9 +45,32 @@ struct ScanState {
 struct ActiveSource {
     token: Arc<CancellationToken>,
     gate: Arc<PauseGate>,
-    starting_pass: IndexerPass,
+    work: SourceWork,
     running: bool,
     progress: Option<IndexerProgressEvent>,
+}
+
+#[derive(Clone, Copy)]
+enum SourceWork {
+    Inventory,
+    Startup { taxonomy: bool, graphics: bool },
+}
+
+impl SourceWork {
+    fn pass(self) -> IndexerPass {
+        match self {
+            Self::Inventory => IndexerPass::Inventory,
+            Self::Startup { .. } => IndexerPass::Metadata,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Inventory => GRAPHICS_INVENTORY_LABEL,
+            Self::Startup { taxonomy: true, .. } => TAXONOMY_LABEL,
+            Self::Startup { .. } => "Passata 2/3 — Ripresa anteprime",
+        }
+    }
 }
 
 pub(crate) enum ScanEvent {
@@ -99,7 +122,13 @@ impl ScannerService {
         if source_id.is_some() && ids.is_empty() {
             return Err(IpcError::SourceNotFound);
         }
-        self.schedule(ids, source_id, IndexerPass::Inventory, emit)
+        self.schedule(
+            ids.into_iter()
+                .map(|id| (id, SourceWork::Inventory))
+                .collect(),
+            source_id,
+            emit,
+        )
     }
 
     pub(crate) fn resume_pending_at_startup(
@@ -107,33 +136,45 @@ impl ScannerService {
         emit: impl FnMut(ScanEvent) + Send + 'static,
     ) -> Result<(), IpcError> {
         let _gate = self.source_gate();
+        let mut sources = BTreeMap::<i64, (bool, bool)>::new();
+        for id in self.0.db.sources_with_pending_taxonomy()? {
+            sources.entry(id).or_default().0 = true;
+        }
+        for id in self.0.db.sources_with_pending_graphics()? {
+            sources.entry(id).or_default().1 = true;
+        }
         self.schedule(
-            self.0.db.sources_with_pending_graphics()?,
+            sources
+                .into_iter()
+                .map(|(id, (taxonomy, graphics))| (id, SourceWork::Startup { taxonomy, graphics }))
+                .collect(),
             None,
-            IndexerPass::Metadata,
             emit,
         )
     }
 
     fn schedule(
         &self,
-        ids: Vec<i64>,
+        mut sources: BTreeMap<i64, SourceWork>,
         source_id: Option<i64>,
-        starting_pass: IndexerPass,
         emit: impl FnMut(ScanEvent) + Send + 'static,
     ) -> Result<(), IpcError> {
-        if ids.is_empty() {
-            return Ok(());
-        }
         let mut state = self.state();
-        if ids.iter().any(|id| state.active.contains_key(id)) {
+        if sources.iter().any(|(id, work)| {
+            matches!(work, SourceWork::Inventory) && state.active.contains_key(id)
+        }) {
             return Err(IpcError::ScanAlreadyRunning);
+        }
+        // A manual scan can start before startup discovery; it handles its own taxonomy.
+        sources.retain(|id, _| !state.active.contains_key(id));
+        if sources.is_empty() {
+            return Ok(());
         }
         if state.active.is_empty() {
             state.recent_errors.clear();
         }
         let mut pending = BTreeMap::new();
-        for id in ids {
+        for (id, work) in sources {
             let token = Arc::new(CancellationToken::new());
             pending.insert(id, token.clone());
             state.active.insert(
@@ -141,7 +182,7 @@ impl ScannerService {
                 ActiveSource {
                     token,
                     gate: Arc::new(PauseGate::default()),
-                    starting_pass,
+                    work,
                     running: false,
                     progress: None,
                 },
@@ -186,8 +227,8 @@ impl ScannerService {
                     .clone()
                     .unwrap_or_else(|| IndexerProgressEvent {
                         source_id: id,
-                        pass: source.starting_pass,
-                        phase_label: starting_label(source.starting_pass).into(),
+                        pass: source.work.pass(),
+                        phase_label: source.work.label().into(),
                         processed: 0,
                         total: 0,
                         current_item: String::new(),
@@ -224,12 +265,10 @@ impl ScannerService {
             is_running: current.is_some(),
             is_paused: current.is_some_and(|(_, source)| source.gate.is_paused()),
             active_source_id: current.map(|(&id, _)| id),
-            pass: current.map(|(_, source)| progress.map_or(source.starting_pass, |p| p.pass)),
+            pass: current
+                .map(|(_, source)| progress.map_or_else(|| source.work.pass(), |p| p.pass)),
             phase_label: current.map(|(_, source)| {
-                progress.map_or_else(
-                    || starting_label(source.starting_pass).into(),
-                    |p| p.phase_label.clone(),
-                )
+                progress.map_or_else(|| source.work.label().into(), |p| p.phase_label.clone())
             }),
             processed: progress.map_or(0, |p| p.processed),
             total: progress.map_or(0, |p| p.total),
@@ -249,14 +288,6 @@ impl ScannerService {
 
     fn state(&self) -> MutexGuard<'_, ScanState> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-fn starting_label(pass: IndexerPass) -> &'static str {
-    if pass == IndexerPass::Metadata {
-        "Passata 2/3 — Ripresa anteprime"
-    } else {
-        GRAPHICS_INVENTORY_LABEL
     }
 }
 
@@ -302,9 +333,9 @@ impl Job {
         while let Some((&id, token)) = self.pending.first_key_value() {
             let reservation = self.service.state().reservation(id, token).map(|source| {
                 source.running = true;
-                (source.starting_pass, source.gate.clone())
+                (source.work, source.gate.clone())
             });
-            let Some((starting_pass, gate)) = reservation else {
+            let Some((work, gate)) = reservation else {
                 sink.completed.cancelled = true;
                 self.pending.remove(&id);
                 continue;
@@ -315,24 +346,43 @@ impl Job {
                 renderer: service.renderer.as_ref(),
                 gate: &gate,
             };
-            let stats = if starting_pass == IndexerPass::Metadata {
-                run_pending_passes(
+            let stats = match work {
+                SourceWork::Startup {
+                    taxonomy,
+                    graphics: pending_graphics,
+                } => {
+                    let classified = if taxonomy {
+                        run_pending_taxonomy(&service.db, id, token, &gate, &mut sink)
+                    } else {
+                        Ok(0)
+                    };
+                    classified.and_then(|count| {
+                        sink.completed.models_indexed += count;
+                        if pending_graphics && !token.is_cancelled() {
+                            run_pending_passes(
+                                &service.db,
+                                id,
+                                &OsMetadataInspector,
+                                token,
+                                &mut sink,
+                                graphics,
+                            )
+                        } else {
+                            Ok(Pass1Stats {
+                                cancelled: token.is_cancelled(),
+                                ..Pass1Stats::default()
+                            })
+                        }
+                    })
+                }
+                SourceWork::Inventory => run_graphics_scan(
                     &service.db,
                     id,
                     &OsMetadataInspector,
                     token,
                     &mut sink,
                     graphics,
-                )
-            } else {
-                run_graphics_scan(
-                    &service.db,
-                    id,
-                    &OsMetadataInspector,
-                    token,
-                    &mut sink,
-                    graphics,
-                )
+                ),
             };
             match stats {
                 Ok(stats) => {
@@ -411,6 +461,90 @@ mod tests {
             initialize_cache(&root.join("app")).unwrap(),
             Arc::new(MockThumbnailRenderer),
         )
+    }
+
+    #[test]
+    fn startup_classifies_an_offline_placeholder_without_pending_graphics() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = Arc::new(Database::open(&root.join("catalog.db")).unwrap());
+        let source_root = root.join("offline");
+        fs::create_dir(&source_root).unwrap();
+        let id = db.add_local_source(&source_root, None).unwrap();
+        fs::remove_dir(&source_root).unwrap();
+        let uri = format!("{}/FDM_Bracket.zip", db.list_sources().unwrap()[0].root_uri);
+        db.with_writer(|c| {
+            c.execute("INSERT INTO models(source_id,canonical_uri,container_kind,display_title,raw_name,primary_ext,has_cloud_placeholder,updated_at)
+                VALUES (?1,?2,'zip_archive','OLD','FDM_Bracket.zip','zip',1,0)", (&id,&uri))?;
+            Ok(())
+        }).unwrap();
+        assert!(db.sources_with_pending_graphics().unwrap().is_empty());
+        let service = test_service(&db, &root);
+        let (tx, rx) = mpsc::channel();
+        let (continue_tx, continue_rx) = mpsc::channel();
+        let observing = service.clone();
+        service
+            .resume_pending_at_startup(move |event| {
+                let mut initial_progress = false;
+                if let ScanEvent::Progress(progress) = &event {
+                    let status = observing.status();
+                    assert_eq!(status.active_source_id, Some(id));
+                    assert_eq!(status.pass, Some(IndexerPass::Metadata));
+                    assert_eq!(status.processed, progress.processed);
+                    initial_progress = progress.processed == 0;
+                }
+                tx.send(event).unwrap();
+                if initial_progress {
+                    continue_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+            })
+            .unwrap();
+        assert!(
+            matches!(rx.recv_timeout(Duration::from_secs(5)).unwrap(), ScanEvent::Progress(event) if event.processed == 0)
+        );
+        service.set_paused(Some(id), true);
+        assert!(service.status().is_paused);
+        continue_tx.send(()).unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        service.set_paused(Some(id), false);
+        let mut saw_batch = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ScanEvent::Progress(event) => assert_eq!(event.processed, 1),
+                ScanEvent::BatchUpdated(event) => {
+                    saw_batch = true;
+                    assert_eq!(event.source_id, id);
+                    assert_eq!(event.updated_model_ids.len(), 1);
+                }
+                ScanEvent::Error(event) => panic!("{}", event.message),
+                ScanEvent::Completed(event) => {
+                    assert_eq!(event.models_indexed, 1);
+                    assert!(!event.cancelled);
+                    break;
+                }
+            }
+        }
+        assert!(saw_batch);
+        assert!(!service.status().is_running);
+        db.with_reader(|c| {
+            let row = c.query_row(
+                "SELECT taxonomy_version,display_title,has_cloud_placeholder FROM models",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                },
+            )?;
+            assert_eq!(row, (1, "FDM Bracket".into(), true));
+            Ok(())
+        })
+        .unwrap();
     }
 
     #[test]

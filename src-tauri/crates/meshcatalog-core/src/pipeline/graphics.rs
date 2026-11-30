@@ -14,7 +14,7 @@ use crate::{
     contracts::{IndexerBatchUpdatedEvent, IndexerPass},
     db::{
         assets::CatalogAsset,
-        writer::{write_geometry, GeometryWrite},
+        writer::{apply_taxonomy_batch, count_pending_taxonomy, write_geometry, GeometryWrite},
         Database,
     },
     error::IpcError,
@@ -32,6 +32,8 @@ use crate::{
 
 pub const AUTOMATIC_BYTE_LIMIT: u64 = 104_857_600;
 const GEOMETRY_LABEL: &str = "Passata 3/3 — Geometria e rendering";
+pub const TAXONOMY_LABEL: &str = "Passata 2/3 — Classificazione automatica";
+pub(super) const TWO_PASS_TAXONOMY_LABEL: &str = "Passata 2/2 — Classificazione automatica";
 
 #[derive(Default)]
 pub struct PauseGate {
@@ -81,6 +83,63 @@ impl<'a> FlowControl<'a> {
     pub fn ready(self) -> bool {
         !self.cancel.is_cancelled() && !self.gate.is_some_and(PauseGate::is_paused)
     }
+}
+
+/// Resume pending taxonomy for a source using only catalog metadata, even if it is offline.
+pub fn run_pending_taxonomy(
+    db: &Database,
+    source_id: i64,
+    cancel: &CancellationToken,
+    gate: &PauseGate,
+    sink: &mut impl PipelineSink,
+) -> Result<u64, IpcError> {
+    run_taxonomy(
+        db,
+        source_id,
+        FlowControl {
+            gate: Some(gate),
+            cancel,
+        },
+        TAXONOMY_LABEL,
+        sink,
+    )
+}
+
+pub(super) fn run_taxonomy(
+    db: &Database,
+    source_id: i64,
+    control: FlowControl<'_>,
+    label: &str,
+    sink: &mut impl PipelineSink,
+) -> Result<u64, IpcError> {
+    if !control.wait() {
+        return Ok(0);
+    }
+    let total = count_pending_taxonomy(db, source_id)?;
+    if total == 0 {
+        return Ok(0);
+    }
+    let progress = |processed| IndexerProgressEvent {
+        source_id,
+        pass: IndexerPass::Metadata,
+        phase_label: label.into(),
+        processed,
+        total: total.max(processed),
+        current_item: String::new(),
+        is_paused: None,
+    };
+    let mut processed = 0;
+    sink.progress(progress(processed));
+    while control.wait() {
+        let Some(event) = apply_taxonomy_batch(db, source_id)? else {
+            break;
+        };
+        processed += event.updated_model_ids.len() as u64;
+        sink.batch_updated(event);
+        sink.progress(progress(processed));
+        std::thread::yield_now();
+    }
+    Ok(processed)
 }
 
 pub struct GraphicsPasses<'a> {

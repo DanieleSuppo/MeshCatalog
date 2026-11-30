@@ -396,6 +396,34 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
         }
         Ok(())
     }).unwrap();
+
+    use meshcatalog_core::pipeline::{run_pending_taxonomy, PauseGate};
+    use tokio_util::sync::CancellationToken;
+    assert_eq!(db.sources_with_pending_taxonomy().unwrap(), [3]);
+    assert_eq!(
+        run_pending_taxonomy(
+            &db,
+            3,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut common::Events::default()
+        )
+        .unwrap(),
+        1
+    );
+    assert!(db.sources_with_pending_taxonomy().unwrap().is_empty());
+    db.with_reader(|c| {
+        for sql in [
+            "SELECT count(*) FROM models WHERE id=11 AND taxonomy_version=1 AND hero_thumb_id=42 AND fingerprint='fingerprint'",
+            "SELECT count(*) FROM files WHERE id=21 AND model_id=11 AND thumb_id=42",
+            "SELECT count(*) FROM file_references WHERE file_id=21 AND ref_path='mesh.stl'",
+            "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'scene' AND rowid=21",
+            "SELECT count(*) FROM models_fts WHERE models_fts MATCH 'tags_it_en:resina' AND rowid=11",
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1, "{sql}");
+        }
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

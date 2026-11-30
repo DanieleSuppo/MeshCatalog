@@ -2,7 +2,11 @@
 
 mod graphics;
 use graphics::FlowControl;
-pub use graphics::{run_graphics_scan, run_pending_passes, GraphicsPasses, PauseGate};
+pub use graphics::{
+    run_graphics_scan, run_pending_passes, run_pending_taxonomy, GraphicsPasses, PauseGate,
+    TAXONOMY_LABEL,
+};
+use graphics::{run_taxonomy, TWO_PASS_TAXONOMY_LABEL};
 
 use std::{collections::BTreeSet, fs, io::Seek, path::Path, thread};
 
@@ -465,6 +469,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
                     history,
                     coverage,
                 )?);
+                self.taxonomy(control)?;
             }
         }
         Ok(outcome)
@@ -520,6 +525,17 @@ impl<S: PipelineSink> Inventory<'_, S> {
                 self.sink.batch_updated(event);
             }
         }
+        // Preview extraction can add the first plate metadata for a resident 3MF.
+        self.taxonomy(control)
+    }
+
+    fn taxonomy(&mut self, control: FlowControl<'_>) -> Result<(), IpcError> {
+        let label = if self.graphics_scan {
+            TAXONOMY_LABEL
+        } else {
+            TWO_PASS_TAXONOMY_LABEL
+        };
+        run_taxonomy(self.db, self.source_id, control, label, self.sink)?;
         Ok(())
     }
 

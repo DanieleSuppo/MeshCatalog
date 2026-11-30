@@ -3,7 +3,8 @@ use std::path::Path;
 use meshcatalog_core::{
     contracts::{
         FolderTreeNode, ModelDetailDto, ScanStatusDto, SearchQuery, SearchResultPage, SourceDto,
-        SourceFilter, INDEXER_BATCH_UPDATED, INDEXER_COMPLETED, INDEXER_ERROR, INDEXER_PROGRESS,
+        SourceFilter, TaxonomyTagDto, INDEXER_BATCH_UPDATED, INDEXER_COMPLETED, INDEXER_ERROR,
+        INDEXER_PROGRESS,
     },
     error::IpcError,
     mesh::viewer_loader::{
@@ -124,6 +125,14 @@ pub(crate) async fn search_catalog(
 ) -> Result<SearchResultPage, IpcError> {
     let db = state.db.clone();
     blocking(move || db.search_catalog(&query)).await
+}
+
+#[tauri::command]
+pub(crate) async fn list_taxonomy_tags(
+    state: State<'_, AppState>,
+) -> Result<Vec<TaxonomyTagDto>, IpcError> {
+    let db = state.db.clone();
+    blocking(move || db.list_taxonomy_tags()).await
 }
 
 #[tauri::command]

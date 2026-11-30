@@ -17,7 +17,9 @@ use crate::{
         title::contextual_display_title,
         walker::{InventoryEntry, WalkCoverage},
     },
-    taxonomy::dictionary,
+    taxonomy::{
+        classify_model, dictionary, ClassificationInput, TaxonomyFile, TAXONOMY_RULES_VERSION,
+    },
 };
 
 use super::{assets::CatalogAsset, Database};
@@ -59,8 +61,12 @@ pub(crate) fn write_previews(
                 Ok(Preview::NotApplicable) => ("not_applicable", None, 0, None),
                 Err(_) => ("failed", None, 0, None),
             };
-            tx.prepare_cached("UPDATE files SET preview_state=?2, thumb_id=?3, preview_rank=?4 WHERE id=?1 AND preview_state='pending'")?
+            let changed = tx.prepare_cached("UPDATE files SET preview_state=?2, thumb_id=?3, preview_rank=?4 WHERE id=?1 AND preview_state='pending'")?
                 .execute(params![asset.id, state, thumb, rank])?;
+            if changed != 0 && matches!(preview, Ok(Preview::Thumbnail { origin: "3mf_plate", .. })) {
+                tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?
+                    .execute([asset.model_id])?;
+            }
             if asset.ext == "lyt" {
                 tx.prepare_cached("DELETE FROM file_references WHERE file_id=?1")?.execute([asset.id])?;
                 for (ord, path) in refs.into_iter().flatten().enumerate() {
@@ -186,18 +192,18 @@ pub(crate) fn write_inventory_batch(
                     let storage = if cloud { "cloud_placeholder" } else { "local_resident" };
                     let (pass, state) = if cloud { (3, "not_applicable") } else { (1, "pending") };
                     let size = i64::try_from(metadata.size_bytes).map_err(|_| IpcError::InternalError)?;
-                    let existing: Option<(Option<i64>, Option<i64>)> = tx.prepare_cached(
-                        "SELECT model_id, folder_id FROM files WHERE uri=?1",
-                    )?.query_row([&uri], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
-                    let (model, folder) = match existing {
-                        Some((model, current_folder)) => (model, current_folder.unwrap_or(folder)),
+                    let existing: Option<(Option<i64>, Option<i64>, String)> = tx.prepare_cached(
+                        "SELECT model_id, folder_id, storage_state FROM files WHERE uri=?1",
+                    )?.query_row([&uri], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+                    let (model, folder) = match &existing {
+                        Some((model, current_folder, _)) => (*model, current_folder.unwrap_or(folder)),
                         None if is_image(ext) => (None, folder),
                         None => {
                             let kind = if ext == "zip" { "zip_archive" } else { "single_file" };
                             (Some(upsert_model(&tx, source_id, folder, parent_rel, kind, &uri, name, ext, cloud)?), folder)
                         }
                     };
-                    let id: i64 = tx.prepare_cached(
+                    let changed: Option<i64> = tx.prepare_cached(
                         "INSERT INTO files (model_id, source_id, folder_id, uri, rel_path, filename, ext,
                                            storage_state, size_bytes, mtime_unix, index_pass, preview_state, geometry_state)
                          VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
@@ -213,12 +219,16 @@ pub(crate) fn write_inventory_batch(
                              OR (files.storage_state, files.size_bytes) <> (excluded.storage_state, excluded.size_bytes)
                              OR files.mtime_unix IS NULL OR files.mtime_unix IS NOT excluded.mtime_unix
                          RETURNING id",
-                    )?.query_row(params![model, source_id, folder, uri, name, ext, storage, size, metadata.mtime_unix, pass, state], |r| r.get(0)).optional()?
-                        .map_or_else(|| tx.prepare_cached("UPDATE files SET folder_id=?2 WHERE uri=?1 RETURNING id")?
-                            .query_row(params![uri, folder], |r| r.get(0)), Ok)?;
+                    )?.query_row(params![model, source_id, folder, uri, name, ext, storage, size, metadata.mtime_unix, pass, state], |r| r.get(0)).optional()?;
+                    let id = changed.map_or_else(|| tx.prepare_cached("UPDATE files SET folder_id=?2 WHERE uri=?1 RETURNING id")?
+                        .query_row(params![uri, folder], |r| r.get(0)), Ok)?;
                     sync_file_fts(&tx, id, model, name, rel_path, ext)?;
                     if let Some(model) = model {
-                        if existing.is_none() {
+                        if let Some((_, _, previous_storage)) = existing {
+                            if previous_storage != storage || (ext == "3mf" && !cloud && changed.is_some()) {
+                                tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?.execute([model])?;
+                            }
+                        } else {
                             tx.prepare_cached("UPDATE models SET primary_file_id=?2 WHERE id=?1")?.execute(params![model, id])?;
                         }
                         models.insert(model);
@@ -361,8 +371,12 @@ pub(crate) fn write_analysis(
             let (parent, model, folder): (i64, i64, i64) = tx.prepare_cached(
                 "SELECT id, model_id, folder_id FROM files WHERE uri=?1",
             )?.query_row([&parent_uri], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            let mut previous = tx.prepare_cached("SELECT id, rel_path FROM files WHERE parent_archive_id=?1")?;
-            let mut previous = previous.query_map([parent], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(0)?)))?.collect::<Result<BTreeMap<_, _>, _>>()?;
+            let mut previous = tx.prepare_cached("SELECT f.id,f.rel_path,coalesce(t.origin='3mf_plate',0)
+                FROM files f LEFT JOIN thumbnails t ON t.id=f.thumb_id WHERE f.parent_archive_id=?1")?;
+            let mut previous = previous.query_map([parent], |r| Ok((r.get::<_, String>(1)?, (r.get::<_, i64>(0)?, r.get::<_, bool>(2)?))))?
+                .collect::<Result<BTreeMap<_, _>, _>>()?;
+            // Reanalysis clears previews; previously cataloged plate signals must be reevaluated.
+            let mut structural_change = previous.values().any(|&(_, plate)| plate);
             for entry in entries {
                 // Escape percent and the URI delimiter in the parent to prevent ambiguous zip IDs.
                 let archive_uri = parent_uri.replace('%', "%25").replace('#', "%23");
@@ -381,12 +395,17 @@ pub(crate) fn write_analysis(
                      RETURNING id",
                 )?.query_row(params![model, source_id, folder, parent, uri, entry.path, name, entry.ext,
                                      entry.size, entry.compressed_size, entry.offset, entry.method], |r| r.get(0))?;
-                if previous.get(&entry.path) == Some(&id) {
+                if previous.get(&entry.path).is_some_and(|&(old_id, _)| old_id == id) {
                     previous.remove(&entry.path);
+                } else {
+                    structural_change = true;
                 }
                 sync_file_fts(&tx, id, Some(model), name, &format!("{path}/{}", entry.path), &entry.ext)?;
             }
-            for id in previous.into_values() {
+            if structural_change || !previous.is_empty() {
+                tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?.execute([model])?;
+            }
+            for (id, _) in previous.into_values() {
                 tx.prepare_cached("DELETE FROM files_fts WHERE rowid=?1")?.execute([id])?;
                 tx.prepare_cached("DELETE FROM files WHERE id=?1")?.execute([id])?;
             }
@@ -693,7 +712,7 @@ fn reconcile_move(tx: &Transaction<'_>, original: i64, destination: i64) -> rusq
     let mut update = tx.prepare_cached(
         "UPDATE models SET folder_id=?2, container_kind=?3, canonical_uri=?4, raw_name=?5,
           display_title=?6, primary_file_id=?7, primary_ext=?8, fingerprint=?9, updated_at=?10,
-          hero_thumb_id=coalesce(?11, hero_thumb_id) WHERE id=?1",
+          hero_thumb_id=coalesce(?11, hero_thumb_id), taxonomy_version=0 WHERE id=?1",
     )?;
     let mut snapshot = tx.prepare_cached(
         "SELECT folder_id,container_kind,canonical_uri,raw_name,display_title,primary_file_id,primary_ext,fingerprint,updated_at,hero_thumb_id FROM models WHERE id=?1",
@@ -811,12 +830,15 @@ fn upsert_model(
     ext: &str,
     cloud: bool,
 ) -> rusqlite::Result<i64> {
-    let title = contextual_display_title(folder_rel_path, name, technical);
+    let title = contextual_display_title(folder_rel_path, name, kind == "folder_pack", technical);
     tx.prepare_cached(
         "INSERT INTO models (source_id, folder_id, container_kind, canonical_uri, raw_name, display_title,
            primary_ext, has_cloud_placeholder, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
          ON CONFLICT(canonical_uri) DO UPDATE SET folder_id=excluded.folder_id, container_kind=excluded.container_kind,
            raw_name=excluded.raw_name, display_title=excluded.display_title, primary_ext=excluded.primary_ext,
+           taxonomy_version=CASE WHEN (models.folder_id, models.container_kind, models.raw_name, models.primary_ext, models.display_title)
+                IS NOT (excluded.folder_id, excluded.container_kind, excluded.raw_name, excluded.primary_ext, excluded.display_title)
+                THEN 0 ELSE models.taxonomy_version END,
            has_cloud_placeholder=excluded.has_cloud_placeholder, updated_at=excluded.updated_at
          RETURNING id",
     )?.query_row(params![source, folder, kind, uri, name, title, ext, cloud, unix_seconds(SystemTime::now())], |r| r.get(0))
@@ -848,17 +870,225 @@ fn sync_model(tx: &Transaction<'_>, root: &str, model: i64) -> rusqlite::Result<
          ) UPDATE models SET file_count=n,total_bytes=bytes,has_cloud_placeholder=cloud FROM totals
          WHERE id=?1 AND (file_count,total_bytes,has_cloud_placeholder) IS NOT (n,bytes,cloud)",
     )?.execute([model])?;
+    sync_model_fts(tx, root, model, true)
+}
+
+fn sync_model_fts(
+    tx: &Transaction<'_>,
+    root: &str,
+    model: i64,
+    detect_membership_change: bool,
+) -> rusqlite::Result<()> {
+    let file_tokens: Option<String> = tx.prepare_cached(
+        "SELECT group_concat(rel_path || ' ' || ext, ' ' ORDER BY rel_path, id) FROM files WHERE model_id=?1",
+    )?.query_row([model], |r| r.get(0))?;
+    // Grouping, ZIP analysis and pruning all converge here. Dirty only changed member metadata.
+    if detect_membership_change {
+        tx.prepare_cached(
+            "UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0
+            AND NOT EXISTS (SELECT 1 FROM models_fts WHERE rowid=?1 AND file_tokens IS ?2)",
+        )?
+        .execute(params![model, file_tokens])?;
+    }
+    let tag_tokens = active_tag_tokens(tx, model)?;
     tx.prepare_cached(
-        "WITH desired(id, title, path_tokens, file_tokens) AS MATERIALIZED (
-           SELECT id, display_title || ' ' || raw_name, substr(canonical_uri,length(?2)+1),
-             (SELECT group_concat(rel_path || ' ' || ext, ' ' ORDER BY rel_path, id) FROM files WHERE model_id=?1)
+        "WITH desired(id, title, path_tokens) AS (
+           SELECT id, display_title || ' ' || raw_name, substr(canonical_uri,length(?2)+1)
            FROM models WHERE id=?1
          )
-         INSERT OR REPLACE INTO models_fts (rowid, model_id, title, path_tokens, file_tokens)
-         SELECT id,id,title,path_tokens,file_tokens FROM desired d WHERE NOT EXISTS (
+         INSERT OR REPLACE INTO models_fts (rowid, model_id, title, path_tokens, file_tokens, tags_it_en)
+         SELECT id,id,title,path_tokens,?3,?4 FROM desired d WHERE NOT EXISTS (
            SELECT 1 FROM models_fts i WHERE i.rowid=d.id AND i.model_id IS d.id AND i.title IS d.title
-             AND i.path_tokens IS d.path_tokens AND i.file_tokens IS d.file_tokens)",
-    )?.execute(params![model, root])?;
+             AND i.path_tokens IS d.path_tokens AND i.file_tokens IS ?3 AND i.tags_it_en IS ?4)",
+    )?.execute(params![model, root.trim_end_matches('/'), file_tokens, tag_tokens])?;
+    Ok(())
+}
+
+fn active_tag_tokens(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<Option<String>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT facet,slug,label_it,label_en FROM model_tags mt JOIN tags t ON t.id=mt.tag_id
+         WHERE mt.model_id=?1 AND mt.is_excluded=0 ORDER BY facet,slug",
+    )?;
+    let mut rows = stmt.query([model])?;
+    let mut tokens = Vec::new();
+    let mut seen = BTreeSet::new();
+    while let Some(row) = rows.next()? {
+        let facet: String = row.get(0)?;
+        let slug: String = row.get(1)?;
+        let ordered = [row.get(2)?, row.get(3)?, slug.clone()];
+        let expansions = dictionary()
+            .query_expansions
+            .iter()
+            .filter(|rule| rule.facet.as_str() == facet && rule.slug == slug)
+            .flat_map(|rule| rule.phrases.iter().chain(&rule.synonyms).cloned());
+        for token in ordered.into_iter().chain(expansions) {
+            if seen.insert(token.clone()) {
+                tokens.push(token);
+            }
+        }
+    }
+    Ok((!tokens.is_empty()).then(|| tokens.join(" ")))
+}
+
+const TAXONOMY_BATCH_SIZE: i64 = 250;
+
+impl Database {
+    pub fn sources_with_pending_taxonomy(&self) -> Result<Vec<i64>, IpcError> {
+        self.with_reader(|conn| {
+            let mut stmt = conn.prepare_cached("SELECT DISTINCT source_id FROM models WHERE taxonomy_version<?1 ORDER BY source_id")?;
+            let ids = stmt.query_map([TAXONOMY_RULES_VERSION], |row| row.get(0))?;
+            Ok(ids.collect::<Result<_, _>>()?)
+        })
+    }
+}
+
+pub(crate) fn count_pending_taxonomy(db: &Database, source: i64) -> Result<u64, IpcError> {
+    db.with_reader(|conn| {
+        let count: i64 = conn
+            .prepare_cached(
+                "SELECT count(*) FROM models WHERE source_id=?1 AND taxonomy_version<?2",
+            )?
+            .query_row(params![source, TAXONOMY_RULES_VERSION], |row| row.get(0))?;
+        Ok(count as u64)
+    })
+}
+
+fn pending_taxonomy_models(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT id FROM models WHERE source_id=?1 AND taxonomy_version<?2 ORDER BY id LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![source, TAXONOMY_RULES_VERSION, TAXONOMY_BATCH_SIZE],
+        |row| row.get(0),
+    )?;
+    rows.collect()
+}
+
+pub(crate) fn apply_taxonomy_batch(
+    db: &Database,
+    source_id: i64,
+) -> Result<Option<IndexerBatchUpdatedEvent>, IpcError> {
+    db.with_writer(|conn| {
+        let tx = conn.transaction()?;
+        // Read pending IDs and inputs in the write transaction so a rescan cannot invalidate the snapshot.
+        let ids = pending_taxonomy_models(&tx, source_id)?;
+        if ids.is_empty() {
+            return Ok(None);
+        }
+        let (root, source_name) = source(&tx, source_id)?;
+        for &id in &ids {
+            apply_taxonomy(&tx, id, &root, &source_name)?;
+        }
+        let folders = refresh_folders(&tx, source_id)?;
+        tx.commit()?;
+        Ok(Some(IndexerBatchUpdatedEvent {
+            source_id,
+            updated_model_ids: ids,
+            updated_folder_ids: folders,
+        }))
+    })
+}
+
+fn apply_taxonomy(
+    tx: &Transaction<'_>,
+    id: i64,
+    root: &str,
+    source_name: &str,
+) -> Result<(), IpcError> {
+    let (raw_name, folder, primary_ext, kind, placeholder, uri): (
+        String,
+        Option<String>,
+        String,
+        String,
+        bool,
+        String,
+    ) = tx
+        .prepare_cached(
+            "SELECT m.raw_name, f.rel_path, coalesce(m.primary_ext,''), m.container_kind,
+             m.has_cloud_placeholder, m.canonical_uri
+         FROM models m LEFT JOIN folders f ON f.id=m.folder_id WHERE m.id=?1",
+        )?
+        .query_row([id], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        })?;
+    let pack = kind == "folder_pack";
+    let placeholder = !pack && placeholder;
+    let folder = folder
+        .as_deref()
+        .unwrap_or_else(|| parent_path(source_relative(root, &uri).unwrap_or_default()));
+    let files = if placeholder {
+        Vec::new()
+    } else {
+        let mut stmt = tx.prepare_cached(
+            "SELECT f.rel_path, f.filename, f.ext, coalesce(t.origin='3mf_plate',0)
+             FROM files f LEFT JOIN thumbnails t ON t.id=f.thumb_id
+             LEFT JOIN files p ON p.id=f.parent_archive_id
+             WHERE f.model_id=?1 AND (f.storage_state='local_resident'
+                  OR (f.storage_state='zip_entry' AND p.storage_state='local_resident')) ORDER BY f.rel_path,f.id",
+        )?;
+        let rows = stmt.query_map([id], |r| {
+            Ok(TaxonomyFile {
+                rel_path: r.get(0)?,
+                filename: r.get(1)?,
+                ext: r.get(2)?,
+                has_plate: r.get(3)?,
+            })
+        })?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    let classification = classify_model(&ClassificationInput {
+        raw_name: &raw_name,
+        folder_path: folder,
+        source_name,
+        primary_ext: &primary_ext,
+        folder_pack: pack,
+        cloud_placeholder: placeholder,
+        files: &files,
+    });
+    let has_manual_tech = tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id=mt.tag_id
+        WHERE mt.model_id=?1 AND mt.origin='user_override' AND mt.is_excluded=0 AND t.facet='print_tech' AND t.slug IN ('resin','fdm'))")?
+        .query_row([id], |r| r.get::<_, bool>(0))?;
+    let mut desired = Vec::new();
+    let mut tag_id = tx.prepare_cached("SELECT id FROM tags WHERE facet=?1 AND slug=?2")?;
+    let mut upsert = tx.prepare_cached("INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json) VALUES(?1,?2,'auto',?3,0,?4)
+        ON CONFLICT(model_id,tag_id) DO UPDATE SET confidence=excluded.confidence,evidence_json=excluded.evidence_json
+        WHERE model_tags.origin='auto' AND model_tags.is_excluded=0
+            AND (model_tags.confidence,model_tags.evidence_json) IS NOT (excluded.confidence,excluded.evidence_json)")?;
+    for tag in classification.tags {
+        if has_manual_tech
+            && tag.facet == crate::contracts::FacetKey::PrintTech
+            && tag.slug == "unknown"
+        {
+            continue;
+        }
+        let tag_id: i64 = tag_id.query_row(params![tag.facet.as_str(), tag.slug], |r| r.get(0))?;
+        desired.push(tag_id);
+        upsert.execute(params![
+            id,
+            tag_id,
+            tag.confidence,
+            json!(tag.evidence).to_string()
+        ])?;
+    }
+    tx.prepare_cached(
+        "DELETE FROM model_tags WHERE model_id=?1 AND origin='auto' AND is_excluded=0
+        AND tag_id NOT IN (SELECT value FROM json_each(?2))",
+    )?
+    .execute(params![id, json!(desired).to_string()])?;
+    tx.prepare_cached(
+        "UPDATE models SET display_title=?2 WHERE id=?1 AND display_title IS NOT ?2",
+    )?
+    .execute(params![id, classification.display_title])?;
+    sync_model_fts(tx, root, id, false)?;
+    tx.prepare_cached("UPDATE models SET taxonomy_version=?2 WHERE id=?1")?
+        .execute(params![id, TAXONOMY_RULES_VERSION])?;
     Ok(())
 }
 

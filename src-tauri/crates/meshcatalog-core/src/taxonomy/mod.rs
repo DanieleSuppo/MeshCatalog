@@ -1,4 +1,13 @@
+mod classifier;
+pub(crate) mod query_parser;
+pub use classifier::{
+    classify_model, ClassificationInput, ClassificationOutput, ClassifiedTag, Evidence,
+    TaxonomyFile,
+};
+
 use std::{collections::BTreeMap, sync::LazyLock};
+
+use regex::Regex;
 
 use serde::Deserialize;
 
@@ -14,12 +23,62 @@ pub fn dictionary() -> &'static TaxonomyDictionary {
     &DICTIONARY
 }
 
+static RELEASES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+    dictionary()
+        .release_patterns
+        .iter()
+        .map(|pattern| Regex::new(pattern).expect("invalid embedded release pattern"))
+        .collect()
+});
+
+pub(crate) fn without_releases(value: &str) -> String {
+    let mut value = value.to_owned();
+    for pattern in RELEASES.iter() {
+        while pattern.is_match(&value) {
+            value = pattern.replace_all(&value, " ").into_owned();
+        }
+    }
+    value
+}
+
+pub(crate) fn words(value: &str) -> Vec<&str> {
+    value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+pub(crate) fn alias_prefix(value: &str, alias: &str) -> Option<usize> {
+    let mut rest = value;
+    for word in alias.split_whitespace() {
+        rest = rest.trim_start_matches(|c: char| !c.is_alphanumeric());
+        let end = rest
+            .find(|c: char| !c.is_alphanumeric())
+            .unwrap_or(rest.len());
+        if !rest[..end].eq_ignore_ascii_case(word) {
+            return None;
+        }
+        rest = &rest[end..];
+    }
+    Some(value.len() - rest.len())
+}
+
+pub(crate) fn leading_release(value: &str) -> Option<usize> {
+    RELEASES
+        .iter()
+        .filter_map(|p| p.find(value))
+        .find(|m| m.start() == 0)
+        .map(|m| m.end())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaxonomyDictionary {
     facets: BTreeMap<FacetKey, Vec<TagRule>>,
     pub weights: SignalWeights,
     pub release_patterns: Vec<String>,
+    pub collections: Vec<String>,
+    pub weak_print_aliases: Vec<String>,
     pub part_vocabularies: BTreeMap<String, Vec<String>>,
     pub query_expansions: Vec<QueryExpansion>,
 }
