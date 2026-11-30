@@ -1,0 +1,91 @@
+{
+  "facets": {
+    "print_tech": [
+      {"slug":"resin","labelIt":"Resina","labelEn":"Resin","aliases":["resina","resin","sla","msla","elegoo","saturn","mars","lychee"]},
+      {"slug":"fdm","labelIt":"FDM","labelEn":"FDM","aliases":["fdm","filament","filamento","bambu","pla","petg","voron","prusa","a1","p1s","x1c"]},
+      {"slug":"unknown","labelIt":"Sconosciuta","labelEn":"Unknown"}
+    ],
+    "category": [
+      {"slug":"miniature","labelIt":"Miniatura","labelEn":"Miniature"},
+      {"slug":"scenery","labelIt":"Scenario","labelEn":"Scenery"},
+      {"slug":"creature_vehicle","labelIt":"Creatura / Veicolo","labelEn":"Creature / Vehicle"},
+      {"slug":"bust_statue","labelIt":"Busto / Statua","labelEn":"Bust / Statue"},
+      {"slug":"base_bit","labelIt":"Basetta / Bit","labelEn":"Base / Bit"},
+      {"slug":"functional","labelIt":"Funzionale","labelEn":"Functional"}
+    ],
+    "theme": [
+      {"slug":"fantasy","labelIt":"Fantasy","labelEn":"Fantasy","aliases":["fantasy","dwarf","dwarves","elf","elven","orc","goblin","wizard","knight"]},
+      {"slug":"scifi","labelIt":"Fantascienza","labelEn":"Sci-Fi","aliases":["fantascienza","scifi","sci fi","space","starship","mech","alien","galaxy"]},
+      {"slug":"grimdark","labelIt":"Grimdark","labelEn":"Grimdark","aliases":["grimdark","dark future"]},
+      {"slug":"historical","labelIt":"Storico","labelEn":"Historical","aliases":["storico","historical","medieval","medievale","napoleonic","roman legion"]},
+      {"slug":"horror","labelIt":"Horror","labelEn":"Horror","aliases":["horror","zombie","eldritch","lovecraft"]},
+      {"slug":"cyberpunk_modern","labelIt":"Cyberpunk / Moderno","labelEn":"Cyberpunk / Modern","aliases":["cyberpunk","modern","moderno","post apocalyptic","post apocalittico"]},
+      {"slug":"anime_pop","labelIt":"Anime / Pop","labelEn":"Anime / Pop","aliases":["anime","manga","pop culture","chibi"]},
+      {"slug":"everyday_tech","labelIt":"Tecnico / Quotidiano","labelEn":"Everyday / Tech","aliases":["everyday","tecnico","quotidiano","gridfinity","skadis"]}
+    ],
+    "support_state": [
+      {"slug":"presupported","labelIt":"Pre-supportato","labelEn":"Pre-supported","aliases":["presupported","pre supported","supported","ps","supp","hollow","chitu"]},
+      {"slug":"unsupported","labelIt":"Senza supporti","labelEn":"Unsupported","aliases":["unsupported","un supported","no support","no supports","raw"]},
+      {"slug":"mixed","labelIt":"Misto","labelEn":"Mixed"},
+      {"slug":"slicer_project","labelIt":"Progetto slicer","labelEn":"Slicer Project"}
+    ],
+    "scale": [
+      {"slug":"28mm","labelIt":"28mm","labelEn":"28mm","aliases":["28mm","28 mm"]},
+      {"slug":"32mm","labelIt":"32mm","labelEn":"32mm","aliases":["32mm","32 mm"]},
+      {"slug":"75mm","labelIt":"75mm","labelEn":"75mm","aliases":["75mm","75 mm"]},
+      {"slug":"1_10","labelIt":"1:10","labelEn":"1:10","aliases":["1 10"]},
+      {"slug":"1_6","labelIt":"1:6","labelEn":"1:6","aliases":["1 6"]},
+      {"slug":"terrain_28mm","labelIt":"Terreno 28mm","labelEn":"28mm Terrain","aliases":["terrain 28mm","28mm terrain","terreno 28mm"]}
+    ],
+    "creator": [
+      {"slug":"artisan_guild","labelIt":"Artisan Guild","labelEn":"Artisan Guild","aliases":["artisan guild","artisanguild","ag"],"priors":{"theme":"fantasy","print_tech":"resin"}},
+      {"slug":"onepagerules","labelIt":"OnePageRules","labelEn":"OnePageRules","aliases":["onepagerules","one page rules","opr"],"priors":{"print_tech":"resin"}},
+      {"slug":"loot_studios","labelIt":"Loot Studios","labelEn":"Loot Studios","aliases":["loot studios","lootstudios","loot","ls"],"priors":{"print_tech":"resin"}},
+      {"slug":"archvillain_games","labelIt":"Archvillain Games","labelEn":"Archvillain Games","aliases":["archvillain games","archvillain","avg"],"priors":{"theme":"horror","print_tech":"resin"}},
+      {"slug":"stationforge","labelIt":"StationForge","labelEn":"StationForge","aliases":["stationforge","station forge"],"priors":{"theme":"scifi","print_tech":"resin"}},
+      {"slug":"titan_forge","labelIt":"Titan Forge","labelEn":"Titan Forge","aliases":["titan forge","titanforge"]},
+      {"slug":"cast_n_play","labelIt":"Cast n Play","labelEn":"Cast n Play","aliases":["cast n play","castnplay"],"priors":{"theme":"fantasy","print_tech":"resin"}},
+      {"slug":"printables","labelIt":"Printables","labelEn":"Printables","aliases":["printables"]},
+      {"slug":"makerworld","labelIt":"MakerWorld","labelEn":"MakerWorld","aliases":["makerworld","maker world"]},
+      {"slug":"gridfinity","labelIt":"Gridfinity","labelEn":"Gridfinity","aliases":["gridfinity"],"priors":{"theme":"everyday_tech","print_tech":"fdm"}}
+    ]
+  },
+  "weights": {
+    "pathAncestor": 0.78,
+    "pathIntermediate": 0.88,
+    "pathLeaf": 0.95,
+    "leafProximityBonus": 0.1,
+    "fileExtension": 0.9,
+    "fileStructure": 0.75
+  },
+  "releasePatterns": [
+    "(?:^|\\b|_)20[0-9]{2}[-_. ](?:0[1-9]|1[0-2])(?:\\b|_)",
+    "(?i)(?:^|\\b|_)(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)[-_. ]?(?:20)?[0-9]{2}(?:\\b|_)",
+    "(?i)(?:^|\\b|_)(?:vol\\.?|wave|release)[-_. ]?[0-9]+(?:\\b|_)"
+  ],
+  "partVocabularies": {
+    "miniature": ["head","torso","cape","sword","shield","pose","hero","warrior","mini","squad","base 25mm"],
+    "scenery": ["wall","floor","tile","roof","pillar","ruin","door","gate","bunker","corridor","openlock","terrain","bridge","scatter"],
+    "creature_vehicle": ["dragon","monster","tank","mech","vehicle","aircraft","ship","mount","steed","boss"],
+    "bust_statue": ["bust","plinth","pedestal","statue","chibi"],
+    "base_bit": ["base","bases","basetta","topper","bitz","bits","pauldrons","weapons pack"],
+    "functional": ["bracket","holder","mount","tray","insert","spool","gridfinity","skadis","case","hinge","knob","organizer","clip","stand","box"]
+  },
+  "queryExpansions": [
+    {"facet":"print_tech","slug":"resin","phrases":["resina","resin","sla","msla"],"synonyms":["resina","resin","sla","msla"]},
+    {"facet":"print_tech","slug":"fdm","phrases":["fdm","filamento","filament"],"synonyms":["fdm","filamento","filament","bambu","pla","petg"]},
+    {"facet":"category","slug":"miniature","phrases":["pupazzetti","omini","personaggi","miniatura","miniature","figurine","miniatures"],"synonyms":["miniatura","personaggio","miniature","figurine","hero","warrior","character","squad","infantry"]},
+    {"facet":"category","slug":"scenery","phrases":["scenario","scenari","terreni","edifici","rovine","scenery","terrain"],"synonyms":["scenario","terreno","rovina","terrain","scenery","ruin","building","wall","dungeon","tabletop","tile"]},
+    {"facet":"category","slug":"bust_statue","phrases":["busto statua","busto","busti","statua","statue","bust","busts"],"synonyms":["busto","busti","statua","bust","statue","plinth","pedestal"]},
+    {"facet":"category","slug":"creature_vehicle","phrases":["creatura","veicolo","creature","vehicle"],"synonyms":["creatura","veicolo","creature","vehicle","monster","tank","mech"]},
+    {"facet":"category","slug":"base_bit","phrases":["basetta","basette","base","bases","bits"],"synonyms":["basetta","basette","base","bases","bits","bitz","topper"]},
+    {"facet":"category","slug":"functional","phrases":["funzionale","functional"],"synonyms":["funzionale","functional","holder","bracket","organizer","gridfinity"]},
+    {"facet":"theme","slug":"fantasy","phrases":["fantasy","medioevo","mostri","draghi"],"synonyms":["fantasy","medioevo","drago","dragon","elf","dwarf","orc","knight","wizard","goblin","dungeon"]},
+    {"facet":"theme","slug":"scifi","phrases":["fantascienza","spaziale","futuristico","sci fi","scifi"],"synonyms":["fantascienza","spaziale","scifi","sci fi","space","starship","mech","cyber","marine","alien","galaxy"]},
+    {"facet":"theme","slug":"historical","phrases":["storico","medievale","historical","medieval"],"synonyms":["storico","medievale","historical","medieval"]},
+    {"facet":"theme","slug":"cyberpunk_modern","phrases":["cyberpunk","post apocalittico","post apocalyptic"],"synonyms":["cyberpunk","moderno","modern","post apocalittico","post apocalyptic"]},
+    {"facet":"support_state","slug":"presupported","phrases":["già supportato","gia supportato","con supporti","pre supportato","presupportato","pre supported","presupported"],"synonyms":["già supportato","con supporti","presupported","pre supported","supported"]},
+    {"facet":"support_state","slug":"unsupported","phrases":["senza supporti","unsupported","no supports"],"synonyms":["senza supporti","unsupported","no support","no supports"]},
+    {"facet":"support_state","slug":"slicer_project","phrases":["progetto slicer","slicer project"],"synonyms":["progetto slicer","slicer project","lys","lyt","gcode"]}
+  ]
+}

@@ -5,9 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::{
     contracts::{
-        ContainerKind, FileCardDto, FolderCardDto, FolderTreeNode, GeometryMetricsDto,
-        ModelCardDto, ModelDetailDto, SearchItemDto, SearchQuery, SearchResultPage, SourceFilter,
-        StorageState, ThumbnailDto, ThumbnailOrigin, ViewMode,
+        ContainerKind, FileCardDto, FolderCardDto, FolderOriginKind, FolderTreeNode,
+        GeometryMetricsDto, ModelCardDto, ModelDetailDto, SearchItemDto, SearchQuery,
+        SearchResultPage, SourceFilter, StorageState, ThumbnailDto, ThumbnailOrigin, ViewMode,
     },
     error::IpcError,
 };
@@ -106,7 +106,7 @@ impl Database {
                     id: row.get(0)?, source_id: row.get(1)?, source_name: row.get(2)?, container_kind: container(row, 3)?,
                     canonical_uri: row.get(4)?, display_title: row.get(5)?, raw_name: row.get(6)?,
                     primary_ext: row.get(7)?, has_cloud_placeholder: row.get(8)?, file_count: row.get(9)?,
-                    total_bytes: row.get(10)?, updated_at: row.get(11)?, hero_thumbnail: thumbnail(row, 12)?, files: Vec::new(),
+                    total_bytes: row.get(10)?, updated_at: row.get(11)?, hero_thumbnail: thumbnail(row, 12)?, files: Vec::new(), tags: Vec::new(),
                  }),
             ).optional()?.ok_or(IpcError::ModelNotFound)?;
             detail.files = tx.prepare_cached(&format!("SELECT {FILE_COLUMNS} FROM files i
@@ -215,14 +215,23 @@ impl Scope<'_> {
 
 fn subfolders(conn: &Connection, query: &SearchQuery) -> rusqlite::Result<Vec<FolderCardDto>> {
     conn.prepare_cached(&format!("SELECT i.id,i.source_id,i.rel_path,i.name,i.recursive_model_count,i.recursive_file_count,
-        i.nested_folder_count,coalesce(i.sample_titles_json,'[]'),coalesce(json_extract(i.summary_json,'$.cloud'),0)>0
+        i.nested_folder_count,coalesce(i.sample_titles_json,'[]'),coalesce(json_extract(i.summary_json,'$.cloud'),0)
         FROM folders i WHERE i.is_visible=1 AND i.parent_id IS ?1 AND {SOURCE_SCOPE} ORDER BY i.name COLLATE NOCASE,i.id"))?
         .query_map(params![query.folder_id,query.source_id,source_kind(query.source_filter)], |r| {
             let titles = r.get_ref(7)?.as_str()?;
             let sample_titles = serde_json::from_str(titles).map_err(|error| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(error)))?;
+            let file_count: i64 = r.get(5)?;
+            let cloud_count: i64 = r.get(8)?;
+            let origin_kind = match cloud_count {
+                0 => FolderOriginKind::Local,
+                count if count < file_count => FolderOriginKind::Mixed,
+                _ => FolderOriginKind::Cloud,
+            };
             Ok(FolderCardDto { id: r.get(0)?, source_id: r.get(1)?, rel_path: r.get(2)?, name: r.get(3)?,
-                recursive_model_count: r.get(4)?, recursive_file_count: r.get(5)?, nested_folder_count: r.get(6)?,
-                sample_titles, has_cloud_placeholder: r.get(8)? })
+                recursive_model_count: r.get(4)?, recursive_file_count: file_count, nested_folder_count: r.get(6)?,
+                sample_titles, has_cloud_placeholder: cloud_count > 0, origin_kind,
+                hero_thumbnail: None, mosaic_thumbnails: Vec::new(), scrub_items: Vec::new(),
+                resin_model_count: 0, fdm_model_count: 0 })
         })?.collect()
 }
 
@@ -278,6 +287,7 @@ fn model_card(row: &Row<'_>) -> rusqlite::Result<ModelCardDto> {
         updated_at: row.get(11)?,
         relative_path,
         hero_thumbnail: thumbnail(row, 13)?,
+        tags: Vec::new(),
     })
 }
 

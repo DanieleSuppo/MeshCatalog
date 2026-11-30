@@ -3,7 +3,7 @@ use std::{
     time::SystemTime,
 };
 
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde_json::json;
 
 use crate::{
@@ -17,10 +17,31 @@ use crate::{
         title::contextual_display_title,
         walker::{InventoryEntry, WalkCoverage},
     },
+    taxonomy::dictionary,
 };
 
 use super::{assets::CatalogAsset, Database};
 use crate::thumbs::{extractors::Preview, CachedImage};
+
+pub(super) fn sync_taxonomy_tags(connection: &mut Connection) -> rusqlite::Result<()> {
+    let tx = connection.transaction()?;
+    {
+        let mut upsert = tx.prepare(
+            "INSERT INTO tags (facet, slug, label_it, label_en) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(facet, slug) DO UPDATE SET label_it = excluded.label_it, label_en = excluded.label_en
+             WHERE (tags.label_it, tags.label_en) IS NOT (excluded.label_it, excluded.label_en)",
+        )?;
+        for (facet, rule) in dictionary().vocabulary() {
+            upsert.execute(params![
+                facet.as_str(),
+                rule.slug,
+                rule.label_it,
+                rule.label_en
+            ])?;
+        }
+    }
+    tx.commit()
+}
 
 pub(crate) fn write_previews(
     db: &Database,

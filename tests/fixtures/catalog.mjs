@@ -8,6 +8,8 @@ const folder = (id, name, parentId, children = []) => ({
   id, sourceId: 1, name, parentId, relPath: parentId === null ? '' : name, children,
   recursiveModelCount: 50010, recursiveFileCount: 50011, nestedFolderCount: children.length,
   sampleTitles: samples, hasCloudPlaceholder: true,
+  heroThumbnail: null, mosaicThumbnails: [], scrubItems: [],
+  resinModelCount: 0, fdmModelCount: 0, originKind: 'mixed',
 });
 const section = folder(12, 'Strumenti', 10);
 const root = folder(10, 'Atelier', null, [section]);
@@ -15,7 +17,7 @@ const model = (index) => ({
   id: 20 + index, sourceId: 1, folderId: 12, canonicalUri: `local://D:/Atelier/Strumenti/Astro_${index}.zip`,
   displayTitle: `Astrolabio ${index}`, rawName: `Astro_${index}.zip`, containerKind: 'zip_archive',
   primaryExt: 'zip', hasCloudPlaceholder: false, fileCount: 2, totalBytes: 3072,
-  relativePath: `Strumenti/Astro_${index}.zip`, updatedAt: 0, heroThumbnail: null,
+  relativePath: `Strumenti/Astro_${index}.zip`, updatedAt: 0, heroThumbnail: null, tags: [],
 });
 const file = (id, relPath, modelId) => ({ id, sourceId: 1, folderId: 12, modelId,
   relPath, filename: relPath.split('/').at(-1), ext: relPath.split('.').at(-1),
@@ -29,6 +31,8 @@ export function catalogFixture(command, args) {
     case 'list_sources': return [source];
     case 'get_folder_tree': return [root];
     case 'get_scan_status': return idle;
+    case 'list_taxonomy_tags': return [{ id: 1, facet: 'print_tech', slug: 'resin', labelIt: 'Resina', labelEn: 'Resin' }];
+    case 'override_model_tag': return;
     case 'get_model_detail': return { ...model(args.modelId - 20), sourceName: 'Atelier',
       files: [file(90, 'Astro_0.zip', args.modelId), { ...file(91, 'interno/disco.stl', args.modelId), storageState: 'zip_entry' }] };
     case 'search_catalog': {

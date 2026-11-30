@@ -53,6 +53,8 @@ impl Database {
             return Err(IpcError::WalUnavailable);
         }
 
+        writer::sync_taxonomy_tags(&mut writer)?;
+
         let mut readers = Vec::with_capacity(READER_COUNT);
         for _ in 0..READER_COUNT {
             let reader =

@@ -5,6 +5,41 @@ export type SourceStatus = 'idle' | 'scanning' | 'unavailable' | 'error';
 export type ContainerKind = 'folder_pack' | 'zip_archive' | 'single_file';
 export type StorageState = 'local_resident' | 'cloud_placeholder' | 'dropbox_remote' | 'zip_entry';
 
+export type FacetKey = 'print_tech' | 'category' | 'theme' | 'support_state' | 'scale' | 'creator';
+export type TagOrigin = 'auto' | 'user_override';
+export type FolderOriginKind = 'local' | 'cloud' | 'mixed';
+export type TagOverrideAction = 'add' | 'exclude';
+
+export interface TaxonomyTagDto {
+  id: number;
+  facet: FacetKey;
+  slug: string;
+  labelIt: string;
+  labelEn: string;
+}
+
+export interface ModelTagDto {
+  facet: FacetKey;
+  slug: string;
+  labelIt: string;
+  labelEn: string;
+  origin: TagOrigin;
+  confidence: number; // 0.55–1.0 for automatic tags; 1.0 for user overrides.
+  motivationIt: string;
+}
+
+export interface FolderScrubItemDto {
+  modelId: number;
+  displayTitle: string;
+  thumbnail: ThumbnailDto;
+}
+
+export interface FacetCountDto {
+  slug: string;
+  labelIt: string;
+  count: number;
+}
+
 export interface SourceDto {
   id: number;
   kind: SourceKind;
@@ -40,6 +75,12 @@ export interface FolderCardDto {
   nestedFolderCount: number;
   sampleTitles: string[];
   hasCloudPlaceholder: boolean;
+  heroThumbnail: ThumbnailDto | null;
+  mosaicThumbnails: ThumbnailDto[];
+  scrubItems: FolderScrubItemDto[];
+  resinModelCount: number;
+  fdmModelCount: number;
+  originKind: FolderOriginKind;
 }
 
 export type ThumbnailOrigin = 'creator_image' | '3mf_plate' | 'lys_preview' | 'wgpu_render' | 'dropbox_thumb';
@@ -80,6 +121,7 @@ export interface ModelCardDto {
   totalBytes: number;
   updatedAt: number;
   heroThumbnail: ThumbnailDto | null;
+  tags: ModelTagDto[];
 }
 
 export interface FileCardDto {
@@ -107,7 +149,7 @@ export interface SearchQuery {
   sourceFilter: SourceFilter;
   sourceId?: number | null;
   folderId: number | null;
-  facets: Record<string, string[]>;
+  facets: Partial<Record<FacetKey, string[]>> | Record<string, string[]>;
   limit: number;
   offset: number;
 }
@@ -117,7 +159,7 @@ export interface SearchResultPage {
   totalFiles: number;
   subfolders: FolderCardDto[];
   items: ModelCardDto[] | FileCardDto[];
-  facetCounts: Record<string, Array<{ slug: string; labelIt: string; count: number }>>;
+  facetCounts: Record<string, FacetCountDto[]>;
   queryTimeMs: number;
 }
 
@@ -136,6 +178,7 @@ export interface ModelDetailDto {
   updatedAt: number;
   heroThumbnail: ThumbnailDto | null;
   files: FileCardDto[];
+  tags: ModelTagDto[];
 }
 
 export interface ScanStatusDto {
@@ -164,7 +207,8 @@ export type IpcErrorCode =
   | 'UNSUPPORTED_VIEWER_FORMAT'
   | 'CONFIRMATION_REQUIRED'
   | 'MESH_TOO_LARGE_BLOCKED'
-  | 'CORRUPT_MESH_OR_ASSET';
+  | 'CORRUPT_MESH_OR_ASSET'
+  | 'INVALID_TAG';
 
 export interface IpcError {
   code: IpcErrorCode;

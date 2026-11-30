@@ -18,7 +18,8 @@ fn search_contract_preserves_distinct_path_names_and_untagged_items() {
         "canonicalUri": "local://D:/Pack.zip", "displayTitle": "Pack", "rawName": "Pack.zip",
         "relativePath": "Pack.zip", "primaryExt": "zip", "hasCloudPlaceholder": false,
         "fileCount": 2, "totalBytes": 100, "updatedAt": 1000,
-        "heroThumbnail": {"id": 42, "origin": "3mf_plate", "frameCount": 1, "width": 256, "height": 256}
+        "heroThumbnail": {"id": 42, "origin": "3mf_plate", "frameCount": 1, "width": 256, "height": 256},
+        "tags": []
     }));
     assert_wire::<SearchResultPage>(json!({
         "totalModels": 1, "totalFiles": 2, "subfolders": [],
@@ -29,6 +30,72 @@ fn search_contract_preserves_distinct_path_names_and_untagged_items() {
                    "thumbnail": null, "geometry": {"triangleCount": 4, "bboxXMm": 2.0, "bboxYMm": 4.0, "bboxZMm": 8.0}}],
         "facetCounts": {"format": [{"slug": "stl", "labelIt": "STL", "count": 1}]}, "queryTimeMs": 0.25
     }));
+}
+
+#[test]
+fn m3_taxonomy_and_smart_folder_contracts_round_trip() {
+    for key in [
+        "print_tech",
+        "category",
+        "theme",
+        "support_state",
+        "scale",
+        "creator",
+    ] {
+        assert_wire::<FacetKey>(json!(key));
+    }
+    assert!(serde_json::from_value::<FacetKey>(json!("custom")).is_err());
+    for action in ["add", "exclude"] {
+        assert_wire::<TagOverrideAction>(json!(action));
+    }
+    assert!(serde_json::from_value::<TagOverrideAction>(json!("remove")).is_err());
+    for origin in ["local", "cloud", "mixed"] {
+        assert_wire::<FolderOriginKind>(json!(origin));
+    }
+    assert_wire::<TaxonomyTagDto>(json!({
+        "id": 9, "facet": "print_tech", "slug": "resin", "labelIt": "Resina", "labelEn": "Resin"
+    }));
+    let tag = json!({
+        "facet": "print_tech", "slug": "resin", "labelIt": "Resina", "labelEn": "Resin",
+        "origin": "auto", "confidence": 0.55, "motivationIt": "Ereditato da cartella 'Resina'"
+    });
+    assert_wire::<ModelTagDto>(tag.clone());
+    assert_wire::<ModelTagDto>(json!({
+        "facet": "category", "slug": "miniature", "labelIt": "Miniatura", "labelEn": "Miniature",
+        "origin": "user_override", "confidence": 1.0, "motivationIt": "Aggiunto manualmente dall'utente"
+    }));
+    let thumb =
+        json!({"id": 42, "origin": "3mf_plate", "frameCount": 1, "width": 256, "height": 256});
+    assert_wire::<FolderCardDto>(json!({
+        "id": 7, "sourceId": 1, "relPath": "Pack", "name": "Pack", "recursiveModelCount": 2,
+        "recursiveFileCount": 4, "nestedFolderCount": 0, "sampleTitles": ["Pack"], "hasCloudPlaceholder": true,
+        "heroThumbnail": thumb, "mosaicThumbnails": [{"id": 43, "origin": "wgpu_render", "frameCount": 4, "width": 1024, "height": 256}],
+        "scrubItems": [{"modelId": 2, "displayTitle": "Pack", "thumbnail": thumb}],
+        "resinModelCount": 1, "fdmModelCount": 1, "originKind": "mixed"
+    }));
+    let mut detail = json!({
+        "id": 2, "sourceId": 1, "sourceName": "Test", "containerKind": "zip_archive",
+        "canonicalUri": "local://D:/Pack.zip", "displayTitle": "Pack", "rawName": "Pack.zip",
+        "primaryExt": "zip", "hasCloudPlaceholder": false, "fileCount": 2, "totalBytes": 100,
+        "updatedAt": 1000, "heroThumbnail": thumb, "files": [], "tags": [tag]
+    });
+    assert_wire::<ModelDetailDto>(detail.clone());
+    detail.as_object_mut().unwrap().remove("tags");
+    assert!(serde_json::from_value::<ModelDetailDto>(detail)
+        .unwrap()
+        .tags
+        .is_empty());
+
+    let old_model_card = json!({
+        "id": 2, "sourceId": 1, "folderId": null, "containerKind": "zip_archive",
+        "canonicalUri": "local://D:/Pack.zip", "displayTitle": "Pack", "rawName": "Pack.zip",
+        "relativePath": "Pack.zip", "primaryExt": "zip", "hasCloudPlaceholder": false,
+        "fileCount": 2, "totalBytes": 100, "updatedAt": 1000, "heroThumbnail": null
+    });
+    assert!(serde_json::from_value::<ModelCardDto>(old_model_card)
+        .unwrap()
+        .tags
+        .is_empty());
 }
 
 #[test]
@@ -87,6 +154,7 @@ fn errors_expose_stable_codes_without_leaking_database_errors() {
         ),
         (IpcError::MeshTooLargeBlocked, "MESH_TOO_LARGE_BLOCKED"),
         (IpcError::CorruptMeshOrAsset, "CORRUPT_MESH_OR_ASSET"),
+        (IpcError::InvalidTag, "INVALID_TAG"),
     ];
     for (error, code) in examples {
         let wire = serde_json::to_value(error).unwrap();

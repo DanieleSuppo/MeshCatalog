@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
+import { catalogFixture } from './fixtures/catalog.mjs';
 import { createSsrTestServer } from './fixtures/viteSsr.mjs';
 
 let server;
@@ -14,6 +15,7 @@ before(async () => {
         calls.push([command, args]);
         if (command === 'plugin:event|listen') return 42;
         if (command === 'list_sources') return [{ id: 1 }];
+        if (command === 'list_taxonomy_tags' || command === 'override_model_tag') return catalogFixture(command, args);
       },
       transformCallback: (handler) => {
         callback = handler;
@@ -54,6 +56,25 @@ test('catalog commands use the Tauri names and camelCase parameters', async () =
     ['cancel_index_scan', {}], ['cancel_index_scan', { sourceId: 1 }], ['get_scan_status', {}],
     ['get_folder_tree', { sourceFilter: 'local' }], ['search_catalog', { query }], ['get_model_detail', { modelId: 2 }],
   ]);
+});
+
+test('taxonomy commands preserve the controlled tag payload and camelCase parameters', async () => {
+  assert.deepEqual(await client.list_taxonomy_tags(), [
+    { id: 1, facet: 'print_tech', slug: 'resin', labelIt: 'Resina', labelEn: 'Resin' },
+  ]);
+  for (const action of ['add', 'exclude']) {
+    assert.equal(await client.override_model_tag(20, 'print_tech', 'resin', action), undefined);
+  }
+  assert.deepEqual(calls.splice(0), [
+    ['list_taxonomy_tags', {}],
+    ['override_model_tag', { modelId: 20, facet: 'print_tech', slug: 'resin', action: 'add' }],
+    ['override_model_tag', { modelId: 20, facet: 'print_tech', slug: 'resin', action: 'exclude' }],
+  ]);
+});
+
+test('invalid tag errors have an Italian user message', async () => {
+  const { userMessage } = await server.ssrLoadModule('/src/api/useCatalogRead.ts');
+  assert.equal(userMessage({ code: 'INVALID_TAG', message: 'Unexpected tag' }), 'Tag non valido. Seleziona un valore del catalogo.');
 });
 
 test('viewer and queue commands use camelCase parameters', async () => {
