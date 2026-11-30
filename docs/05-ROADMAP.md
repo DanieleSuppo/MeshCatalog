@@ -6,8 +6,8 @@
 | :--- | :--- | :---: |
 | **M0** | Repository GitHub, `AGENTS.md` e Specifiche complete | **Completata** |
 | **M1** | Scheletro Tauri v2 + SQLite `FTS5` + Scanner Locale SSD & `.zip` | **Completata** |
-| **M2** | Thumbnailer Headless `wgpu` + Estrazione `.3mf`/`.lys` + Viewer 3D On-Demand | Prossima |
-| **M3** | Motore Tassonomico Automatico + Smart Folder Preview + UI Completa | Pianificata |
+| **M2** | Thumbnailer Headless `wgpu` + Estrazione `.3mf`/`.lys` + Viewer 3D On-Demand | **Completata** |
+| **M3** | Motore Tassonomico Automatico + Smart Folder Preview + UI Completa | Prossima |
 | **M4** | Connettore Dropbox "Zero-Explosion" (`OAuth PKCE` + `HTTP Range` ZIP) | Pianificata |
 | **M5 (v2+)** | Duplicati, "Apri in Bambu Studio / Lychee", AI Vision Locale (CLIP/ONNX) | Futura |
 
@@ -18,7 +18,7 @@
 ### M1 — Core Engine, SQLite & Scanner Locale SSD + ZIP
 - Inizializzazione progetto Tauri v2 (`src-tauri` Rust + `src` React/TypeScript/Vite).
 - Migrazioni SQLite con schema completo (`sources`, `folders`, `models`, `files`, `models_fts`).
-- Implementazione scanner NTFS locale con **Win32 Anti-Hydration Guard** (`FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS` / `OFFLINE`).
+- Implementazione scanner NTFS locale con **Win32 Anti-Hydration Guard** (`FILE_ATTRIBUTE_OFFLINE` / `RECALL_ON_OPEN` / `RECALL_ON_DATA_ACCESS` e verifica fail-closed dei tag reparse su radice e antenati).
 - Supporto lettura Central Directory `.zip` locali senza estrazione su disco + calcolo hash `BLAKE3` + tracciamento spostamenti.
 - UI scheletro con barra di ricerca `FTS5` e griglia virtualizzata.
 - **Criterio di uscita:** Indicizzazione dei 40 GB locali su Windows in pochi secondi con 0 download involontari dei placeholder Dropbox.

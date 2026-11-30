@@ -10,6 +10,7 @@ import type {
   SearchResultPage,
   SourceDto,
   SourceFilter,
+  ViewerMeshData,
 } from '../types/catalog';
 
 export const list_sources = () => invoke<SourceDto[]>('list_sources');
@@ -26,6 +27,36 @@ export const get_folder_tree = (sourceFilter: SourceFilter) =>
   invoke<FolderTreeNode[]>('get_folder_tree', { sourceFilter });
 export const search_catalog = (query: SearchQuery) => invoke<SearchResultPage>('search_catalog', { query });
 export const get_model_detail = (modelId: number) => invoke<ModelDetailDto>('get_model_detail', { modelId });
+
+export const pause_index_scan = (sourceId?: number) =>
+  invoke<void>('pause_index_scan', sourceId === undefined ? undefined : { sourceId });
+export const resume_index_scan = (sourceId?: number) =>
+  invoke<void>('resume_index_scan', sourceId === undefined ? undefined : { sourceId });
+export const validate_viewer_cache = (fileId: number) => invoke<string | null>('validate_viewer_cache', { fileId });
+export const load_mesh_bytes_for_viewer = (fileId: number, allowRemoteFetch = false, confirmLarge = false) =>
+  invoke<ArrayBuffer>('load_mesh_bytes_for_viewer', { fileId, allowRemoteFetch, confirmLarge });
+export const load_image_for_viewer = (fileId: number) => invoke<ArrayBuffer>('load_image_for_viewer', { fileId });
+
+export function parseViewerMesh(buffer: ArrayBuffer): ViewerMeshData {
+  const headerSize = 28;
+  const invalid = () => new Error('Geometria MSH1 non valida.');
+  if (buffer.byteLength < headerSize) throw invalid();
+  const header = new DataView(buffer);
+  if (header.getUint32(0) !== 0x4d534831 || header.getUint32(4, true) !== 1) throw invalid();
+  const triangleCount = header.getUint32(8, true);
+  const bboxXMm = header.getFloat32(12, true);
+  const bboxYMm = header.getFloat32(16, true);
+  const bboxZMm = header.getFloat32(20, true);
+  const vertexCount = header.getUint32(24, true);
+  const elements = vertexCount * 3;
+  if (triangleCount === 0 || vertexCount !== triangleCount * 3 || buffer.byteLength !== headerSize + elements * 8 ||
+      ![bboxXMm, bboxYMm, bboxZMm].every(n => Number.isFinite(n) && n >= 0)) throw invalid();
+  return {
+    triangleCount, bboxXMm, bboxYMm, bboxZMm, vertexCount,
+    positions: new Float32Array(buffer, headerSize, elements),
+    normals: new Float32Array(buffer, headerSize + elements * 4, elements),
+  };
+}
 
 export function listenIndexer<Name extends keyof IndexerEvents>(
   name: Name,

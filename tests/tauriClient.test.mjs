@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { createServer } from 'vite';
+import { createSsrTestServer } from './fixtures/viteSsr.mjs';
 
 let server;
 let client;
@@ -22,7 +22,7 @@ before(async () => {
     },
     __TAURI_EVENT_PLUGIN_INTERNALS__: { unregisterListener() {} },
   };
-  server = await createServer({ server: { middlewareMode: true, ws: false }, appType: 'custom' });
+  server = await createSsrTestServer();
   client = await server.ssrLoadModule('/src/api/tauriClient.ts');
 });
 
@@ -54,6 +54,40 @@ test('catalog commands use the Tauri names and camelCase parameters', async () =
     ['cancel_index_scan', {}], ['cancel_index_scan', { sourceId: 1 }], ['get_scan_status', {}],
     ['get_folder_tree', { sourceFilter: 'local' }], ['search_catalog', { query }], ['get_model_detail', { modelId: 2 }],
   ]);
+});
+
+test('viewer and queue commands use camelCase parameters', async () => {
+  await client.pause_index_scan();
+  await client.resume_index_scan(2);
+  await client.load_mesh_bytes_for_viewer(4, false, true);
+  await client.load_image_for_viewer(5);
+  assert.deepEqual(calls.splice(0), [
+    ['pause_index_scan', {}], ['resume_index_scan', { sourceId: 2 }],
+    ['load_mesh_bytes_for_viewer', { fileId: 4, allowRemoteFetch: false, confirmLarge: true }],
+    ['load_image_for_viewer', { fileId: 5 }],
+  ]);
+});
+
+test('MSH1 parser reads bounded buffers and rejects inconsistent framing', () => {
+  const bytes = new ArrayBuffer(28 + 3 * 24);
+  const view = new DataView(bytes);
+  view.setUint32(0, 0x4d534831);
+  view.setUint32(4, 1, true);
+  view.setUint32(8, 1, true);
+  view.setFloat32(12, 2.5, true);
+  view.setFloat32(16, 3.5, true);
+  view.setFloat32(20, 4.5, true);
+  view.setUint32(24, 3, true);
+  view.setFloat32(28, -1.25, true);
+  view.setFloat32(64, 1, true);
+  const mesh = client.parseViewerMesh(bytes);
+  assert.deepEqual([mesh.triangleCount, mesh.vertexCount, mesh.bboxXMm, mesh.bboxYMm, mesh.bboxZMm], [1, 3, 2.5, 3.5, 4.5]);
+  assert.equal(mesh.positions.length, 9);
+  assert.equal(mesh.positions[0], -1.25);
+  assert.equal(mesh.normals[0], 1);
+  assert.throws(() => client.parseViewerMesh(bytes.slice(0, 99)));
+  view.setUint32(24, 6, true);
+  assert.throws(() => client.parseViewerMesh(bytes));
 });
 
 test('indexer listener forwards payload and returns the unsubscribe function', async () => {

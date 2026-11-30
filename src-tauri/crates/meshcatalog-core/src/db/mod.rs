@@ -1,11 +1,13 @@
+pub(crate) mod assets;
 mod migrations;
 mod queries;
 pub(crate) mod sources;
+mod storage_guard;
 pub(crate) mod writer;
 
 use std::{
     path::Path,
-    sync::{Condvar, Mutex, PoisonError},
+    sync::{Condvar, Mutex, MutexGuard, PoisonError},
     time::Duration,
 };
 
@@ -17,13 +19,32 @@ const READER_COUNT: usize = 4;
 
 pub struct Database {
     writer: Mutex<Connection>,
+    thumbnail_writes: Mutex<()>,
     readers: Mutex<Vec<Connection>>,
     reader_available: Condvar,
 }
 
 impl Database {
     pub fn open(path: &Path) -> Result<Self, IpcError> {
-        let mut writer = Connection::open(path)?;
+        let resolved;
+        let path = if path.is_absolute() {
+            path
+        } else {
+            // Resolve once so validation and SQLite use the same working directory.
+            resolved = std::env::current_dir()
+                .map_err(IpcError::UnsafeDatabasePath)?
+                .join(path);
+            &resolved
+        };
+        storage_guard::check(path).map_err(IpcError::UnsafeDatabasePath)?;
+        let nofollow = OpenFlags::SQLITE_OPEN_NOFOLLOW;
+        let mut writer = Connection::open_with_flags(
+            path,
+            nofollow
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE,
+        )?;
         configure(&writer)?;
         migrations::run(&mut writer)?;
         let journal: String =
@@ -34,16 +55,24 @@ impl Database {
 
         let mut readers = Vec::with_capacity(READER_COUNT);
         for _ in 0..READER_COUNT {
-            let reader = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            let reader =
+                Connection::open_with_flags(path, nofollow | OpenFlags::SQLITE_OPEN_READ_ONLY)?;
             configure(&reader)?;
             readers.push(reader);
         }
 
         Ok(Self {
             writer: Mutex::new(writer),
+            thumbnail_writes: Mutex::new(()),
             readers: Mutex::new(readers),
             reader_available: Condvar::new(),
         })
+    }
+
+    pub(crate) fn lock_thumbnail_writes(&self) -> Result<MutexGuard<'_, ()>, IpcError> {
+        self.thumbnail_writes
+            .lock()
+            .map_err(|_| IpcError::InternalError)
     }
 
     pub fn with_writer<T>(

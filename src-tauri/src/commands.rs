@@ -6,8 +6,13 @@ use meshcatalog_core::{
         SourceFilter, INDEXER_BATCH_UPDATED, INDEXER_COMPLETED, INDEXER_ERROR, INDEXER_PROGRESS,
     },
     error::IpcError,
+    mesh::viewer_loader::{
+        load_resident_image_bytes, load_resident_mesh_msh1,
+        validate_viewer_cache as validate_cache_metadata,
+    },
+    scanner::attr_guard::OsMetadataInspector,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{ipc::Response, AppHandle, Emitter, State};
 use tauri_plugin_dialog::DialogExt;
 
 use crate::{scanner_service::ScanEvent, AppState};
@@ -63,17 +68,34 @@ pub(crate) async fn start_index_scan(
     source_id: Option<i64>,
 ) -> Result<(), IpcError> {
     let scans = state.scans.clone();
-    blocking(move || {
-        scans.start(source_id, move |event| {
-            let _ = match event {
-                ScanEvent::Progress(payload) => app.emit(INDEXER_PROGRESS, payload),
-                ScanEvent::BatchUpdated(payload) => app.emit(INDEXER_BATCH_UPDATED, payload),
-                ScanEvent::Error(payload) => app.emit(INDEXER_ERROR, payload),
-                ScanEvent::Completed(payload) => app.emit(INDEXER_COMPLETED, payload),
-            };
-        })
-    })
-    .await
+    blocking(move || scans.start(source_id, move |event| emit_scan_event(&app, event))).await
+}
+
+pub(crate) fn emit_scan_event(app: &AppHandle, event: ScanEvent) {
+    let _ = match event {
+        ScanEvent::Progress(payload) => app.emit(INDEXER_PROGRESS, payload),
+        ScanEvent::BatchUpdated(payload) => app.emit(INDEXER_BATCH_UPDATED, payload),
+        ScanEvent::Error(payload) => app.emit(INDEXER_ERROR, payload),
+        ScanEvent::Completed(payload) => app.emit(INDEXER_COMPLETED, payload),
+    };
+}
+
+#[tauri::command]
+pub(crate) fn pause_index_scan(app: AppHandle, state: State<'_, AppState>, source_id: Option<i64>) {
+    for event in state.scans.set_paused(source_id, true) {
+        emit_scan_event(&app, ScanEvent::Progress(event));
+    }
+}
+
+#[tauri::command]
+pub(crate) fn resume_index_scan(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source_id: Option<i64>,
+) {
+    for event in state.scans.set_paused(source_id, false) {
+        emit_scan_event(&app, ScanEvent::Progress(event));
+    }
 }
 
 #[tauri::command]
@@ -111,6 +133,48 @@ pub(crate) async fn get_model_detail(
 ) -> Result<ModelDetailDto, IpcError> {
     let db = state.db.clone();
     blocking(move || db.get_model_detail(model_id)).await
+}
+
+#[tauri::command]
+pub(crate) async fn validate_viewer_cache(
+    state: State<'_, AppState>,
+    file_id: i64,
+) -> Result<Option<String>, IpcError> {
+    let db = state.db.clone();
+    blocking(move || validate_cache_metadata(&db, file_id, &OsMetadataInspector)).await
+}
+
+#[tauri::command]
+pub(crate) async fn load_mesh_bytes_for_viewer(
+    state: State<'_, AppState>,
+    file_id: i64,
+    allow_remote_fetch: Option<bool>,
+    confirm_large: Option<bool>,
+) -> Result<Response, IpcError> {
+    let db = state.db.clone();
+    blocking(move || {
+        load_resident_mesh_msh1(
+            &db,
+            file_id,
+            allow_remote_fetch.unwrap_or(false),
+            confirm_large.unwrap_or(false),
+            &OsMetadataInspector,
+        )
+        .map(Response::new)
+    })
+    .await
+}
+
+#[tauri::command]
+pub(crate) async fn load_image_for_viewer(
+    state: State<'_, AppState>,
+    file_id: i64,
+) -> Result<Response, IpcError> {
+    let db = state.db.clone();
+    blocking(move || {
+        load_resident_image_bytes(&db, file_id, &OsMetadataInspector).map(Response::new)
+    })
+    .await
 }
 
 async fn blocking<T: Send + 'static>(

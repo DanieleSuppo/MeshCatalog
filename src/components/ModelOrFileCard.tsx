@@ -1,8 +1,9 @@
 import type { FileCardDto, ModelCardDto } from '../types/catalog';
 import { CloudBadge, containers, formatBytes, formatNumber, storage } from './CatalogLabels';
+import { ThumbnailPreview } from './ThumbnailPreview';
 
 export function ModelOrFileCard({ item, selected, onInspect }: {
-  item: FileCardDto | ModelCardDto; selected: boolean; onInspect: (id: number) => void;
+  item: FileCardDto | ModelCardDto; selected: boolean; onInspect: (id: number | null) => void;
 }) {
   const model = 'containerKind' in item;
   const id = model ? item.id : item.modelId;
@@ -11,11 +12,14 @@ export function ModelOrFileCard({ item, selected, onInspect }: {
   const ext = model ? item.primaryExt : item.ext;
   const cloud = model ? item.hasCloudPlaceholder : item.storageState === 'cloud_placeholder';
   const content = <>
+    <ThumbnailPreview thumb={model ? item.heroThumbnail : item.thumbnail} scrub />
     <span className="card-line"><span className="format-badge">{ext?.toUpperCase() || 'PACK'}</span><span className="kind-label">{model ? containers[item.containerKind] : cloud ? 'File' : storage[item.storageState]}</span></span>
     <strong className="card-title truncate" title={title}>{title}</strong>
     <span className="card-path truncate" title={path}>{path || 'Radice sorgente'}</span>
     <span className="card-foot"><span>{model ? `${formatNumber(item.fileCount)} file · ` : ''}{formatBytes(model ? item.totalBytes : item.sizeBytes)}</span>{cloud && <CloudBadge />}</span>
   </>;
-  return id === null ? <article className="catalog-card item-card" aria-label={title}>{content}</article>
+  return id === null ? <article className="catalog-card item-card" role="button" tabIndex={0} aria-label={title}
+    aria-controls="inspector" aria-pressed={selected} onClick={() => onInspect(null)}
+    onKeyDown={event => { if (event.key === 'Enter' || (event.key === ' ' && !selected)) { event.preventDefault(); onInspect(null); } }}>{content}</article>
     : <button type="button" className="catalog-card item-card" aria-controls="inspector" aria-pressed={selected} onClick={() => onInspect(id)}>{content}</button>;
 }

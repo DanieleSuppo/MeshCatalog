@@ -5,8 +5,9 @@ use rusqlite::{params, Connection, OptionalExtension, Row};
 
 use crate::{
     contracts::{
-        ContainerKind, FileCardDto, FolderCardDto, FolderTreeNode, ModelCardDto, ModelDetailDto,
-        SearchItemDto, SearchQuery, SearchResultPage, SourceFilter, StorageState, ViewMode,
+        ContainerKind, FileCardDto, FolderCardDto, FolderTreeNode, GeometryMetricsDto,
+        ModelCardDto, ModelDetailDto, SearchItemDto, SearchQuery, SearchResultPage, SourceFilter,
+        StorageState, ThumbnailDto, ThumbnailOrigin, ViewMode,
     },
     error::IpcError,
 };
@@ -20,10 +21,12 @@ const SUBTREE: &str = "WITH RECURSIVE subtree(id,source_id) AS (
     UNION ALL SELECT f.id,f.source_id FROM subtree p JOIN folders f ON f.source_id=p.source_id AND f.parent_id=p.id
 ) ";
 const MODEL_COLUMNS: &str = "i.id,i.source_id,i.folder_id,i.container_kind,i.canonical_uri,i.display_title,
-    i.raw_name,i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,s.root_uri";
+    i.raw_name,i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,s.root_uri,
+    t.id,t.origin,t.frame_count,t.width,t.height";
 const FILE_COLUMNS: &str =
     "i.id,i.model_id,i.source_id,i.folder_id,i.parent_archive_id,p.filename,i.uri,
-    i.rel_path,i.filename,i.ext,i.storage_state,i.size_bytes,i.mtime_unix,s.root_uri,p.uri";
+    i.rel_path,i.filename,i.ext,i.storage_state,i.size_bytes,i.mtime_unix,s.root_uri,p.uri,
+    t.id,t.origin,t.frame_count,t.width,t.height,i.triangle_count,i.bbox_x_mm,i.bbox_y_mm,i.bbox_z_mm,p.storage_state";
 
 impl Database {
     pub fn get_folder_tree(&self, filter: SourceFilter) -> Result<Vec<FolderTreeNode>, IpcError> {
@@ -98,18 +101,30 @@ impl Database {
             let tx = conn.unchecked_transaction()?;
             let mut detail = tx.query_row(
                 "SELECT i.id,i.source_id,s.name,i.container_kind,i.canonical_uri,i.display_title,i.raw_name,
-                  i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at
-                 FROM models i JOIN sources s ON s.id=i.source_id WHERE i.id=?1", [model_id], |row| Ok(ModelDetailDto {
+                  i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,t.id,t.origin,t.frame_count,t.width,t.height
+                 FROM models i JOIN sources s ON s.id=i.source_id LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id WHERE i.id=?1", [model_id], |row| Ok(ModelDetailDto {
                     id: row.get(0)?, source_id: row.get(1)?, source_name: row.get(2)?, container_kind: container(row, 3)?,
                     canonical_uri: row.get(4)?, display_title: row.get(5)?, raw_name: row.get(6)?,
                     primary_ext: row.get(7)?, has_cloud_placeholder: row.get(8)?, file_count: row.get(9)?,
-                    total_bytes: row.get(10)?, updated_at: row.get(11)?, files: Vec::new(),
+                    total_bytes: row.get(10)?, updated_at: row.get(11)?, hero_thumbnail: thumbnail(row, 12)?, files: Vec::new(),
                  }),
             ).optional()?.ok_or(IpcError::ModelNotFound)?;
             detail.files = tx.prepare_cached(&format!("SELECT {FILE_COLUMNS} FROM files i
-                    JOIN sources s ON s.id=i.source_id LEFT JOIN files p ON p.id=i.parent_archive_id
+                    JOIN sources s ON s.id=i.source_id LEFT JOIN files p ON p.id=i.parent_archive_id AND p.source_id=i.source_id
+                    LEFT JOIN thumbnails t ON t.id=i.thumb_id
                     WHERE i.model_id=?1 ORDER BY i.rel_path COLLATE NOCASE,i.id"))?
                 .query_map([model_id], |row| file_card(row, false))?.collect::<Result<_, _>>()?;
+            let mut refs = BTreeMap::<i64, Vec<String>>::new();
+            {
+                let mut stmt = tx.prepare_cached("SELECT r.file_id,r.ref_path FROM file_references r JOIN files f ON f.id=r.file_id WHERE f.model_id=?1 ORDER BY r.file_id,r.ord")?;
+                let mut rows = stmt.query([model_id])?;
+                while let Some(row) = rows.next()? {
+                    refs.entry(row.get(0)?).or_default().push(row.get(1)?);
+                }
+            }
+            for file in &mut detail.files {
+                file.lyt_references = refs.remove(&file.id);
+            }
             tx.commit()?;
             Ok(detail)
         })
@@ -168,16 +183,16 @@ impl Scope<'_> {
         let view = self.query.view_mode;
         let (cte, table, folder) = self.parts(view);
         let fts = self.fts_predicate(view);
-        let (columns, parent_join, order) = match view {
-            ViewMode::Models => (MODEL_COLUMNS, "", "i.display_title COLLATE NOCASE,i.id"),
+        let (columns, joins, order) = match view {
+            ViewMode::Models => (MODEL_COLUMNS, "LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id", "i.display_title COLLATE NOCASE,i.id"),
             ViewMode::Files => (
                 FILE_COLUMNS,
-                "LEFT JOIN files p ON p.id=i.parent_archive_id",
+                "LEFT JOIN files p ON p.id=i.parent_archive_id AND p.source_id=i.source_id LEFT JOIN thumbnails t ON t.id=i.thumb_id",
                 "i.filename COLLATE NOCASE,i.id",
             ),
         };
         conn.prepare_cached(&format!(
-            "{cte}SELECT {columns} FROM {table} JOIN sources s ON s.id=i.source_id {parent_join}
+            "{cte}SELECT {columns} FROM {table} JOIN sources s ON s.id=i.source_id {joins}
              WHERE {fts} AND {folder} AND {SOURCE_SCOPE} ORDER BY {order} LIMIT ?5 OFFSET ?6"
         ))?
         .query_map(
@@ -262,6 +277,7 @@ fn model_card(row: &Row<'_>) -> rusqlite::Result<ModelCardDto> {
         total_bytes: row.get(10)?,
         updated_at: row.get(11)?,
         relative_path,
+        hero_thumbnail: thumbnail(row, 13)?,
     })
 }
 
@@ -277,13 +293,15 @@ fn file_card(row: &Row<'_>, contextual: bool) -> rusqlite::Result<FileCardDto> {
     } else {
         internal_path
     };
-    let storage_state = match row.get_ref(10)?.as_str()? {
-        "local_resident" => StorageState::LocalResident,
-        "cloud_placeholder" => StorageState::CloudPlaceholder,
-        "dropbox_remote" => StorageState::DropboxRemote,
-        "zip_entry" => StorageState::ZipEntry,
-        _ => return Err(rusqlite::Error::InvalidQuery),
-    };
+    let parent_storage: Option<&str> = row.get_ref(24)?.as_str_or_null()?;
+    let storage_state =
+        match super::assets::effective_storage(row.get_ref(10)?.as_str()?, parent_storage) {
+            "local_resident" => StorageState::LocalResident,
+            "cloud_placeholder" => StorageState::CloudPlaceholder,
+            "dropbox_remote" => StorageState::DropboxRemote,
+            "zip_entry" => StorageState::ZipEntry,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
     Ok(FileCardDto {
         id: row.get(0)?,
         model_id: row.get(1)?,
@@ -298,7 +316,43 @@ fn file_card(row: &Row<'_>, contextual: bool) -> rusqlite::Result<FileCardDto> {
         storage_state,
         size_bytes: row.get(11)?,
         mtime_unix: row.get(12)?,
+        thumbnail: thumbnail(row, 15)?,
+        geometry: match row.get::<_, Option<u32>>(20)? {
+            Some(triangle_count) => Some(GeometryMetricsDto {
+                triangle_count,
+                bbox_x_mm: row.get(21)?,
+                bbox_y_mm: row.get(22)?,
+                bbox_z_mm: row.get(23)?,
+            }),
+            None => None,
+        },
+        lyt_references: None,
     })
+}
+
+fn thumbnail(row: &Row<'_>, start: usize) -> rusqlite::Result<Option<ThumbnailDto>> {
+    let Some(id) = row.get::<_, Option<i64>>(start)? else {
+        return Ok(None);
+    };
+    let origin = match row.get_ref(start + 1)?.as_str()? {
+        "creator_image" => ThumbnailOrigin::CreatorImage,
+        "3mf_plate" => ThumbnailOrigin::ThreeMfPlate,
+        "lys_preview" => ThumbnailOrigin::LysPreview,
+        "wgpu_render" => ThumbnailOrigin::WgpuRender,
+        "dropbox_thumb" => ThumbnailOrigin::DropboxThumb,
+        _ => return Ok(None),
+    };
+    let frame_count = row.get(start + 2)?;
+    if !matches!(frame_count, 1 | 4) {
+        return Ok(None);
+    }
+    Ok(Some(ThumbnailDto {
+        id,
+        origin,
+        frame_count,
+        width: row.get(start + 3)?,
+        height: row.get(start + 4)?,
+    }))
 }
 
 fn container(row: &Row<'_>, column: usize) -> rusqlite::Result<ContainerKind> {

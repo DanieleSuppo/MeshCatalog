@@ -6,6 +6,8 @@ export interface TopCommandBarProps {
   scanError?: string | null;
   onScanAll: () => void;
   onCancelScan: () => void;
+  onPauseScan: () => void;
+  onResumeScan: () => void;
   viewMode: ViewMode;
   onView: (mode: ViewMode) => void;
   searchText: string;
@@ -16,9 +18,10 @@ export interface TopCommandBarProps {
   onToggleNav: () => void;
 }
 
-export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, viewMode, onView, searchText, onSearch,
+export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPauseScan, onResumeScan, viewMode, onView, searchText, onSearch,
   queryTimeMs, hasSources, navOpen, onToggleNav }: TopCommandBarProps) {
   const running = status?.isRunning;
+  const paused = running && status.isPaused;
   const lastIssue = status?.recentErrors.at(-1);
   const phase = status?.phaseLabel || 'Inventario';
   return <header className="command-area">
@@ -30,12 +33,16 @@ export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, view
       <button className="scan-action" onClick={onScanAll} disabled={running || !hasSources}><Icon name="scan" />Scansiona tutto</button>
     </div>
     <div className="index-status">
-      <span className={`status-dot${running ? ' running' : ''}`} aria-hidden="true" />
-      <span className="scan-label" role="status">{running ? (/^passata/i.test(phase) ? phase : `Passata ${status.pass ?? 1} — ${phase}`) : status ? 'Pronto' : 'Stato scansione non disponibile'}</span>
+      <span className={`status-dot${paused ? ' paused' : running ? ' running' : ''}`} aria-hidden="true" />
+      <span className="scan-label" role="status">{running ? `${/^passata/i.test(phase) ? phase : `Passata ${status.pass ?? 1} — ${phase}`}${paused ? ' · In pausa' : ''}` : status ? 'Pronto' : 'Stato scansione non disponibile'}</span>
       {running && <><span className="number">{formatNumber(status.processed)}{status.total > 0 ? ` / ${formatNumber(status.total)}` : ' elaborati'}</span>
         <progress role="progressbar" aria-label="Avanzamento scansione" value={status.total ? status.processed : undefined} max={status.total || undefined} />
         {status.currentItem && <span className="current-item truncate" title={status.currentItem}>{status.currentItem}</span>}
-        <button onClick={onCancelScan} aria-label="Annulla scansione">Annulla</button></>}
+        <span className="scan-controls">
+          {paused ? <button onClick={onResumeScan} aria-label="Riprendi scansione">Riprendi</button>
+            : <button onClick={onPauseScan} aria-label="Metti in pausa la scansione">Pausa</button>}
+          <button onClick={onCancelScan} aria-label="Annulla scansione">Annulla</button>
+        </span></>}
       <span className="query-time">Query <span className="number">{queryTimeMs == null ? '—' : `${formatNumber(queryTimeMs)} ms`}</span></span>
     </div>
     {(scanError || lastIssue) && <div className="scan-notice" role="status">{scanError || `${lastIssue!.recoverable ? 'Avviso' : 'Errore'}: ${lastIssue!.message}${lastIssue!.path ? ` · ${lastIssue!.path}` : ''}`}</div>}

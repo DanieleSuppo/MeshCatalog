@@ -19,7 +19,120 @@ use crate::{
     },
 };
 
-use super::Database;
+use super::{assets::CatalogAsset, Database};
+use crate::thumbs::{extractors::Preview, CachedImage};
+
+pub(crate) fn write_previews(
+    db: &Database,
+    source_id: i64,
+    batch: &[(CatalogAsset, Result<Preview, IpcError>)],
+) -> Result<IndexerBatchUpdatedEvent, IpcError> {
+    db.with_writer(|conn| {
+        let tx = conn.transaction()?;
+        let mut models = BTreeSet::new();
+        for (asset, preview) in batch {
+            let (state, thumb, rank, refs) = match preview {
+                Ok(Preview::Thumbnail { image, origin, rank }) => ("extracted", Some(persist_thumb(&tx, image, origin)?), *rank, None),
+                Ok(Preview::References(refs)) => ("extracted", None, 0, Some(refs)),
+                Ok(Preview::Skipped) => ("skipped", None, 0, None),
+                Ok(Preview::NotApplicable) => ("not_applicable", None, 0, None),
+                Err(_) => ("failed", None, 0, None),
+            };
+            tx.prepare_cached("UPDATE files SET preview_state=?2, thumb_id=?3, preview_rank=?4 WHERE id=?1 AND preview_state='pending'")?
+                .execute(params![asset.id, state, thumb, rank])?;
+            if asset.ext == "lyt" {
+                tx.prepare_cached("DELETE FROM file_references WHERE file_id=?1")?.execute([asset.id])?;
+                for (ord, path) in refs.into_iter().flatten().enumerate() {
+                    let kind = match path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
+                        Some("obj") => "lyt_obj", Some("3mf") => "lyt_3mf", _ => "lyt_stl",
+                    };
+                    tx.prepare_cached("INSERT INTO file_references(file_id,ord,ref_path,ref_kind) VALUES(?1,?2,?3,?4)")?
+                        .execute(params![asset.id, ord as i64, path, kind])?;
+                }
+            }
+            models.extend(asset.model_id);
+        }
+        for model in &models {
+            refresh_hero(&tx, *model)?;
+        }
+        tx.commit()?;
+        Ok(IndexerBatchUpdatedEvent { source_id, updated_model_ids: models.into_iter().collect(), updated_folder_ids: Vec::new() })
+    })
+}
+
+fn persist_thumb(tx: &Transaction<'_>, image: &CachedImage, origin: &str) -> Result<i64, IpcError> {
+    tx.prepare_cached(
+        "INSERT INTO thumbnails(cache_key,rel_webp_path,origin,frame_count,width,height,created_at)
+        VALUES(?1,?2,?3,?4,?4*256,256,?5) ON CONFLICT(cache_key) DO NOTHING",
+    )?
+    .execute(params![
+        image.cache_key,
+        image.relative,
+        origin,
+        image.frame_count,
+        unix_seconds(SystemTime::now()),
+    ])?;
+    tx.prepare_cached("SELECT id FROM thumbnails WHERE cache_key=?1 AND rel_webp_path=?2 AND origin=?3 AND frame_count=?4")?
+        .query_row(params![image.cache_key, image.relative, origin, image.frame_count], |row| row.get(0))
+        .optional()?.ok_or(IpcError::CorruptMeshOrAsset)
+}
+
+fn refresh_hero(tx: &Transaction<'_>, model_id: i64) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE models SET hero_thumb_id=coalesce((
+        SELECT t.id FROM files f JOIN thumbnails t ON t.id=f.thumb_id WHERE f.model_id=?1
+        ORDER BY CASE t.origin WHEN 'creator_image' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
+            CASE WHEN t.origin='wgpu_render' THEN f.triangle_count>=2000 ELSE 0 END DESC,
+            CASE WHEN t.origin='wgpu_render' THEN 1.0*f.triangle_count*f.triangle_count*
+                (f.bbox_x_mm*f.bbox_x_mm + f.bbox_y_mm*f.bbox_y_mm + f.bbox_z_mm*f.bbox_z_mm)
+                ELSE f.preview_rank END DESC,f.rel_path,f.id LIMIT 1
+    ), CASE WHEN EXISTS(SELECT 1 FROM files f WHERE f.model_id=?1 AND f.preview_state='pending') THEN hero_thumb_id END)
+    WHERE id=?1")?.execute([model_id])?;
+    Ok(())
+}
+
+pub(crate) struct GeometryWrite {
+    pub state: &'static str,
+    pub metrics: Option<(u32, [f32; 3])>,
+    pub error: Option<String>,
+    pub thumb: Option<CachedImage>,
+}
+
+pub(crate) fn write_geometry(
+    db: &Database,
+    asset: &CatalogAsset,
+    geometry: GeometryWrite,
+) -> Result<(), IpcError> {
+    db.with_writer(|conn| {
+        let tx = conn.transaction()?;
+        let thumb = geometry
+            .thumb
+            .as_ref()
+            .map(|image| persist_thumb(&tx, image, "wgpu_render"))
+            .transpose()?;
+        let count = geometry.metrics.map(|m| m.0);
+        let bbox = geometry.metrics.map_or([None; 3], |m| m.1.map(Some));
+        tx.prepare_cached(
+            "UPDATE files SET geometry_state=?2,pass3_error=?3,thumb_id=coalesce(thumb_id,?4),
+            triangle_count=?5,bbox_x_mm=?6,bbox_y_mm=?7,bbox_z_mm=?8,index_pass=3
+            WHERE id=?1 AND geometry_state='pending'",
+        )?
+        .execute(params![
+            asset.id,
+            geometry.state,
+            geometry.error,
+            thumb,
+            count,
+            bbox[0],
+            bbox[1],
+            bbox[2]
+        ])?;
+        if let Some(model) = asset.model_id {
+            refresh_hero(&tx, model)?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+}
 
 pub(crate) fn write_inventory_batch(
     db: &Database,
@@ -50,7 +163,7 @@ pub(crate) fn write_inventory_batch(
                     let uri = local_uri(&root, rel_path);
                     let cloud = metadata.flags.is_placeholder();
                     let storage = if cloud { "cloud_placeholder" } else { "local_resident" };
-                    let pass = if cloud { 2 } else { 1 };
+                    let (pass, state) = if cloud { (3, "not_applicable") } else { (1, "pending") };
                     let size = i64::try_from(metadata.size_bytes).map_err(|_| IpcError::InternalError)?;
                     let existing: Option<(Option<i64>, Option<i64>)> = tx.prepare_cached(
                         "SELECT model_id, folder_id FROM files WHERE uri=?1",
@@ -65,20 +178,23 @@ pub(crate) fn write_inventory_batch(
                     };
                     let id: i64 = tx.prepare_cached(
                         "INSERT INTO files (model_id, source_id, folder_id, uri, rel_path, filename, ext,
-                                           storage_state, size_bytes, mtime_unix, index_pass)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10)
+                                           storage_state, size_bytes, mtime_unix, index_pass, preview_state, geometry_state)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
                          ON CONFLICT(uri) DO UPDATE SET folder_id = excluded.folder_id,
                              storage_state = excluded.storage_state, size_bytes = excluded.size_bytes,
-                             mtime_unix = excluded.mtime_unix,
-                             index_pass = CASE WHEN excluded.storage_state='local_resident'
-                                 AND files.storage_state=excluded.storage_state AND files.size_bytes=excluded.size_bytes
-                                 AND files.mtime_unix=excluded.mtime_unix AND files.content_hash IS NOT NULL
-                                 THEN files.index_pass ELSE excluded.index_pass END,
-                             content_hash = CASE WHEN excluded.storage_state='local_resident'
-                                 AND files.storage_state=excluded.storage_state AND files.size_bytes=excluded.size_bytes
-                                 AND files.mtime_unix=excluded.mtime_unix THEN files.content_hash END
+                             mtime_unix = excluded.mtime_unix, index_pass = excluded.index_pass,
+                             preview_state = excluded.preview_state, geometry_state = excluded.geometry_state,
+                             content_hash = NULL, pass3_error = NULL,
+                             thumb_id = CASE WHEN excluded.storage_state='cloud_placeholder' THEN files.thumb_id END,
+                             preview_rank = CASE WHEN excluded.storage_state='cloud_placeholder' THEN files.preview_rank ELSE 0 END,
+                             triangle_count = NULL, bbox_x_mm = NULL, bbox_y_mm = NULL, bbox_z_mm = NULL
+                         WHERE excluded.storage_state='cloud_placeholder'
+                             OR (files.storage_state, files.size_bytes) <> (excluded.storage_state, excluded.size_bytes)
+                             OR files.mtime_unix IS NULL OR files.mtime_unix IS NOT excluded.mtime_unix
                          RETURNING id",
-                    )?.query_row(params![model, source_id, folder, uri, name, ext, storage, size, metadata.mtime_unix, pass], |r| r.get(0))?;
+                    )?.query_row(params![model, source_id, folder, uri, name, ext, storage, size, metadata.mtime_unix, pass, state], |r| r.get(0)).optional()?
+                        .map_or_else(|| tx.prepare_cached("UPDATE files SET folder_id=?2 WHERE uri=?1 RETURNING id")?
+                            .query_row(params![uri, folder], |r| r.get(0)), Ok)?;
                     sync_file_fts(&tx, id, model, name, rel_path, ext)?;
                     if let Some(model) = model {
                         if existing.is_none() {
@@ -189,7 +305,7 @@ pub(crate) fn cached_analysis(
         let root: String = conn.query_row("SELECT root_uri FROM sources WHERE id=?1", [source_id], |r| r.get(0))?;
         let prefix = local_prefix(&root);
         let mut stmt = conn.prepare(
-            "SELECT f.uri, CASE WHEN f.index_pass=2 THEN CASE WHEN f.ext='zip' THEN
+            "SELECT f.uri, CASE WHEN f.index_pass>=2 THEN CASE WHEN f.ext='zip' THEN
                (SELECT count(*) FROM files entry WHERE entry.parent_archive_id=f.id) ELSE 0 END END
              FROM files f WHERE f.source_id=?1 AND f.storage_state='local_resident' AND f.content_hash IS NOT NULL",
         )?;
@@ -218,7 +334,7 @@ pub(crate) fn write_analysis(
             let parent_uri = local_uri(&root, path);
             tx.prepare_cached(
                 "UPDATE files SET content_hash=coalesce(?2, content_hash),
-                   index_pass=CASE WHEN ?3 THEN 2 ELSE index_pass END WHERE uri=?1",
+                   index_pass=CASE WHEN ?3 THEN max(index_pass, 2) ELSE index_pass END WHERE uri=?1",
             )?.execute(params![parent_uri, hash, complete])?;
             let Some(entries) = zip else { continue };
             let (parent, model, folder): (i64, i64, i64) = tx.prepare_cached(
@@ -237,7 +353,10 @@ pub(crate) fn write_analysis(
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'zip_entry', ?9, ?10, ?11, ?12, 2)
                      ON CONFLICT(uri) DO UPDATE SET folder_id=excluded.folder_id,
                        size_bytes=excluded.size_bytes, zip_entry_csize=excluded.zip_entry_csize,
-                       zip_entry_offset=excluded.zip_entry_offset, zip_entry_method=excluded.zip_entry_method
+                       zip_entry_offset=excluded.zip_entry_offset, zip_entry_method=excluded.zip_entry_method,
+                       index_pass=2, preview_state='pending', geometry_state='pending',
+                       content_hash=NULL, pass3_error=NULL, thumb_id=NULL, preview_rank=0, triangle_count=NULL,
+                       bbox_x_mm=NULL, bbox_y_mm=NULL, bbox_z_mm=NULL
                      RETURNING id",
                 )?.query_row(params![model, source_id, folder, parent, uri, entry.path, name, entry.ext,
                                      entry.size, entry.compressed_size, entry.offset, entry.method], |r| r.get(0))?;
@@ -552,14 +671,15 @@ fn reconcile_move(tx: &Transaction<'_>, original: i64, destination: i64) -> rusq
     // Free the unique canonical URI before assigning it to the preserved model row.
     let mut update = tx.prepare_cached(
         "UPDATE models SET folder_id=?2, container_kind=?3, canonical_uri=?4, raw_name=?5,
-          display_title=?6, primary_file_id=?7, primary_ext=?8, fingerprint=?9, updated_at=?10 WHERE id=?1",
+          display_title=?6, primary_file_id=?7, primary_ext=?8, fingerprint=?9, updated_at=?10,
+          hero_thumb_id=coalesce(?11, hero_thumb_id) WHERE id=?1",
     )?;
     let mut snapshot = tx.prepare_cached(
-        "SELECT folder_id,container_kind,canonical_uri,raw_name,display_title,primary_file_id,primary_ext,fingerprint,updated_at FROM models WHERE id=?1",
+        "SELECT folder_id,container_kind,canonical_uri,raw_name,display_title,primary_file_id,primary_ext,fingerprint,updated_at,hero_thumb_id FROM models WHERE id=?1",
     )?;
     let mut values = vec![rusqlite::types::Value::Integer(original)];
     snapshot.query_row([destination], |row| {
-        for column in 0..9 {
+        for column in 0..10 {
             values.push(row.get(column)?);
         }
         Ok(())
@@ -593,7 +713,7 @@ fn local_prefix(root: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn source_relative<'a>(root: &str, uri: &'a str) -> rusqlite::Result<&'a str> {
+pub(crate) fn source_relative<'a>(root: &str, uri: &'a str) -> rusqlite::Result<&'a str> {
     if uri == root {
         return Ok("");
     }

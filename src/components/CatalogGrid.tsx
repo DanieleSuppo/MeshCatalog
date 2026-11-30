@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { search_catalog } from '../api/tauriClient';
 import { useCatalogRead } from '../api/useCatalogRead';
-import type { FolderCardDto, SearchQuery, SearchResultPage } from '../types/catalog';
+import type { FileCardDto, FolderCardDto, ModelCardDto, SearchQuery, SearchResultPage } from '../types/catalog';
 import { formatNumber, Icon } from './CatalogLabels';
 import { FolderCard } from './FolderCard';
 import { ModelOrFileCard } from './ModelOrFileCard';
@@ -12,7 +12,7 @@ interface GridProps {
   firstPage: SearchResultPage;
   revision: number;
   onOpen: (folder: FolderCardDto) => void;
-  onInspect: (modelId: number, itemId: number) => void;
+  onInspect: (modelId: number | null, itemId: number, item: FileCardDto | ModelCardDto) => void;
   selectedItemId: number | null;
 }
 
@@ -35,7 +35,7 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
   const itemHeader = folderRows ? folderRows + 1 : 0;
   const firstItemRow = itemHeader + 1;
   const rowCount = itemHeader + (count ? 1 + Math.ceil(count / columns) : 0);
-  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 220 : 158;
+  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 220 : 260;
   const rows = useVirtualizer({ count: rowCount, getScrollElement: () => viewport.current, estimateSize: rowHeight, overscan: 2 });
   // Reset scroll only when navigation criteria change (folder, source/filter, view mode, text).
   // Refresh (revision/firstPage) and pagination (offset pages) must keep the position.
@@ -87,7 +87,7 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
               : isFolder ? folders.slice(from, from + columns).map(folder => <FolderCard key={folder.id} folder={folder} onOpen={onOpen} />)
               : Array.from({ length: Math.min(columns, count - from) }, (_, j) => {
                 const item = pageAt(from + j);
-                return item ? <ModelOrFileCard key={item.id} item={item} selected={selectedItemId === item.id} onInspect={id => onInspect(id, item.id)} />
+                return item ? <ModelOrFileCard key={item.id} item={item} selected={selectedItemId === item.id} onInspect={id => onInspect(id, item.id, item)} />
                   : <div key={`pending-${j}`} className="catalog-card pending" aria-label="Caricamento elemento" />;
               })}
           </div>;

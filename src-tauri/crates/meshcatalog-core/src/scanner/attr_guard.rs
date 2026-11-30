@@ -5,6 +5,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::error::IpcError;
+
 pub const FILE_ATTRIBUTE_OFFLINE: u32 = 0x0000_1000;
 pub const FILE_ATTRIBUTE_RECALL_ON_OPEN: u32 = 0x0004_0000;
 pub const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x0040_0000;
@@ -53,6 +55,7 @@ pub struct EntryMetadata {
     pub is_file: bool,
     pub size_bytes: u64,
     pub mtime_unix: Option<i64>,
+    pub mtime_subsec_nanos: Option<u32>,
 }
 
 pub trait EntryMetadataInspector {
@@ -65,6 +68,7 @@ impl EntryMetadataInspector for OsMetadataInspector {
     #[cfg(not(windows))]
     fn inspect(&self, path: &Path) -> io::Result<EntryMetadata> {
         let metadata = fs::symlink_metadata(path)?;
+        let modified = metadata.modified().ok();
         Ok(EntryMetadata {
             flags: RawWin32AttrFlags {
                 file_attributes: 0,
@@ -74,7 +78,11 @@ impl EntryMetadataInspector for OsMetadataInspector {
             is_dir: metadata.is_dir(),
             is_file: metadata.is_file(),
             size_bytes: metadata.len(),
-            mtime_unix: metadata.modified().ok().map(unix_seconds),
+            mtime_unix: modified.map(unix_seconds),
+            mtime_subsec_nanos: modified.map(|time| match time.duration_since(UNIX_EPOCH) {
+                Ok(elapsed) => elapsed.subsec_nanos(),
+                Err(error) => (1_000_000_000 - error.duration().subsec_nanos()) % 1_000_000_000,
+            }),
         })
     }
 
@@ -110,7 +118,7 @@ impl EntryMetadataInspector for OsMetadataInspector {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
-        let (file_attributes, tag, size_bytes, mtime_unix) = if path.parent().is_none() {
+        let (file_attributes, tag, size_bytes, ticks) = if path.parent().is_none() {
             // FindFirstFileW cannot query a volume root with a trailing backslash.
             // Without a tag, a reparse root fails closed like any unknown reparse point.
             let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
@@ -133,8 +141,7 @@ impl EntryMetadataInspector for OsMetadataInspector {
             let written = data.ftLastWriteTime;
             let ticks =
                 (u64::from(written.dwHighDateTime) << 32) | u64::from(written.dwLowDateTime);
-            let mtime = (ticks != 0).then(|| (ticks / 10_000_000) as i64 - 11_644_473_600);
-            (attrs, tag, size, mtime)
+            (attrs, tag, size, (ticks != 0).then_some(ticks))
         };
         let is_dir = file_attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
         Ok(EntryMetadata {
@@ -146,7 +153,8 @@ impl EntryMetadataInspector for OsMetadataInspector {
             is_dir,
             is_file: !is_dir,
             size_bytes,
-            mtime_unix,
+            mtime_unix: ticks.map(|ticks| (ticks / 10_000_000) as i64 - 11_644_473_600),
+            mtime_subsec_nanos: ticks.map(|ticks| (ticks % 10_000_000) as u32 * 100),
         })
     }
 }
@@ -166,23 +174,96 @@ fn open_resident_with<T>(
     inspector: &impl EntryMetadataInspector,
     open: impl FnOnce(&Path) -> io::Result<T>,
 ) -> io::Result<T> {
-    check_directory(
-        path.parent()
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?,
-        inspector,
-    )?;
-    let current = inspector.inspect(path)?;
-    if !current.is_file
-        || !current.flags.allows_resident_access()
-        || current.size_bytes != expected.size_bytes
-        || current.mtime_unix != expected.mtime_unix
-    {
+    let current = inspect_resident_file(path, inspector).map_err(|error| match error {
+        IpcError::FileNotFound => io::ErrorKind::NotFound.into(),
+        _ => io::Error::from(io::ErrorKind::PermissionDenied),
+    })?;
+    if current.size_bytes != expected.size_bytes || current.mtime_unix != expected.mtime_unix {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "Il file è cambiato o non è più residente",
         ));
     }
     open(path)
+}
+
+/// Check all ancestors before inspecting the entry or opening the data stream.
+pub fn open_resident_checked(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_mtime: Option<i64>,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<fs::File, IpcError> {
+    open_resident_with_status(path, expected_size, expected_mtime, inspector)
+        .map_err(IpcError::from)
+}
+
+pub(crate) enum CheckedReadError {
+    StaleMetadata,
+    Other(IpcError),
+}
+
+impl From<IpcError> for CheckedReadError {
+    fn from(error: IpcError) -> Self {
+        Self::Other(error)
+    }
+}
+
+impl From<CheckedReadError> for IpcError {
+    fn from(error: CheckedReadError) -> Self {
+        match error {
+            CheckedReadError::StaleMetadata => Self::CorruptMeshOrAsset,
+            CheckedReadError::Other(error) => error,
+        }
+    }
+}
+
+pub(crate) fn open_resident_with_status(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_mtime: Option<i64>,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<fs::File, CheckedReadError> {
+    check_resident_metadata(path, expected_size, expected_mtime, inspector)?;
+    Ok(fs::File::open(path).map_err(|err| match err.kind() {
+        io::ErrorKind::NotFound => IpcError::FileNotFound,
+        _ => IpcError::CorruptMeshOrAsset,
+    })?)
+}
+
+pub(crate) fn check_resident_metadata(
+    path: &Path,
+    expected_size: Option<u64>,
+    expected_mtime: Option<i64>,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<EntryMetadata, CheckedReadError> {
+    let current = inspect_resident_file(path, inspector)?;
+    if expected_size.is_some_and(|size| current.size_bytes != size)
+        || expected_mtime.is_some_and(|mtime| current.mtime_unix != Some(mtime))
+    {
+        return Err(CheckedReadError::StaleMetadata);
+    }
+    Ok(current)
+}
+
+fn inspect_resident_file(
+    path: &Path,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<EntryMetadata, IpcError> {
+    let lookup_error = |err: io::Error| match err.kind() {
+        io::ErrorKind::NotFound => IpcError::FileNotFound,
+        _ => IpcError::CloudPlaceholderBlocked,
+    };
+    let parent = path.parent().ok_or(IpcError::CorruptMeshOrAsset)?;
+    check_directory(parent, inspector).map_err(lookup_error)?;
+    let current = inspector.inspect(path).map_err(lookup_error)?;
+    if !current.flags.allows_resident_access() {
+        return Err(IpcError::CloudPlaceholderBlocked);
+    }
+    if !current.is_file {
+        return Err(IpcError::CorruptMeshOrAsset);
+    }
+    Ok(current)
 }
 
 pub(crate) fn unix_seconds(time: SystemTime) -> i64 {
@@ -248,6 +329,39 @@ pub(crate) fn check_directory(
 mod tests {
     use super::*;
     use std::cell::Cell;
+
+    #[test]
+    fn checked_read_rejects_drift_missing_and_nonresident_paths() {
+        use crate::error::IpcError;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let leaf = root.join("file");
+        fs::write(&leaf, b"valid").unwrap();
+        assert!(open_resident_checked(&leaf, Some(5), None, &OsMetadataInspector).is_ok());
+        assert!(matches!(
+            open_resident_checked(&leaf, Some(6), None, &OsMetadataInspector),
+            Err(IpcError::CorruptMeshOrAsset)
+        ));
+        assert!(matches!(
+            open_resident_checked(&root.join("missing"), None, None, &OsMetadataInspector),
+            Err(IpcError::FileNotFound)
+        ));
+        for path in [&root, &leaf] {
+            let inspector = MockMetadataInspector::new([(
+                path.clone(),
+                RawWin32AttrFlags {
+                    file_attributes: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                    is_symlink: false,
+                    reparse_tag: None,
+                },
+            )]);
+            assert!(matches!(
+                open_resident_checked(&leaf, None, None, &inspector),
+                Err(IpcError::CloudPlaceholderBlocked)
+            ));
+        }
+    }
 
     #[test]
     fn tags_gate_root_ancestors_and_the_actual_open_callback() {

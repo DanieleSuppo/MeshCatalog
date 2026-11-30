@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { JSDOM } from 'jsdom';
-import { createServer } from 'vite';
+import { createSsrTestServer } from './fixtures/viteSsr.mjs';
 import { mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { catalogFixture } from './fixtures/catalog.mjs';
@@ -35,7 +35,7 @@ before(async () => {
     }
     return result;
   }, { shouldMockEvents: true });
-  server = await createServer({ server: { middlewareMode: true, ws: false }, appType: 'custom' });
+  server = await createSsrTestServer();
   await server.ssrLoadModule('/src/main.tsx');
 });
 after(async () => { await server?.close(); dom?.window.close(); });
