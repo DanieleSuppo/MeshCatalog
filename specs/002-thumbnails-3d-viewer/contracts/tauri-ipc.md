@@ -1,7 +1,7 @@
 # Tauri IPC Contracts: Pipeline Grafica, Miniature e Viewer 3D On-Demand (`002-thumbnails-3d-viewer`)
 
 **Branch**: `002-thumbnails-3d-viewer` | **Date**: 2026-11-27  
-**M1 Baseline**: [specs/001-core-local-indexer/contracts/tauri-ipc.md](../001-core-local-indexer/contracts/tauri-ipc.md) | **Master Reference**: [docs/04-UI-UX-AND-IPC.md](../../docs/04-UI-UX-AND-IPC.md)
+**M1 Baseline**: [specs/001-core-local-indexer/contracts/tauri-ipc.md](../../001-core-local-indexer/contracts/tauri-ipc.md) | **Master Reference**: [docs/04-UI-UX-AND-IPC.md](../../../docs/04-UI-UX-AND-IPC.md)
 
 Questo documento estende in modo additivo e retrocompatibile i contratti IPC di M1 (`Commands` e `Events`) per esporre miniature `.webp` in cache locale, metriche geometriche, riferimenti `.lyt`, controllo Pausa/Riprendi/Stop di Passata 2–3 e caricamento binario sicuro on-demand per il Viewer 3D e QuickLook (`Spazio`).
 

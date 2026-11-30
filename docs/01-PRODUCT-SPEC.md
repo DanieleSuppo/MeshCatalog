@@ -13,7 +13,7 @@ Chi stampa in 3D accumula nel tempo centinaia di gigabyte di modelli scaricati d
 
 ## 2. Profilo della Collezione Target
 
-- **Volume totale stimato:** ~700 GB.
+- **Esempio di dimensionamento (non un inventario personale):** ~700 GB.
   - **~40 GB su SSD interno** (Windows NTFS, file fisicamente residenti).
   - **~660 GB su Dropbox** (cartella sincronizzata in modalità *Smart Sync / Online-Only* + archivi cloud).
 - **Tipologia contenuti:** Mix eterogeneo tra miniature/statue multi-parte e scenari (resina/FDM), oggetti funzionali e progetti multi-piastra; ampia presenza di file ancora compressi in `.zip`. Pochi file `.step` e `.gcode`.

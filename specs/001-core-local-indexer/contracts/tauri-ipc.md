@@ -1,7 +1,7 @@
 # Tauri IPC Contracts: Core Local Indexer (`001-core-local-indexer`)
 
 **Branch**: `001-core-local-indexer` | **Date**: 2026-11-26  
-**Master Reference**: [docs/04-UI-UX-AND-IPC.md](../../docs/04-UI-UX-AND-IPC.md)
+**Master Reference**: [docs/04-UI-UX-AND-IPC.md](../../../docs/04-UI-UX-AND-IPC.md)
 
 Questo documento definisce i contratti IPC (`invoke` commands ed eventi asincroni `listen`) esposti dal backend Rust Tauri v2 verso il frontend React/TypeScript per la Milestone M1. I nomi dei comandi principali e la firma di `SearchQuery`, `SearchResultPage`, `get_folder_tree`, `get_model_detail`, `add_local_source`, `start_index_scan` e degli eventi `indexer://*` sono allineati a `docs/04-UI-UX-AND-IPC.md`.
 

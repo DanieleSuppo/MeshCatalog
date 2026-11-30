@@ -55,8 +55,8 @@
 ## Checklist Ambiente Sviluppo (WSL2 <-> Windows)
 
 1. **WSL2 (Authoring & Git):**
-   - Lavoro su branch/commit, documentazione e logica condivisa in `/home/dsupp/3DManager/git`.
+   - Lavoro su branch/commit, documentazione e logica condivisa in un clone locale del repository.
    - `cargo check` / `cargo test` per i moduli pure-Rust platform-independent.
 2. **Windows 10/11 (Build & Test Nativi):**
    - Prerequisiti: Rust (`msvc` toolchain), Node.js LTS, WebView2 Runtime, Visual Studio C++ Build Tools.
-   - `git pull` -> `npm install` -> `cargo tauri dev` per verificare Win32 file attributes, GPU `wgpu` e apertura reale su cartella SSD + Dropbox.
+   - Dal clone aggiornato: `npm ci` -> `npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked` per verificare Win32 file attributes, GPU `wgpu` e apertura reale su cartella SSD + Dropbox.

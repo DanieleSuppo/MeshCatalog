@@ -1,55 +1,91 @@
 # MeshCatalog
 
-**Catalogatore desktop locale, organizzatore semantico automatico e visualizzatore ultra-veloce per collezioni di stampa 3D su Windows.**
+MeshCatalog is a local-first Windows desktop catalog for 3D-printing collections. Find a model by what it depicts, see what's inside a pack before opening it, and inspect a part in 3D without reorganizing your files.
 
-MeshCatalog trasforma centinaia di gigabyte di modelli sparsi tra **SSD locale**, **Dropbox** e archivi **`.zip`** in un catalogo istantaneo, ricercabile in italiano e inglese, con anteprime intelligenti delle cartelle e zero connessioni cloud di terze parti.
+> **Development status:** MeshCatalog is under active development and has not yet reached a stable release. This README describes the overall product vision, including features that may still be under implementation.
 
----
+A single miniature can span dozens of files: supported and unsupported poses, bases, assembly parts and a creator's render. Multiply that by thousands of models, split the library between an SSD and Dropbox, and a filename search can return a page of `arm.stl` entries without showing which model they belong to. MeshCatalog indexes folders and archives as model packs while keeping every individual part searchable. The design scale is hundreds of gigabytes, not a requirement to keep that much data on the local disk.
 
-## Pilastri del Progetto
+## Exploring a collection
 
-- **Navigazione 2D a Latenza Zero:** Scorrimento fluido di decine di migliaia di modelli tramite database locale **SQLite (`FTS5`)** e cache di miniature **`.webp`**. Il rendering 3D interattivo viene attivato *solo su richiesta*.
-- **Indicizzazione Multi-Passaggio in Background:** Scansione iniziale di nomi e alberatura in pochi secondi, seguita da estrazione miniature, classificazione semantica e rendering headless off-screen in background.
-- **Smart Folder Preview (*Vedere dentro prima di entrare*):** Ogni cartella mostra un mosaico *1 Hero + 3 Thumbnails* scegliendo automaticamente render dei creator o i pezzi più significativi (scartando viti, perni o basette minuscole), più *Hover Scrub* al passaggio del mouse.
-- **Tassonomia Semantica 100% Automatica (senza tagging manuale):** Deduce tecnologia (`Resina` / `FDM`), categoria (`Miniatura`, `Scenario`, `Mostro/Veicolo`, `Busto`, `Funzionale`), tema (`Fantasy`, `Sci-Fi`, `Grimdark`, `Storico`, ecc.), scala e supporti combinando ereditarietà dal path, euristiche sui file e dizionari bilingui IT/EN.
-- **Architettura Dropbox "Zero-Explosion":** Progettato per gestire ~660 GB su Dropbox senza mai forzare il download su SSD. Rileva i placeholder Windows *Online-Only* senza idratarli e legge il contenuto e le copertine dentro gli `.zip`/`.3mf` remoti tramite `HTTP Range Requests`.
-- **Zero Licenze Proprietarie:** Supporto nativo aperto per `.stl`, `.3mf` (incluse preview `Metadata/plate_*.png` di Bambu Studio / OrcaSlicer), `.obj`, `.ply`, `.glb`, `.zip`, più gestione a livelli senza licenze di `.lys`/`.lyt` (Lychee Slicer).
+- **Browse packs or parts.** The default Models / Packs view groups related files into one card. Switch to Individual Files to find a particular base or plate. Use the Inspector to explore a pack without leaving the results.
+- **Look inside a folder.** Smart Folder Preview combines one hero image with three thumbnails and a summary of the contents. Creator artwork takes priority, followed by embedded previews and representative geometry rather than small pins or screws. Move across a card to browse previews with Hover Scrub.
+- **Search in Italian or English.** Free text and facet filters work together. Versioned bilingual dictionaries combine folder ancestry, filenames and file signals to infer print technology, category, theme, scale and support status. A search such as *pupazzetti fantasy* need not match a literal filename. Correct an individual tag inline; local BLAKE3 hashes and Dropbox content hashes keep overrides and previews associated across moves and renames.
+- **Inspect geometry on demand.** Open a single interactive Three.js view in the Inspector or press **Space** for QuickLook. Studio lighting, wireframe, triangle counts and dimensions in millimetres help distinguish similar parts. Scrolling a card grid never requires loading a mesh.
 
----
+### Files and previews
 
-## Stack Tecnologico
+| Input | What the catalog uses |
+| --- | --- |
+| STL (binary or ASCII), OBJ, PLY, GLB | Mesh geometry, dimensions, thumbnails and interactive inspection |
+| 3MF | Meshes, objects, plates and embedded previews, including Bambu Studio and OrcaSlicer `Metadata/plate_*.png` images |
+| ZIP | Archive directory and member metadata; inspect packs without unpacking them into the library |
+| Lychee LYS / LYT | Embedded scene previews where available and references to source meshes; no proprietary slicer SDK required |
+| JPEG, PNG, WebP | Creator renders and cover images in folders or archives |
+| STEP / STP and G-code | Basic catalog records and available text metadata, rather than full CAD or toolpath rendering |
 
-| Layer | Tecnologia | Ruolo |
-| :--- | :--- | :--- |
-| **Desktop Shell & Backend** | **Tauri v2** + **Rust** | Accesso filesystem ad alte prestazioni, parsing mesh, hash `BLAKE3`, client Dropbox `HTTP Range`, renderer headless `wgpu`. |
-| **Database & Ricerca** | **SQLite + `FTS5`** (`rusqlite` bundled) | Catalogo relazionale locale, ricerca full-text istantanea bilingue, persistenza override su spostamenti tramite hash. |
-| **Frontend UI** | **React 19 + TypeScript + Vite** | Interfaccia reattiva, griglia virtualizzata (`@tanstack/react-virtual`) con budget `< 16ms` per frame. |
-| **Viewer 3D On-Demand** | **Three.js** (`@react-three/fiber` + `drei`) | Viewport 3D interattivo su richiesta con illuminazione studio/matcap per dettagli scultorei. |
+## Architecture and privacy
 
----
+A **Tauri v2** shell connects **React, TypeScript and Vite** to a **Rust** indexing engine. The background passes discover names and hierarchy first, then extract covers and archive metadata, and finally render missing previews off-screen with **wgpu**. Incremental scans avoid rehashing unchanged files. The virtualized 2D grid reads **SQLite FTS5** search results and cached **WebP** thumbnails. Three.js and React Three Fiber belong to the on-demand viewer, not to the catalog cards. Sub-16 ms scroll frames and sub-100 ms indexed searches are design targets, not hardware-independent benchmark results.
 
-## Workflow di Sviluppo (WSL2 <-> GitHub <-> Windows)
+The library is a read-only source: no renames, moves, sidecars or extracted files in model folders. The catalog and thumbnail cache live under `%LOCALAPPDATA%\MeshCatalog`. Local browsing needs neither a MeshCatalog account nor a hosted search or classification service.
 
-1. **WSL2 (Linux):** Authoring specifiche, codice Rust/TypeScript e commit su `main`.
-2. **GitHub:** Ponte di sincronizzazione (`DanieleSuppo/MeshCatalog`).
-3. **Windows 10/11:** `git pull`, esecuzione locale (`cargo tauri dev`) e build pacchetto desktop Windows con accesso diretto a NTFS, Win32 API e GPU.
+Dropbox is an optional data source, not a backend for local catalogs. On Windows, metadata checks on paths and ancestors guard against opening online-only files or enumerating placeholder directories. The connector design uses Dropbox OAuth with PKCE, incremental listings, thumbnail requests and HTTP ranges for remote ZIP/3MF directories and covers. **No bulk hydration** does not mean **no network traffic**: previews selected from Dropbox require data from Dropbox. Cloud 3D inspection requests confirmation; optional background rendering for remote STL files without artwork uses volatile memory, not a permanent local copy of the mesh.
 
----
+The [product specification](docs/01-PRODUCT-SPEC.md) also describes longer-term work on duplicate management, slicer handoff, richer personal organization, deeper Lychee support and offline visual classification.
 
-## Documentazione e Specifiche
+## Build and run from source
 
-- [AGENTS.md](./AGENTS.md) — Invarianti architetturali e regole operative per sviluppatori e agenti AI.
-- [01 — Specifica di Prodotto](./docs/01-PRODUCT-SPEC.md) — Perimetro funzionale, formati supportati, UX Modelli vs Singoli File e roadmap v1/v2+.
-- [02 — Architettura e Schema Dati](./docs/02-ARCHITECTURE.md) — Pipeline multi-passaggio, integrazione Dropbox Zero-Explosion, guardia Win32 e schema SQLite DDL.
-- [03 — Motore Tassonomico Automatico](./docs/03-TAXONOMY-ENGINE.md) — Facce semantiche, punteggio multi-segnale, dizionario IT/EN e override inline.
-- [04 — UI/UX e Contratti IPC](./docs/04-UI-UX-AND-IPC.md) — Layout, Smart Folder Card, Inspector, Viewer 3D on-demand e API Tauri IPC.
-- [05 — Roadmap di Implementazione](./docs/05-ROADMAP.md) — Milestone operative da M0 a M5 e checklist cross-OS.
-- [Costituzione Spec Kit](./.specify/memory/constitution.md) — Principi architetturali non negoziabili e governance per il workflow `/speckit-*`.
+Use Windows 10/11 x64 for the desktop app. Install Git, Node.js LTS **22.12.0 or newer** with npm, stable Rust with the **MSVC** toolchain, Visual Studio C++ Build Tools (Desktop development with C++ and Windows SDK), and Microsoft Edge WebView2 Runtime. Clone to a local NTFS directory **outside** Dropbox or other synchronized folders to avoid file locks.
 
----
+```powershell
+git clone https://github.com/DanieleSuppo/MeshCatalog.git
+cd MeshCatalog
+npm ci
+npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked
+```
 
-## Workflow di Sviluppo Spec-Driven (Spec Kit)
+The repository's npm CLI starts Vite and the desktop shell together. To build the desktop executable instead, run:
 
-Ogni milestone della roadmap viene sviluppata tramite le skill **Spec Kit** installate in `.agents/skills/`:
-`/speckit-specify` $\rightarrow$ `/speckit-clarify` *(opzionale)* $\rightarrow$ `/speckit-plan` $\rightarrow$ `/speckit-tasks` $\rightarrow$ `/speckit-analyze` $\rightarrow$ `/speckit-implement`.
+```powershell
+npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle -- --locked
+```
 
+This builds from source; it does not produce an installer. `npm run dev` alone serves the frontend, not the native filesystem or catalog commands.
+
+## Tests
+
+From the repository root, Windows or WSL2 can run the frontend and portable Rust core checks. Install the Rust `rustfmt` and `clippy` components for the formatting and lint commands. On WSL2, install a C/C++ toolchain, `pkg-config` and the usual Rust build prerequisites. No Linux Tauri shell is required for the core tests.
+
+```sh
+npm ci
+npm test
+npm run build
+cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings
+cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core
+```
+
+For native Windows shell and workspace tests:
+
+```powershell
+cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --target x86_64-pc-windows-msvc
+```
+
+The milestone [validation guides](specs/) cover native WebView2, GPU and cloud-placeholder scenarios that portable tests cannot establish.
+
+## Design documents and development process
+
+The detailed specifications are in Italian. Start with the [product and format matrix](docs/01-PRODUCT-SPEC.md), then follow the area of interest:
+
+- [Architecture and data model](docs/02-ARCHITECTURE.md): scanner, Windows guard, Dropbox and SQLite schema.
+- [Taxonomy engine](docs/03-TAXONOMY-ENGINE.md): bilingual signals, scoring and persistent overrides.
+- [UI, previews and IPC contracts](docs/04-UI-UX-AND-IPC.md): interactions and the frontend/backend boundary.
+- [Implementation roadmap](docs/05-ROADMAP.md): milestones and native validation.
+- [Project guide](AGENTS.md) and [constitution](.specify/memory/constitution.md): development workflow and architectural invariants.
+
+MeshCatalog uses GitHub Spec Kit: specify → clarify → plan → tasks → analyze, then a separate implementation gate. The [milestone artifacts](specs/) preserve requirements, research, data models, contracts, task lists and validation evidence alongside the code.
+
+## Licensing
+
+No project-wide license has been assigned to MeshCatalog. Public visibility alone does not grant open-source reuse rights. See the [third-party notice](THIRD-PARTY-NOTICES.md) for the separately licensed Spec Kit materials.
