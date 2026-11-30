@@ -88,4 +88,4 @@ MeshCatalog uses GitHub Spec Kit: specify → clarify → plan → tasks → ana
 
 ## Licensing
 
-No project-wide license has been assigned to MeshCatalog. Public visibility alone does not grant open-source reuse rights. See the [third-party notice](THIRD-PARTY-NOTICES.md) for the separately licensed Spec Kit materials.
+MeshCatalog's original code and documentation are licensed under the [MIT License](LICENSE). Third-party materials retain their respective licenses; see the [third-party notice](THIRD-PARTY-NOTICES.md) for Spec Kit attribution.
