@@ -96,11 +96,16 @@ Questa guida definisce i prerequisiti, i comandi di verifica automatica in **WSL
 - Regressioni mirate: `005` scollega tutti i `wgpu_v1`, inclusi i job sliced, e riaccoda Passata 2 per recuperare eventuali piastre `.3mf`; preserva le anteprime valide. Un job sliced senza piastra né altra immagine supportata non ha copertina sintetica. Gli orfani `wgpu_v1` (righe e WebP) restano fino al prune della prossima scansione grafica completa, non della ripresa automatica.
 - Un refresh delle sole metriche mantiene il viewport attivo; un nuovo asset o stato cloud rimonta o blocca il viewer. `validate_viewer_cache` usa il `mtime` live anche con `mtime` di catalogo nullo. Se il timbro manca, la lettura resta protetta e non riusa né salva mesh; i segnaposto restano bloccati.
 
-## 2c. Evidenza nativa fornita dall'operatore su `bd45be4` (NON evidenza della nuova revisione)
+## 2c. Evidenza nativa Windows 10/11 (`T042` completato e approvato — 2026-11-30)
 
-- Riferimento operatore su revisione `bd45be4`: 85/85 test nativi Windows passati, inclusi WebView2 `mcthumb` e rendering `wgpu` DX12, con Passata 3 eseguita su 2653 file residenti.
-- Questa evidenza resta attribuita a `bd45be4`. La nuova revisione (refinement T042: assi Z↑, `wgpu_v2`/`005`, sliced, guardia + LRU, focus/QuickLook/loading/progress) non eredita tale esito: T042 resta aperto e richiede riesecuzione nativa degli Scenari A/B/C sulla nuova revisione.
-- Scenari nativi non verificati in WSL2 per la nuova revisione: adapter `wgpu` DX12/WARP reale, WebView2 `mcthumb` + scroll `< 16 ms` + Hover Scrub misurati, budget QuickLook/Inspector `< 1,5 s` / `< 1 s` su 20 cicli, idratazione Dropbox Smart Sync a `0 byte` su segnaposto live, scorciatoie/focus nativi e memoria WebGL/disposal su GPU reale.
+- **Suite automatica Windows MSVC (`bd45be4`):** `cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace` **84/84 passati** (incluso probe WebView2 reale `mcthumb://localhost/<id>`) + `m2_pass3_queue_resume_pause_tests -- --include-ignored` con **render headless GPU `wgpu` DX12 reale** passato (**85/85 passati, 0 ignorati**).
+- **Collaudo live su catalogo reale (`60.330` file totali / `2.653` file residenti + segnaposto Dropbox *Online-Only*):**
+  - **Scenario A (Zero-Hydration & Read-Only):** Passata 2/3 e aperture Inspector/QuickLook sui segnaposto Dropbox *Online-Only* completate con **0 byte** scaricati e avviso esplicito `"File Online-Only: nessun download avviato"`.
+  - **Scenario B (Passata 2/3, Auto-Resume, `005` `Z-up` & `.gcode.3mf`):** auto-resume all'avvio completato fino a `Pronto` (`2.653` file residenti); migrazione `005` + rendering `wgpu_v2` `Z-up` e velocità `opt-level = 2` verificati su `7dd7036`.
+  - **Scenario C (Griglia, QuickLook `Spazio`, Cache LRU & Orientamento):** *Hover Scrub*, apertura **QuickLook (`Spazio`)** subito dopo click card e con `Apri QuickLook`, pannello di caricamento visibile con spinner e dimensione, **cache LRU RAM 3D** reattiva tra Inspector/QuickLook e cambi pezzo, orientamento `Asse Z↑` (`Coglet` e `.3mf`/`.stl` dritti sulla griglia) validati e approvati dall'utente su `7dd7036`.
+  - **Rifinitura finale 2D `.gcode.3mf` / `.lys`:** implementata a chiusura M2 e verificata dai gate automatici WSL2 (`load_resident_image_bytes` estrae `Metadata/plate_*.png` / `preview.png`, `ViewerAsset` mostra anteprima 2D neutra senza alert arancione).
+
+---
 
 ## 3. Validazione End-to-End su Windows 10/11 (`x86_64-pc-windows-msvc`)
 

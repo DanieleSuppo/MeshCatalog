@@ -215,8 +215,13 @@ fn sliced_three_mf_preserves_plates_and_skips_geometry_but_not_regular_corruptio
         ("3D/3dmodel.model", b"broken"),
         ("Metadata/plate_1.gcode", b"G0"),
     ]);
+    let no_plate = archive(&[("Metadata/plate_1.gcode", b"G0")]);
+    let scene_lys = [&b"LYCHEE"[..], &plate].concat();
     f.file("direct.Gcode.3MF", &named);
     f.file("structural.3mf", &structural);
+    f.file("no_plate.gcode.3mf", &no_plate);
+    f.file("scene.lys", &scene_lys);
+    f.file("empty.lys", b"plain-scene");
     f.file("broken.3mf", &corrupt);
     f.file("rootless.3mf", &named);
     f.file(
@@ -260,6 +265,20 @@ fn sliced_three_mf_preserves_plates_and_skips_geometry_but_not_regular_corruptio
             load_resident_mesh_msh1(&f.db, file_id, false, false, &OsMetadataInspector),
             Err(IpcError::UnsupportedViewerFormat)
         ));
+        assert_eq!(
+            load_resident_image_bytes(&f.db, file_id, &OsMetadataInspector).unwrap(),
+            plate
+        );
+    }
+    assert_eq!(
+        load_resident_image_bytes(&f.db, id(&f, "scene.lys"), &OsMetadataInspector).unwrap(),
+        plate
+    );
+    for name in ["no_plate.gcode.3mf", "empty.lys"] {
+        assert!(matches!(
+            load_resident_image_bytes(&f.db, id(&f, name), &OsMetadataInspector),
+            Err(IpcError::UnsupportedViewerFormat)
+        ));
     }
     for name in ["broken.3mf", "rootless.3mf"] {
         assert!(matches!(
@@ -278,6 +297,10 @@ fn sliced_three_mf_preserves_plates_and_skips_geometry_but_not_regular_corruptio
     for name in ["nested.3mf", "named.GCODE.3mf"] {
         assert!(matches!(
             load_resident_mesh_msh1(&f.db, id(&f, name), false, false, &inspector),
+            Err(IpcError::CloudPlaceholderBlocked)
+        ));
+        assert!(matches!(
+            load_resident_image_bytes(&f.db, id(&f, name), &inspector),
             Err(IpcError::CloudPlaceholderBlocked)
         ));
     }

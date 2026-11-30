@@ -13,6 +13,8 @@ let imageOnlineOnly = false;
 let meshBlocked = false;
 let packOnlineOnly = false;
 let zipEntryOnlineOnly = false;
+let unsupportedMeshIds = new Set();
+let imageErrors = new Map();
 let meshOverrides = {};
 let contexts = 0;
 let peakContexts = 0;
@@ -57,6 +59,7 @@ before(async () => {
     }
     if (command === 'load_mesh_bytes_for_viewer') {
       if (meshBlocked) throw { code: 'CLOUD_PLACEHOLDER_BLOCKED', message: 'Online-Only' };
+      if (unsupportedMeshIds.has(args.fileId)) throw { code: 'UNSUPPORTED_VIEWER_FORMAT', message: 'Formato non supportato dal visualizzatore.' };
       if (needsConfirmation && !args.confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', message: 'File pesante', details: '{"sizeBytes":105000000,"reason":"large_size"}' };
       const buffer = new ArrayBuffer(100);
       const view = new DataView(buffer);
@@ -69,13 +72,17 @@ before(async () => {
       view.setUint32(24, 3, true);
       return pendingBytes ? pendingBytes.promise.then(() => buffer) : buffer;
     }
-    if (command === 'load_image_for_viewer') return new Uint8Array([137, 80, 78, 71]).buffer;
+    if (command === 'load_image_for_viewer') {
+      if (imageErrors.has(args.fileId)) throw imageErrors.get(args.fileId);
+      return new Uint8Array([137, 80, 78, 71]).buffer;
+    }
     const result = catalogFixture(command, args);
     if (command === 'get_model_detail') {
       const mesh = result.files[1];
       mesh.geometry = { triangleCount: 42, bboxXMm: 2, bboxYMm: 3, bboxZMm: 4 };
       result.files.push({ ...mesh, id: 92, ext: 'lyt', filename: 'layout.lyt', relPath: 'layout.lyt', geometry: null, lytReferences: ['interno/disco.stl'] });
       for (const [i, ext] of ['obj', '3mf', 'glb', 'ply'].entries()) result.files.push({ ...mesh, id: 93 + i, ext, filename: `pezzo.${ext}`, relPath: `pezzo.${ext}` });
+      result.files.push({ ...mesh, id: 97, ext: '3mf', filename: 'piastra_plate_1.gcode.3mf', relPath: 'piastra_plate_1.gcode.3mf', geometry: null });
       Object.assign(mesh, meshOverrides);
       result.fileCount = result.files.length;
       if (packOnlineOnly || zipEntryOnlineOnly) result.files.forEach(file => { file.storageState = 'cloud_placeholder'; });
@@ -417,4 +424,30 @@ test('indexer events and confirmed source removal revoke warm viewer entries', a
   await until(() => calls.some(([name]) => name === 'remove_source') && $('#inspector[data-selected="false"]'), 'Remove source');
   // Reuse the same synthetic ID as if the source had been re-added.
   assert.notEqual(await loadViewerMesh(file), beforeRemoval);
+});
+
+test('sliced .gcode.3mf hides 3D controls and opens 2D plate preview in QuickLook without an error alert', async () => {
+  button('Modelli / Pack').click();
+  (await until(() => button('Astrolabio 0', $('main')), 'Select pack with sliced 3mf')).click();
+  await until(() => button('Carica vista 3D', $('#inspector')), 'Default piece prefers actual 3D mesh over sliced 3mf');
+  (await until(() => button('piastra_plate_1.gcode.3mf', $('.inspector-files')), 'Select sliced .gcode.3mf')).click();
+  await until(() => button('Apri QuickLook', $('#inspector')) && !button('Carica vista 3D', $('#inspector')), 'Inspector hides 3D button for sliced .gcode.3mf');
+  button('Apri QuickLook', $('#inspector')).click();
+  const image = await until(() => $('dialog img.viewer-image'), 'QuickLook loads 2D plate preview');
+  assert.match(image.getAttribute('src'), /^data:image\/png;base64,/);
+  image.dispatchEvent(new window.Event('load'));
+  await until(() => !image.hidden && $('dialog p.muted')?.textContent.includes('Piastra G-code affettata'), 'Shows neutral 2D plate caption');
+  assert.equal($('dialog [role="alert"]'), null);
+
+  unsupportedMeshIds.add(94);
+  imageErrors.set(94, { code: 'UNSUPPORTED_VIEWER_FORMAT', message: 'Formato non supportato dal visualizzatore.' });
+  const select = $('dialog select');
+  select.value = '94';
+  select.dispatchEvent(new window.Event('change', { bubbles: true }));
+  await until(() => $('dialog p.muted')?.textContent.includes('Piastra G-code affettata') && $('dialog .thumbnail'), 'Structural sliced 3mf without embedded plate falls back without orange alert');
+  assert.equal($('dialog [role="alert"]'), null);
+  unsupportedMeshIds.clear();
+  imageErrors.clear();
+  key($('dialog'), 'Escape');
+  await until(() => !$('dialog'), 'Escape closes QuickLook');
 });

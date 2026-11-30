@@ -7,7 +7,7 @@ import { formatNumber, Icon, modelCountLabel } from './components/CatalogLabels'
 import { SourceSidebar } from './components/SourceSidebar';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
-import { isImage, isMesh, isOnlineOnly } from './components/ViewerAsset';
+import { isEmbeddedPreview, isImage, isMesh, isOnlineOnly } from './components/ViewerAsset';
 import { TopCommandBar } from './components/TopCommandBar';
 import type { FileCardDto, FolderTreeNode, IndexerProgressEvent, ModelCardDto, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
 
@@ -97,7 +97,7 @@ export function App() {
   const modelCard = selectedItem && 'containerKind' in selectedItem ? selectedItem : undefined;
   const { files, pieces, defaultPiece } = useMemo(() => {
     const files = detail.value?.files ?? [];
-    const pieces = files.filter(piece => isMesh(piece) || isImage(piece));
+    const pieces = files.filter(piece => isMesh(piece) || isImage(piece) || isEmbeddedPreview(piece));
     const defaultPiece = pieces.find(piece => isMesh(piece) && !isOnlineOnly(piece))
       ?? pieces.find(piece => !isOnlineOnly(piece)) ?? pieces[0] ?? files[0];
     return { files, pieces, defaultPiece };

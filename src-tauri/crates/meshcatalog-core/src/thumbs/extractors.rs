@@ -34,6 +34,37 @@ pub(crate) enum Preview {
     NotApplicable,
 }
 
+fn read_three_mf_plate(
+    root: &Path,
+    asset: &CatalogAsset,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<Option<(Vec<u8>, bool)>, CheckedReadError> {
+    if asset.storage == "zip_entry" {
+        plate(Cursor::new(asset.read(root, inspector, 100 * MIB)?)).map_err(CheckedReadError::from)
+    } else {
+        plate(BufReader::new(asset.open_container(root, inspector)?))
+            .map_err(CheckedReadError::from)
+    }
+}
+
+pub(crate) fn extract_viewer_png(
+    root: &Path,
+    asset: &CatalogAsset,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<Option<Vec<u8>>, IpcError> {
+    match asset.ext.as_str() {
+        "3mf" => Ok(read_three_mf_plate(root, asset, inspector)?.map(|(png, _)| png)),
+        "lys" => {
+            if asset.size > LYCHEE_LIMIT {
+                return Err(IpcError::MeshTooLargeBlocked);
+            }
+            let bytes = asset.read(root, inspector, LYCHEE_LIMIT)?;
+            lychee_preview(&bytes)
+        }
+        _ => Ok(None),
+    }
+}
+
 pub(crate) fn extract_preview(
     db: &Database,
     cache: &Path,
@@ -60,15 +91,10 @@ pub(crate) fn extract_preview(
             )
         }
         "3mf" => {
-            let preview = if asset.storage == "zip_entry" {
-                if asset.size > 100 * MIB {
-                    return Ok(Preview::Skipped);
-                }
-                plate(Cursor::new(asset.read(root, inspector, 100 * MIB)?))?
-            } else {
-                plate(BufReader::new(asset.open_container(root, inspector)?))?
-            };
-            let Some((png, first)) = preview else {
+            if asset.storage == "zip_entry" && asset.size > 100 * MIB {
+                return Ok(Preview::Skipped);
+            }
+            let Some((png, first)) = read_three_mf_plate(root, asset, inspector)? else {
                 return Ok(Preview::NotApplicable);
             };
             (

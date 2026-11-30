@@ -9,14 +9,19 @@ import { ThumbnailPreview } from './ThumbnailPreview';
 
 const ThreeViewport = lazy(() => import('./ThreeViewport'));
 const meshExtensions = new Set(['stl', 'obj', 'ply', 'glb', '3mf']);
+const SLICED_CAPTION = 'Piastra G-code affettata · solo anteprima 2D (geometria 3D non presente nel file).';
+const LYCHEE_CAPTION = 'Scena Lychee Slicer · solo anteprima 2D.';
 
 function mime(ext: string) {
   if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
+  if (ext === '3mf' || ext === 'lys') return 'image/png';
   return ext === 'webp' || ext === 'png' ? `image/${ext}` : null;
 }
 
-export const isMesh = (file: FileCardDto) => meshExtensions.has(file.ext);
-export const isImage = (file: FileCardDto) => mime(file.ext) !== null;
+export const isSliced3mf = (file: FileCardDto) => file.ext === '3mf' && /\.gcode\.3mf$/i.test(file.filename);
+export const isEmbeddedPreview = (file: FileCardDto) => isSliced3mf(file) || file.ext === 'lys';
+export const isMesh = (file: FileCardDto) => meshExtensions.has(file.ext) && !isSliced3mf(file);
+export const isImage = (file: FileCardDto) => ['jpg', 'jpeg', 'png', 'webp'].includes(file.ext);
 export const isOnlineOnly = (file: FileCardDto) => file.storageState === 'cloud_placeholder' || file.storageState === 'dropbox_remote';
 
 export function Metrics({ value }: { value?: GeometryMetricsDto | null }) {
@@ -80,6 +85,9 @@ function MeshViewer({ file, preview }: AssetProps) {
         <button type="button" onClick={() => { setResult(undefined); setConfirmation(problem); }}>Carica comunque</button>
       </section>;
     }
+    if (problem?.code === 'UNSUPPORTED_VIEWER_FORMAT' && file.ext === '3mf') {
+      return <ImageViewer file={file} preview={preview} caption={SLICED_CAPTION} />;
+    }
     return <ViewerError error={result.error} preview={preview} />;
   }
   return <>
@@ -100,7 +108,7 @@ function imageUrl(bytes: ArrayBuffer, type: string) {
   return `data:${type};base64,${encoded.join('')}`;
 }
 
-function ImageViewer({ file, preview }: AssetProps) {
+function ImageViewer({ file, preview, caption }: AssetProps & { caption?: string }) {
   const [imageState, setImageState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [result, setResult] = useState<{ src: string } | { error: unknown }>();
   useEffect(() => {
@@ -110,12 +118,19 @@ function ImageViewer({ file, preview }: AssetProps) {
     }).catch(error => { if (current) setResult({ error }); });
     return () => { current = false; };
   }, [file.id, file.ext]);
-  if (result && 'error' in result) return <ViewerError error={result.error} preview={preview} />;
+  if (result && 'error' in result) {
+    const problem = result.error as Partial<IpcError> | null;
+    if (caption && problem?.code === 'UNSUPPORTED_VIEWER_FORMAT') {
+      return <><ThumbnailPreview thumb={preview} /><p className="muted">{caption}</p></>;
+    }
+    return <ViewerError error={result.error} preview={preview} />;
+  }
   if (imageState === 'failed') return <p className="notice" role="alert">Anteprima non disponibile.</p>;
   return <>
     {imageState === 'loading' && <ViewerLoading file={file} preview={preview} label="Caricamento immagine…" />}
     {result && <img className="viewer-image" hidden={imageState !== 'ready'} src={result.src} alt={file.filename}
       onLoad={() => setImageState('ready')} onError={() => setImageState('failed')} />}
+    {imageState === 'ready' && caption && <p className="muted">{caption}</p>}
   </>;
 }
 
@@ -123,6 +138,9 @@ export function ViewerAsset({ file, preview }: AssetProps) {
   const thumb = preview ?? file.thumbnail;
   if (isOnlineOnly(file)) return <><ThumbnailPreview thumb={thumb} /><p className="notice">File Online-Only: nessun download avviato.</p></>;
   if (isImage(file)) return <ImageViewer key={viewerFileKey(file)} file={file} preview={thumb} />;
+  if (isEmbeddedPreview(file)) {
+    return <ImageViewer key={viewerFileKey(file)} file={file} preview={thumb} caption={file.ext === 'lys' ? LYCHEE_CAPTION : SLICED_CAPTION} />;
+  }
   if (isMesh(file)) return <MeshViewer key={viewerFileKey(file)} file={file} preview={thumb} />;
-  return <p className="muted">Nessuna anteprima disponibile per questo formato.</p>;
+  return <><ThumbnailPreview thumb={thumb} /><p className="muted">Nessuna anteprima disponibile per questo formato.</p></>;
 }

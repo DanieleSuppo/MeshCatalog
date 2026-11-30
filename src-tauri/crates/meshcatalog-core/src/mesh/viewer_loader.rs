@@ -93,19 +93,28 @@ pub fn load_resident_image_bytes(
     inspector: &impl EntryMetadataInspector,
 ) -> Result<Vec<u8>, IpcError> {
     let file = resident_asset(db, id)?;
-    let format = ImageFormat::from_extension(&file.ext)
-        .filter(|format| {
-            matches!(
-                format,
-                ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
-            )
-        })
-        .ok_or(IpcError::UnsupportedViewerFormat)?;
-    if file.size > MAX_IMAGE_BYTES {
-        return Err(IpcError::MeshTooLargeBlocked);
-    }
     let root = db.local_source_root(file.source_id)?;
-    let bytes = file.read(&root, inspector, MAX_IMAGE_BYTES)?;
+    let (bytes, format) = if matches!(file.ext.as_str(), "3mf" | "lys") {
+        let png = crate::thumbs::extractors::extract_viewer_png(&root, &file, inspector)?
+            .ok_or(IpcError::UnsupportedViewerFormat)?;
+        if png.len() as u64 > MAX_IMAGE_BYTES {
+            return Err(IpcError::MeshTooLargeBlocked);
+        }
+        (png, ImageFormat::Png)
+    } else {
+        let format = ImageFormat::from_extension(&file.ext)
+            .filter(|format| {
+                matches!(
+                    format,
+                    ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+                )
+            })
+            .ok_or(IpcError::UnsupportedViewerFormat)?;
+        if file.size > MAX_IMAGE_BYTES {
+            return Err(IpcError::MeshTooLargeBlocked);
+        }
+        (file.read(&root, inspector, MAX_IMAGE_BYTES)?, format)
+    };
     let (w, h) = ImageReader::with_format(Cursor::new(&bytes), format)
         .into_dimensions()
         .map_err(|_| IpcError::CorruptMeshOrAsset)?;
