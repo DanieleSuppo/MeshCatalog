@@ -16,6 +16,16 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::IpcError;
 
 const READER_COUNT: usize = 4;
+const FOLDER_MOSAIC_LIMIT: usize = 3;
+const FOLDER_SCRUB_LIMIT: usize = 12;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredScrubItem {
+    model_id: i64,
+    display_title: String,
+    thumb_id: i64,
+}
 
 pub struct Database {
     writer: Mutex<Connection>,

@@ -1,13 +1,16 @@
-use std::{collections::BTreeMap, time::Instant};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Instant,
+};
 
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 
 use crate::{
     contracts::{
         ContainerKind, FacetCount, FacetKey, FileCardDto, FolderCardDto, FolderOriginKind,
-        FolderTreeNode, GeometryMetricsDto, ModelCardDto, ModelDetailDto, ModelTagDto,
-        SearchItemDto, SearchQuery, SearchResultPage, SourceFilter, StorageState, TagOrigin,
-        TaxonomyTagDto, ThumbnailDto, ThumbnailOrigin, ViewMode,
+        FolderScrubItemDto, FolderTreeNode, GeometryMetricsDto, ModelCardDto, ModelDetailDto,
+        ModelTagDto, SearchItemDto, SearchQuery, SearchResultPage, SourceFilter, StorageState,
+        TagOrigin, TaxonomyTagDto, ThumbnailDto, ThumbnailOrigin, ViewMode,
     },
     error::IpcError,
     taxonomy::{
@@ -16,7 +19,7 @@ use crate::{
     },
 };
 
-use super::Database;
+use super::{Database, StoredScrubItem, FOLDER_MOSAIC_LIMIT, FOLDER_SCRUB_LIMIT};
 
 const SOURCE_SCOPE: &str = "(?2 IS NULL OR i.source_id=?2)
     AND (?3 IS NULL OR i.source_id IN (SELECT id FROM sources WHERE kind=?3))";
@@ -497,26 +500,90 @@ fn model_tags(conn: &Connection, model_id: i64) -> rusqlite::Result<Vec<ModelTag
         .collect())
 }
 
+fn json_array<T: serde::de::DeserializeOwned>(
+    row: &Row<'_>,
+    col: usize,
+) -> rusqlite::Result<Vec<T>> {
+    let Some(text) = row.get_ref(col)?.as_str_or_null()? else {
+        return Ok(Vec::new());
+    };
+    serde_json::from_str(text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(col, rusqlite::types::Type::Text, Box::new(error))
+    })
+}
+
 fn subfolders(conn: &Connection, query: &SearchQuery) -> rusqlite::Result<Vec<FolderCardDto>> {
-    conn.prepare_cached(&format!("SELECT i.id,i.source_id,i.rel_path,i.name,i.recursive_model_count,i.recursive_file_count,
-        i.nested_folder_count,coalesce(i.sample_titles_json,'[]'),coalesce(json_extract(i.summary_json,'$.cloud'),0)
+    let rows = conn.prepare_cached(&format!("SELECT i.id,i.source_id,i.rel_path,i.name,i.recursive_model_count,i.recursive_file_count,
+        i.nested_folder_count,i.sample_titles_json,coalesce(json_extract(i.summary_json,'$.cloud'),0),
+        coalesce(json_extract(i.summary_json,'$.local'),0),coalesce(json_extract(i.summary_json,'$.resin'),0),
+        coalesce(json_extract(i.summary_json,'$.fdm'),0),coalesce(json_extract(i.summary_json,'$.placeholders'),json_extract(i.summary_json,'$.cloud'),0),
+        i.hero_thumb_id,i.preview_json,i.scrub_json
         FROM folders i WHERE i.is_visible=1 AND i.parent_id IS ?1 AND {SOURCE_SCOPE} ORDER BY i.name COLLATE NOCASE,i.id"))?
         .query_map(params![query.folder_id,query.source_id,source_kind(query.source_filter)], |r| {
-            let titles = r.get_ref(7)?.as_str()?;
-            let sample_titles = serde_json::from_str(titles).map_err(|error| rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(error)))?;
-            let file_count: i64 = r.get(5)?;
-            let cloud_count: i64 = r.get(8)?;
-            let origin_kind = match cloud_count {
-                0 => FolderOriginKind::Local,
-                count if count < file_count => FolderOriginKind::Mixed,
-                _ => FolderOriginKind::Cloud,
+            let cloud = r.get::<_, i64>(8)? > 0;
+            let local = r.get::<_, i64>(9)? > 0;
+            let origin_kind = match (cloud, local) {
+                (true, true) => FolderOriginKind::Mixed,
+                (true, false) => FolderOriginKind::Cloud,
+                _ => FolderOriginKind::Local,
             };
-            Ok(FolderCardDto { id: r.get(0)?, source_id: r.get(1)?, rel_path: r.get(2)?, name: r.get(3)?,
-                recursive_model_count: r.get(4)?, recursive_file_count: file_count, nested_folder_count: r.get(6)?,
-                sample_titles, has_cloud_placeholder: cloud_count > 0, origin_kind,
+            let card = FolderCardDto { id: r.get(0)?, source_id: r.get(1)?, rel_path: r.get(2)?, name: r.get(3)?,
+                recursive_model_count: r.get(4)?, recursive_file_count: r.get(5)?, nested_folder_count: r.get(6)?,
+                sample_titles: json_array(r,7)?, has_cloud_placeholder: r.get::<_, i64>(12)? > 0, origin_kind,
                 hero_thumbnail: None, mosaic_thumbnails: Vec::new(), scrub_items: Vec::new(),
-                resin_model_count: 0, fdm_model_count: 0 })
-        })?.collect()
+                resin_model_count: r.get(10)?, fdm_model_count: r.get(11)? };
+            let hero = r.get::<_, Option<i64>>(13)?;
+            let mut seen: BTreeSet<_> = hero.into_iter().collect();
+            let mosaic: Vec<_> = json_array(r,14)?.into_iter().filter(|&id| seen.insert(id)).take(FOLDER_MOSAIC_LIMIT).collect();
+            let mut seen = BTreeSet::new();
+            let scrub: Vec<_> = json_array::<StoredScrubItem>(r,15)?.into_iter()
+                .filter(|item| seen.insert(item.model_id)).take(FOLDER_SCRUB_LIMIT).collect();
+            Ok((card,hero,mosaic,scrub))
+        })?.collect::<Result<Vec<_>, _>>()?;
+    let ids: BTreeSet<_> = rows
+        .iter()
+        .flat_map(|(_, hero, mosaic, scrub)| {
+            hero.iter()
+                .copied()
+                .chain(mosaic.iter().copied())
+                .chain(scrub.iter().map(|item| item.thumb_id))
+        })
+        .collect();
+    let mut thumbs = BTreeMap::new();
+    if !ids.is_empty() {
+        // One batch lookup, even when the number of IDs exceeds SQLite's variable limit.
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.id,t.origin,t.frame_count,t.width,t.height
+            FROM json_each(?1) j JOIN thumbnails t ON t.id=j.value",
+        )?;
+        let mut rows = stmt.query([serde_json::json!(ids).to_string()])?;
+        while let Some(row) = rows.next()? {
+            if let Some(thumb) = thumbnail(row, 0)? {
+                thumbs.insert(thumb.id, thumb);
+            }
+        }
+    }
+    Ok(rows
+        .into_iter()
+        .map(|(mut card, hero, mosaic, scrub)| {
+            card.hero_thumbnail = hero.and_then(|id| thumbs.get(&id).cloned());
+            card.mosaic_thumbnails = mosaic
+                .into_iter()
+                .filter_map(|id| thumbs.get(&id).cloned())
+                .collect();
+            card.scrub_items = scrub
+                .into_iter()
+                .filter_map(|item| {
+                    Some(FolderScrubItemDto {
+                        model_id: item.model_id,
+                        display_title: item.display_title,
+                        thumbnail: thumbs.get(&item.thumb_id)?.clone(),
+                    })
+                })
+                .collect();
+            card
+        })
+        .collect())
 }
 
 fn build_tree(

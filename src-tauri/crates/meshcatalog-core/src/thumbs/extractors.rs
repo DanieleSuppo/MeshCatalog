@@ -183,7 +183,7 @@ fn image_reader(bytes: &[u8], format: ImageFormat) -> ImageReader<Cursor<&[u8]>>
     reader
 }
 
-fn ignored_name(filename: &str) -> bool {
+pub(crate) fn ignored_name(filename: &str) -> bool {
     filename.split(|c: char| !c.is_alphanumeric()).any(|token| {
         [
             "logo",

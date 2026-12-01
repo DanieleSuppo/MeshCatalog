@@ -8,7 +8,7 @@ use serde_json::json;
 
 use crate::{
     archive::zip_reader::ZipEntry,
-    contracts::IndexerBatchUpdatedEvent,
+    contracts::{IndexerBatchUpdatedEvent, TagOverrideAction},
     error::IpcError,
     hasher::fingerprint,
     scanner::{
@@ -18,12 +18,18 @@ use crate::{
         walker::{InventoryEntry, WalkCoverage},
     },
     taxonomy::{
-        classify_model, dictionary, ClassificationInput, TaxonomyFile, TAXONOMY_RULES_VERSION,
+        classify_model, dictionary, ClassificationInput, Evidence, TaxonomyFile,
+        TAXONOMY_RULES_VERSION,
     },
 };
 
-use super::{assets::CatalogAsset, Database};
-use crate::thumbs::{extractors::Preview, CachedImage};
+use super::{
+    assets::CatalogAsset, Database, StoredScrubItem, FOLDER_MOSAIC_LIMIT, FOLDER_SCRUB_LIMIT,
+};
+use crate::thumbs::{
+    extractors::{ignored_name, Preview},
+    CachedImage,
+};
 
 pub(super) fn sync_taxonomy_tags(connection: &mut Connection) -> rusqlite::Result<()> {
     let tx = connection.transaction()?;
@@ -503,6 +509,7 @@ pub(crate) fn finish_scan(
         let mut new = BTreeMap::<String, Vec<i64>>::new();
         let mut active = BTreeSet::new();
         let mut resync = BTreeSet::new();
+        let mut acquired_fingerprints = BTreeSet::new();
         let mut prune_files = Vec::new();
         let mut obsolete = BTreeSet::new();
         let mut model_rows =
@@ -549,12 +556,21 @@ pub(crate) fn finish_scan(
             if live_models.contains(path) {
                 active.insert(id);
                 if !unobserved && analyzed && (stale.is_empty() || !coverage.incomplete) {
-                    let hash = fingerprint(&kind, hashes);
-                    tx.prepare_cached(
+                    // A resident subset cannot identify the contents of a mixed pack.
+                    let hash = if cloud {
+                        None
+                    } else {
+                        fingerprint(&kind, hashes)
+                    };
+                    let changed = tx.prepare_cached(
                         "UPDATE models SET fingerprint=?2 WHERE id=?1 AND fingerprint IS NOT ?2",
                     )?
                     .execute(params![id, hash])?;
-                    if !history.contains_key(path) && !cloud {
+                    if changed != 0 && hash.is_some() {
+                        export_fingerprint_overrides(&tx, id, None)?;
+                        acquired_fingerprints.insert(id);
+                    }
+                    if !history.contains_key(path) {
                         if let Some(hash) = hash {
                             new.entry(hash).or_default().push(id);
                         }
@@ -613,7 +629,16 @@ pub(crate) fn finish_scan(
                 obsolete.remove(original);
                 active.remove(destination);
                 active.insert(*original);
+                acquired_fingerprints.remove(destination);
+                acquired_fingerprints.insert(*original);
                 resync.insert(*original);
+            }
+        }
+        for id in acquired_fingerprints {
+            let restored = restore_fingerprint_overrides(&tx, id)?;
+            let cleared = has_manual_tech(&tx, id)? && clear_unknown_fallback(&tx, id)?;
+            if restored || cleared {
+                resync.insert(id);
             }
         }
         for id in obsolete {
@@ -724,6 +749,15 @@ fn reconcile_move(tx: &Transaction<'_>, original: i64, destination: i64) -> rusq
         }
         Ok(())
     })?;
+    // A user can edit the provisional destination between Pass 1 and Pass 2.
+    tx.prepare_cached(
+        "INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json)
+         SELECT ?1,tag_id,origin,confidence,is_excluded,evidence_json FROM model_tags
+         WHERE model_id=?2 AND origin='user_override'
+         ON CONFLICT(model_id,tag_id) DO UPDATE SET origin=excluded.origin,confidence=excluded.confidence,
+           is_excluded=excluded.is_excluded,evidence_json=excluded.evidence_json",
+    )?
+    .execute(params![original, destination])?;
     delete_model(tx, destination)?;
     update.execute(rusqlite::params_from_iter(values))?;
     Ok(())
@@ -930,6 +964,139 @@ fn active_tag_tokens(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<Optio
     Ok((!tokens.is_empty()).then(|| tokens.join(" ")))
 }
 
+impl Database {
+    pub fn override_model_tag(
+        &self,
+        model: i64,
+        facet: &str,
+        slug: &str,
+        action: TagOverrideAction,
+    ) -> Result<(), IpcError> {
+        // Seeding preserves retired rows and IDs, but only current rules allow new edits.
+        if !dictionary()
+            .vocabulary()
+            .any(|(key, rule)| key.as_str() == facet && rule.slug == slug)
+        {
+            return Err(IpcError::InvalidTag);
+        }
+        self.with_writer(|conn| {
+            let tx = conn.transaction()?;
+            let tag: i64 = tx
+                .query_row("SELECT id FROM tags WHERE facet=?1 AND slug=?2", params![facet, slug], |r| r.get(0))
+                .optional()?
+                .ok_or(IpcError::InvalidTag)?;
+            let (source, root): (i64, String) = tx
+                .query_row("SELECT s.id,s.root_uri FROM models m JOIN sources s ON s.id=m.source_id WHERE m.id=?1", [model], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?
+                .ok_or(IpcError::ModelNotFound)?;
+            let excluded = action == TagOverrideAction::Exclude;
+            write_model_override(&tx, model, tag, slug, excluded)?;
+            if !excluded && facet == "print_tech" && matches!(slug, "resin" | "fdm") {
+                clear_unknown_fallback(&tx, model)?;
+            }
+            export_fingerprint_overrides(&tx, model, Some(tag))?;
+            sync_model_fts(&tx, &root, model, false)?;
+            refresh_folders(&tx, source)?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+}
+
+fn write_model_override(
+    tx: &Transaction<'_>,
+    model: i64,
+    tag: i64,
+    slug: &str,
+    excluded: bool,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json)
+         VALUES(?1,?2,'user_override',1.0,?3,?4)
+         ON CONFLICT(model_id,tag_id) DO UPDATE SET origin='user_override',confidence=1.0,
+           is_excluded=excluded.is_excluded,evidence_json=excluded.evidence_json",
+    )?
+    .execute(params![
+        model,
+        tag,
+        excluded,
+        override_evidence(slug, excluded)
+    ])?;
+    Ok(())
+}
+
+fn override_evidence(slug: &str, excluded: bool) -> String {
+    json!(Evidence {
+        version: TAXONOMY_RULES_VERSION,
+        source: "user_override",
+        token: slug.to_owned(),
+        weight: 1.0,
+        motivation_it: if excluded {
+            "Escluso dall'utente".into()
+        } else {
+            "Aggiunto manualmente dall'utente".into()
+        },
+    })
+    .to_string()
+}
+
+fn clear_unknown_fallback(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<bool> {
+    let changed = tx
+        .prepare_cached(
+            "DELETE FROM model_tags WHERE model_id=?1 AND origin='auto' AND is_excluded=0
+         AND tag_id=(SELECT id FROM tags WHERE facet='print_tech' AND slug='unknown')",
+        )?
+        .execute([model])?;
+    Ok(changed != 0)
+}
+
+fn has_manual_tech(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<bool> {
+    tx.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id=mt.tag_id
+         WHERE mt.model_id=?1 AND mt.origin='user_override' AND mt.is_excluded=0
+           AND t.facet='print_tech' AND t.slug IN ('resin','fdm'))",
+    )?
+    .query_row([model], |r| r.get(0))
+}
+
+fn export_fingerprint_overrides(
+    tx: &Transaction<'_>,
+    model: i64,
+    tag: Option<i64>,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO fingerprint_overrides(fingerprint,tag_id,is_excluded,updated_at)
+         SELECT m.fingerprint,mt.tag_id,mt.is_excluded,?3 FROM models m JOIN model_tags mt ON mt.model_id=m.id
+         WHERE m.id=?1 AND m.fingerprint IS NOT NULL AND NOT m.has_cloud_placeholder
+           AND mt.origin='user_override'
+           AND (?2 IS NULL OR mt.tag_id=?2)
+         ON CONFLICT(fingerprint,tag_id) DO UPDATE SET is_excluded=excluded.is_excluded,updated_at=excluded.updated_at
+         WHERE excluded.updated_at >= fingerprint_overrides.updated_at",
+    )?
+    .execute(params![model, tag, unix_seconds(SystemTime::now())])?;
+    Ok(())
+}
+
+fn restore_fingerprint_overrides(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<bool> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT fo.tag_id,t.slug,fo.is_excluded FROM models m
+         JOIN fingerprint_overrides fo ON fo.fingerprint=m.fingerprint JOIN tags t ON t.id=fo.tag_id
+         WHERE m.id=?1 AND NOT m.has_cloud_placeholder AND NOT EXISTS (
+           SELECT 1 FROM model_tags mt WHERE mt.model_id=m.id AND mt.tag_id=fo.tag_id
+             AND (mt.origin='user_override' OR mt.is_excluded=1)
+         )",
+    )?;
+    let rows = stmt
+        .query_map([model], |r| {
+            Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (tag, slug, excluded) in &rows {
+        write_model_override(tx, model, *tag, slug, *excluded)?;
+    }
+    Ok(!rows.is_empty())
+}
+
 const TAXONOMY_BATCH_SIZE: i64 = 250;
 
 impl Database {
@@ -977,6 +1144,7 @@ pub(crate) fn apply_taxonomy_batch(
         }
         let (root, source_name) = source(&tx, source_id)?;
         for &id in &ids {
+            restore_fingerprint_overrides(&tx, id)?;
             apply_taxonomy(&tx, id, &root, &source_name)?;
         }
         let folders = refresh_folders(&tx, source_id)?;
@@ -1052,9 +1220,7 @@ fn apply_taxonomy(
         cloud_placeholder: placeholder,
         files: &files,
     });
-    let has_manual_tech = tx.prepare_cached("SELECT EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id=mt.tag_id
-        WHERE mt.model_id=?1 AND mt.origin='user_override' AND mt.is_excluded=0 AND t.facet='print_tech' AND t.slug IN ('resin','fdm'))")?
-        .query_row([id], |r| r.get::<_, bool>(0))?;
+    let has_manual_tech = has_manual_tech(tx, id)?;
     let mut desired = Vec::new();
     let mut tag_id = tx.prepare_cached("SELECT id FROM tags WHERE facet=?1 AND slug=?2")?;
     let mut upsert = tx.prepare_cached("INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json) VALUES(?1,?2,'auto',?3,0,?4)
@@ -1156,7 +1322,9 @@ struct DirectAggregate {
     files: i64,
     titles: DirectTitles,
     formats: BTreeMap<String, i64>,
-    cloud: i64,
+    storage: StorageCounts,
+    tech: [i64; 2],
+    previews: FolderPreviews,
 }
 
 #[derive(Default)]
@@ -1166,12 +1334,160 @@ struct Aggregate {
     folder_count: i64,
     titles: Vec<String>,
     formats: BTreeMap<String, i64>,
-    cloud: i64,
+    storage: StorageCounts,
+    tech: [i64; 2],
+    children: Vec<(String, i64, FolderPreviews)>,
+}
+
+#[derive(Default)]
+struct StorageCounts {
+    local: i64,
+    placeholders: i64,
+}
+
+impl StorageCounts {
+    fn merge(&mut self, other: Self) {
+        self.local += other.local;
+        self.placeholders += other.placeholders;
+    }
+}
+
+#[derive(Clone)]
+struct RankedSample {
+    rank: usize,
+    item: StoredScrubItem,
+}
+
+#[derive(Default)]
+struct FolderPreviews {
+    samples: Vec<RankedSample>,
+    // Unassociated files can supply a still Hero, but never a model scrub entry.
+    file_hero: Option<(usize, i64)>,
+}
+
+impl FolderPreviews {
+    fn fill_from_children(&mut self, children: &mut [(String, i64, Self)]) {
+        children.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+        self.file_hero = self
+            .file_hero
+            .into_iter()
+            .chain(children.iter().filter_map(|(_, _, child)| child.file_hero))
+            .min();
+        let promoted = if self.samples.is_empty() {
+            let best = children
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, _, child))| child.samples.first().map(|sample| (i, sample)))
+                .min_by_key(|(_, sample)| sample.rank);
+            if let Some((i, sample)) = best {
+                self.samples.push(sample.clone());
+                Some(i)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        for depth in 0..FOLDER_SCRUB_LIMIT {
+            let mut found = false;
+            for (i, (_, _, child)) in children.iter().enumerate() {
+                if self.samples.len() == FOLDER_SCRUB_LIMIT {
+                    return;
+                }
+                if let Some(sample) = child.samples.get(depth) {
+                    found = true;
+                    if depth != 0 || promoted != Some(i) {
+                        self.samples.push(sample.clone());
+                    }
+                }
+            }
+            if !found {
+                break;
+            }
+        }
+    }
+
+    fn hero_and_mosaic(&self) -> (Option<i64>, Vec<i64>) {
+        let mut seen = BTreeSet::new();
+        let mut thumbs = self
+            .samples
+            .iter()
+            .map(|sample| sample.item.thumb_id)
+            .filter(|&id| seen.insert(id));
+        let hero = thumbs.next().or(self.file_hero.map(|(_, id)| id));
+        (hero, thumbs.take(FOLDER_MOSAIC_LIMIT).collect())
+    }
+}
+
+fn load_folder_previews(
+    tx: &Transaction<'_>,
+    source: i64,
+    direct: &mut BTreeMap<i64, DirectAggregate>,
+) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare("WITH candidates AS (
+        SELECT m.folder_id, m.id AS model_id, m.display_title, t.id AS thumb_id, t.origin,
+            f.filename, f.triangle_count, f.bbox_x_mm, f.bbox_y_mm, f.bbox_z_mm, f.id AS file_id
+        FROM models m JOIN thumbnails t ON t.id=m.hero_thumb_id
+        LEFT JOIN files f ON f.model_id=m.id AND f.thumb_id=t.id
+        WHERE m.source_id=?1 AND m.folder_id IS NOT NULL AND t.frame_count IN (1,4)
+        UNION ALL
+        SELECT f.folder_id, NULL, f.filename, t.id, t.origin, f.filename,
+            f.triangle_count, f.bbox_x_mm, f.bbox_y_mm, f.bbox_z_mm, f.id
+        FROM files f JOIN thumbnails t ON t.id=f.thumb_id
+        WHERE f.source_id=?1 AND f.model_id IS NULL AND f.folder_id IS NOT NULL AND t.frame_count IN (1,4)
+    ) SELECT folder_id, model_id, display_title, thumb_id, origin, filename FROM candidates
+    ORDER BY CASE origin WHEN 'creator_image' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
+        CASE WHEN origin='wgpu_render' THEN coalesce(triangle_count>=2000,0) ELSE 0 END DESC,
+        CASE WHEN origin='wgpu_render' THEN 1.0*triangle_count*triangle_count*
+            coalesce(bbox_x_mm*bbox_x_mm + bbox_y_mm*bbox_y_mm + bbox_z_mm*bbox_z_mm,1) END DESC,
+        display_title COLLATE NOCASE, model_id, file_id")?;
+    let mut rows = stmt.query([source])?;
+    let mut rank = 0;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(4)?.as_str()? == "creator_image"
+            && row.get_ref(5)?.as_str_or_null()?.is_some_and(ignored_name)
+        {
+            continue;
+        }
+        let previews = &mut direct.entry(row.get(0)?).or_default().previews;
+        let thumb_id = row.get(3)?;
+        if let Some(model_id) = row.get(1)? {
+            if previews.samples.len() < FOLDER_SCRUB_LIMIT
+                && !previews
+                    .samples
+                    .iter()
+                    .any(|sample| sample.item.model_id == model_id)
+            {
+                previews.samples.push(RankedSample {
+                    rank,
+                    item: StoredScrubItem {
+                        model_id,
+                        display_title: row.get(2)?,
+                        thumb_id,
+                    },
+                });
+            }
+        } else if previews.file_hero.is_none() {
+            previews.file_hero = Some((rank, thumb_id));
+        }
+        rank += 1;
+    }
+    Ok(())
+}
+
+pub(crate) fn refresh_source_folders(db: &Database, source: i64) -> Result<Vec<i64>, IpcError> {
+    db.with_writer(|conn| {
+        let tx = conn.transaction()?;
+        let folders = refresh_folders(&tx, source)?;
+        tx.commit()?;
+        Ok(folders)
+    })
 }
 
 fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcError> {
-    let folders = tx.prepare("SELECT id, parent_id, is_visible FROM folders WHERE source_id=?1 ORDER BY rel_path COLLATE BINARY DESC")?
-        .query_map([source], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
+    // Canonical relative paths sort strictly after their ancestors.
+    let folders = tx.prepare("SELECT id, parent_id, is_visible, lower(name) FROM folders WHERE source_id=?1 ORDER BY rel_path COLLATE BINARY DESC")?
+        .query_map([source], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
     let mut direct = BTreeMap::<i64, DirectAggregate>::new();
     let mut stmt = tx.prepare("SELECT folder_id, display_title FROM models WHERE source_id=?1 AND folder_id IS NOT NULL ORDER BY folder_id, display_title COLLATE NOCASE, id")?;
     let mut rows = stmt.query([source])?;
@@ -1180,35 +1496,73 @@ fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcErr
         folder.models += 1;
         folder.titles.push(row.get(1)?);
     }
-    let mut stmt = tx.prepare("SELECT folder_id, ext, count(*), sum(storage_state='cloud_placeholder') FROM files WHERE source_id=?1 AND folder_id IS NOT NULL GROUP BY folder_id, ext")?;
+    let mut stmt = tx.prepare("SELECT f.folder_id, f.ext, count(*),
+        sum(f.storage_state='local_resident' OR (f.storage_state='zip_entry' AND p.storage_state IS 'local_resident')),
+        sum(f.storage_state='cloud_placeholder')
+        FROM files f LEFT JOIN files p ON p.id=f.parent_archive_id AND p.source_id=f.source_id
+        WHERE f.source_id=?1 AND f.folder_id IS NOT NULL GROUP BY f.folder_id, f.ext")?;
     let mut rows = stmt.query([source])?;
     while let Some(row) = rows.next()? {
         let folder = direct.entry(row.get(0)?).or_default();
         let count = row.get::<_, i64>(2)?;
+        let local: i64 = row.get(3)?;
         folder.files += count;
         folder.formats.insert(row.get(1)?, count);
-        folder.cloud += row.get::<_, i64>(3)?;
+        folder.storage.local += local;
+        folder.storage.placeholders += row.get::<_, i64>(4)?;
     }
+    let mut stmt = tx.prepare(
+        "SELECT m.folder_id, t.slug='fdm', count(*)
+        FROM models m JOIN model_tags mt ON mt.model_id=m.id JOIN tags t ON t.id=mt.tag_id
+        WHERE m.source_id=?1 AND m.folder_id IS NOT NULL AND mt.is_excluded=0
+            AND t.facet='print_tech' AND t.slug IN ('resin','fdm')
+        GROUP BY m.folder_id,t.slug",
+    )?;
+    let mut rows = stmt.query([source])?;
+    while let Some(row) = rows.next()? {
+        let index = usize::from(row.get::<_, bool>(1)?);
+        direct.entry(row.get(0)?).or_default().tech[index] = row.get(2)?;
+    }
+    load_folder_previews(tx, source, &mut direct)?;
     let mut recursive = BTreeMap::<i64, Aggregate>::new();
     let mut update = tx.prepare("UPDATE folders SET model_count=?2,file_count=?3,recursive_model_count=?4,
-        recursive_file_count=?5,nested_folder_count=?6,sample_titles_json=?7,summary_json=?8 WHERE id=?1
-        AND (model_count,file_count,recursive_model_count,recursive_file_count,nested_folder_count,sample_titles_json,summary_json)
-        IS NOT (?2,?3,?4,?5,?6,?7,?8)")?;
-    for &(id, parent, visible) in &folders {
-        let here = direct.remove(&id).unwrap_or_default();
+        recursive_file_count=?5,nested_folder_count=?6,sample_titles_json=?7,summary_json=?8,
+        hero_thumb_id=?9,preview_json=?10,scrub_json=?11 WHERE id=?1
+        AND (model_count,file_count,recursive_model_count,recursive_file_count,nested_folder_count,sample_titles_json,summary_json,
+            hero_thumb_id,preview_json,scrub_json) IS NOT (?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?;
+    let mut ids = Vec::with_capacity(folders.len());
+    for (id, parent, visible, name) in folders {
+        let mut here = direct.remove(&id).unwrap_or_default();
         let mut tree = recursive.remove(&id).unwrap_or_default();
         let (model_count, file_count) = (here.models, here.files);
         let here_titles = here.titles.into_vec();
         let sample_titles = merge_sample_titles(&here_titles, &tree.titles);
         tree.models += here.models;
         tree.files += here.files;
-        tree.cloud += here.cloud;
+        tree.storage.merge(here.storage);
+        for (total, count) in tree.tech.iter_mut().zip(here.tech) {
+            *total += count;
+        }
         for (ext, count) in here.formats {
             *tree.formats.entry(ext).or_default() += count;
         }
         tree.titles = sample_titles;
         let mut summary = json!(tree.formats);
-        summary["cloud"] = json!(tree.cloud);
+        // Non-resident files include both Dropbox API rows and Win32 placeholders.
+        summary["cloud"] = json!(tree.files - tree.storage.local);
+        summary["local"] = json!(tree.storage.local);
+        summary["placeholders"] = json!(tree.storage.placeholders);
+        summary["resin"] = json!(tree.tech[0]);
+        summary["fdm"] = json!(tree.tech[1]);
+        here.previews
+            .fill_from_children(&mut std::mem::take(&mut tree.children));
+        let (hero, mosaic) = here.previews.hero_and_mosaic();
+        let scrub: Vec<_> = here
+            .previews
+            .samples
+            .iter()
+            .map(|sample| &sample.item)
+            .collect();
         update.execute(params![
             id,
             model_count,
@@ -1217,14 +1571,22 @@ fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcErr
             tree.files,
             tree.folder_count,
             json!(tree.titles).to_string(),
-            summary.to_string()
+            summary.to_string(),
+            hero,
+            json!(mosaic).to_string(),
+            json!(scrub).to_string(),
         ])?;
+        ids.push(id);
         if let Some(parent) = parent {
             tree.folder_count += i64::from(visible);
-            recursive.entry(parent).or_default().merge(tree);
+            let parent = recursive.entry(parent).or_default();
+            parent.merge(tree);
+            if visible {
+                parent.children.push((name, id, here.previews));
+            }
         }
     }
-    Ok(folders.into_iter().map(|(id, _, _)| id).collect())
+    Ok(ids)
 }
 
 impl Aggregate {
@@ -1232,7 +1594,10 @@ impl Aggregate {
         self.models += other.models;
         self.files += other.files;
         self.folder_count += other.folder_count;
-        self.cloud += other.cloud;
+        self.storage.merge(other.storage);
+        for (total, count) in self.tech.iter_mut().zip(other.tech) {
+            *total += count;
+        }
         self.titles = merge_sample_titles(
             &[],
             &[self.titles.as_slice(), other.titles.as_slice()].concat(),

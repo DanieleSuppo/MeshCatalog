@@ -284,6 +284,7 @@ fn run_geometry<S: PipelineSink>(
     let mut processed = 0;
     let mut changed = BTreeSet::new();
     let mut unreported = 0;
+    let mut geometry_written = false;
     let mut saved = Instant::now();
     let mut process = |asset: CatalogAsset| -> Result<bool, IpcError> {
         let progress = |processed| IndexerProgressEvent {
@@ -308,6 +309,7 @@ fn run_geometry<S: PipelineSink>(
         };
         let mut visible = asset.has_thumbnail;
         if let Some((new_thumb, issue)) = saved_geometry {
+            geometry_written = true;
             visible |= new_thumb;
             if let Some(issue) = issue {
                 inventory.report_error(root, &asset.local_path, issue, outcome);
@@ -353,6 +355,9 @@ fn run_geometry<S: PipelineSink>(
             updated_model_ids: changed.into_iter().collect(),
             updated_folder_ids: Vec::new(),
         });
+    }
+    if geometry_written {
+        inventory.refresh_smart_folders()?;
     }
     Ok(())
 }

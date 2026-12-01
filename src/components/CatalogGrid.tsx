@@ -36,7 +36,7 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
   const itemHeader = folderRows ? folderRows + 1 : 0;
   const firstItemRow = itemHeader + 1;
   const rowCount = itemHeader + (count ? 1 + Math.ceil(count / columns) : 0);
-  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 220 : 260;
+  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 284 : 260;
   const rows = useVirtualizer({ count: rowCount, getScrollElement: () => viewport.current, estimateSize: rowHeight, overscan: 2 });
   // Reset scroll only when the navigation or search criteria change.
   // Refresh (revision/firstPage) and pagination (offset pages) must keep the position.

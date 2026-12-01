@@ -139,22 +139,23 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .card-line strong, .card-title { font-size: 1rem; font-weight: 600; letter-spacing: -.012em; }
 .card-counts, .card-path, .kind-label, .card-foot { color: var(--muted); font-size: .75rem; }
 .card-counts { margin-top: 4px; }
-.folder-bento { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; width: 100%; }
+.folder-bento { position: relative; display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; width: 100%; block-size: 8rem; min-block-size: 0; margin-block: 8px; }
 .folder-bento:has(.folder-mosaic > *) { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); }
-.folder-bento:has(.folder-hero) { block-size: 8rem; margin-block: 8px; }
 .folder-hero, .folder-mosaic > *, .folder-scrub-preview { min-width: 0; min-height: 0; display: grid; place-items: center; container-type: size; overflow: hidden; border-radius: 4px; background: var(--studio-background); }
 .folder-mosaic { min-height: 0; display: grid; grid-auto-rows: minmax(0, 1fr); gap: 4px; }
 .folder-mosaic:empty { display: none; }
-.folder-bento img { display: block; width: 100%; height: 100%; object-fit: contain; }
-.folder-bento .thumbnail { width: min(100cqw, 100cqh); margin: 0; }
 .folder-scrub-preview { position: absolute; inset: 0; pointer-events: none; }
-.folder-scrub-title { position: absolute; inset: auto 5px 9px; padding: 2px 6px; border: 1px solid var(--control-edge); border-radius: 4px; background: var(--studio-background); color: var(--studio-text); font-size: .75rem; }
+.folder-key-hint { display: none; }
+.folder-card:focus-visible .folder-key-hint:not([hidden]) { display: block; }
+.folder-key-hint, .folder-scrub-title { position: absolute; inset: auto 5px 9px; padding: 2px 6px; border: 1px solid var(--control-edge); border-radius: 4px; background: var(--studio-background); color: var(--studio-text); font-size: .75rem; }
 .folder-scrub-meter { position: absolute; inset: auto 5px 4px; display: block; width: calc(100% - 10px); height: 3px; }
-.folder-badges { margin-block-start: 6px; }
+.folder-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.folder-summary { display: flex; flex: 1 0 auto; min-width: 0; flex-direction: column; }
+.folder-badges { margin-block: 5px; font-variant-numeric: tabular-nums; }
 .folder-badge { padding: 1px 5px; background: var(--badge-format-background); color: var(--badge-format-text); }
 .folder-badge:is([data-origin='cloud'], [data-origin='mixed']) { background: var(--badge-cloud-background); color: var(--badge-cloud-text); }
 .folder-badge[data-tech] { background: var(--active); color: var(--accent); }
-.sample-titles { display: grid; align-content: start; gap: 2px; margin: 10px 0; padding-top: 8px; border-top: 1px solid var(--studio-border); color: var(--muted); font-size: .8125rem; }
+.sample-titles { display: grid; align-content: center; gap: 2px; min-height: 0; padding: 8px; border-radius: 4px; background: var(--studio-background); color: var(--muted); font-size: .8125rem; }
 .card-foot { justify-content: space-between; flex-wrap: wrap; row-gap: 2px; margin-top: auto; }
 .format-badge, .cloud-badge { display: inline-block; width: fit-content; border-radius: 3px; line-height: 1.4; }
 .format-badge { padding: 3px 7px; font-size: .75rem; font-weight: 650; letter-spacing: .035em; color: var(--badge-format-text); background: var(--badge-format-background); }
@@ -162,6 +163,8 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .card-title { margin-top: 13px; }
 .thumbnail { position: relative; display: block; aspect-ratio: 1; width: min(100%, 152px); margin: 0 auto 8px; overflow: hidden; border-radius: 4px; background: var(--studio-background) center / contain no-repeat; }
 .thumbnail[data-frames='4'] { background-size: 400% 100%; background-position-x: calc(var(--scrub-frame, 0) * 33.333333%); }
+.folder-bento .thumbnail { width: 100%; height: 100%; margin: 0; }
+.folder-bento .thumbnail[data-frames='4'] { width: min(100cqw, 100cqh); height: auto; background-position: 0% 0%; }
 .scrub-dots { position: absolute; inset: auto 0 5px; display: flex; justify-content: center; gap: 4px; pointer-events: none; }
 .scrub-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); }
 .scrub-dots::after { content: ''; position: absolute; left: calc(50% - 16px + var(--scrub-frame, 0) * 9px); width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }

@@ -57,6 +57,7 @@ pub fn run() {
             commands::get_folder_tree,
             commands::search_catalog,
             commands::list_taxonomy_tags,
+            commands::override_model_tag,
             commands::get_model_detail,
             commands::validate_viewer_cache,
             commands::load_mesh_bytes_for_viewer,
