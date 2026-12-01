@@ -2,7 +2,11 @@
 
 mod graphics;
 use graphics::FlowControl;
-pub use graphics::{run_graphics_scan, run_pending_passes, GraphicsPasses, PauseGate};
+pub use graphics::{
+    run_graphics_scan, run_pending_passes, run_pending_taxonomy, GraphicsPasses, PauseGate,
+    TAXONOMY_LABEL,
+};
+use graphics::{run_taxonomy, TWO_PASS_TAXONOMY_LABEL};
 
 use std::{collections::BTreeSet, fs, io::Seek, path::Path, thread};
 
@@ -17,8 +21,9 @@ use crate::{
     },
     db::{
         writer::{
-            cached_analysis, finish_scan, legacy_root_children, scan_history, write_analysis,
-            write_groups, write_inventory_batch, write_previews, FileAnalysis, ModelHistory,
+            cached_analysis, finish_scan, legacy_root_children, refresh_source_folders,
+            scan_history, write_analysis, write_groups, write_inventory_batch, write_previews,
+            FileAnalysis, ModelHistory,
         },
         Database,
     },
@@ -465,6 +470,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
                     history,
                     coverage,
                 )?);
+                self.taxonomy(control)?;
             }
         }
         Ok(outcome)
@@ -488,6 +494,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
         let total = assets.len() as u64;
         let mut assets = assets.into_iter().enumerate().peekable();
         let mut batch = Vec::with_capacity(25);
+        let mut previews_written = false;
         while assets.peek().is_some() && control.wait() {
             let guard = self.db.lock_thumbnail_writes()?;
             let started = std::time::Instant::now();
@@ -515,11 +522,37 @@ impl<S: PipelineSink> Inventory<'_, S> {
             }
             if !batch.is_empty() {
                 let event = write_previews(self.db, self.source_id, &batch)?;
+                previews_written = true;
                 batch.clear();
                 drop(guard);
                 self.sink.batch_updated(event);
             }
         }
+        if previews_written {
+            self.refresh_smart_folders()?;
+        }
+        // Preview extraction can add the first plate metadata for a resident 3MF.
+        self.taxonomy(control)
+    }
+
+    fn refresh_smart_folders(&mut self) -> Result<(), IpcError> {
+        // Fold the source once after the pass's batches, not once per asset or per card.
+        let folders = refresh_source_folders(self.db, self.source_id)?;
+        self.sink.batch_updated(IndexerBatchUpdatedEvent {
+            source_id: self.source_id,
+            updated_model_ids: Vec::new(),
+            updated_folder_ids: folders,
+        });
+        Ok(())
+    }
+
+    fn taxonomy(&mut self, control: FlowControl<'_>) -> Result<(), IpcError> {
+        let label = if self.graphics_scan {
+            TAXONOMY_LABEL
+        } else {
+            TWO_PASS_TAXONOMY_LABEL
+        };
+        run_taxonomy(self.db, self.source_id, control, label, self.sink)?;
         Ok(())
     }
 

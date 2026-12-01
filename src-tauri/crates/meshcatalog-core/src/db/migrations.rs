@@ -8,6 +8,8 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/003_folder_visibility.sql"),
     include_str!("../../migrations/004_m2_thumbnails_and_geometry.sql"),
     include_str!("../../migrations/005_m2_zup_and_sliced_3mf.sql"),
+    include_str!("../../migrations/006_m3_taxonomy_and_smart_folders.sql"),
+    include_str!("../../migrations/007_unresolved_model_overrides.sql"),
 ];
 
 pub(super) fn run(connection: &mut Connection) -> Result<(), IpcError> {

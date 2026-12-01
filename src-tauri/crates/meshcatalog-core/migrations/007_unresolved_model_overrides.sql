@@ -1,0 +1,1 @@
+-- Reserved version 7 slot; leave any legacy table and rows untouched.

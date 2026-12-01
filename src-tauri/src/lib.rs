@@ -33,10 +33,15 @@ pub fn run() {
                 Arc::new(WgpuThumbnailRenderer::default()),
             );
             let handle = app.handle().clone();
-            scans.resume_pending_at_startup(move |event| {
-                commands::emit_scan_event(&handle, event)
-            })?;
+            let startup_scans = scans.clone();
             app.manage(AppState { db, scans });
+            tauri::async_runtime::spawn_blocking(move || {
+                if let Err(error) = startup_scans.resume_pending_at_startup(move |event| {
+                    commands::emit_scan_event(&handle, event)
+                }) {
+                    eprintln!("Impossibile riprendere l'indicizzazione all'avvio: {error}");
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -51,6 +56,8 @@ pub fn run() {
             commands::get_scan_status,
             commands::get_folder_tree,
             commands::search_catalog,
+            commands::list_taxonomy_tags,
+            commands::override_model_tag,
             commands::get_model_detail,
             commands::validate_viewer_cache,
             commands::load_mesh_bytes_for_viewer,

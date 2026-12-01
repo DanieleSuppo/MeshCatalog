@@ -6,6 +6,7 @@ export function userMessage(error: unknown): string {
     const messages: Partial<Record<IpcError['code'], string>> = {
       SOURCE_OVERLAP: 'Cartella già registrata o sovrapposta a una sorgente esistente.',
       INVALID_PATH: 'Percorso non valido o non leggibile.',
+      INVALID_TAG: 'Tag non valido. Seleziona un valore del catalogo.',
       SOURCE_NOT_FOUND: 'Sorgente non trovata.',
       SOURCE_UNAVAILABLE: 'Sorgente non disponibile: controlla il disco o il percorso.',
       SCAN_ALREADY_RUNNING: 'Scansione già in corso per questa sorgente.',

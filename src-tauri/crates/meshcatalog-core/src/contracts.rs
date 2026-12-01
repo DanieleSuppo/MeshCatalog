@@ -79,6 +79,84 @@ pub struct FolderTreeNode {
     pub children: Vec<FolderTreeNode>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FacetKey {
+    PrintTech,
+    Category,
+    Theme,
+    SupportState,
+    Scale,
+    Creator,
+}
+
+impl FacetKey {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PrintTech => "print_tech",
+            Self::Category => "category",
+            Self::Theme => "theme",
+            Self::SupportState => "support_state",
+            Self::Scale => "scale",
+            Self::Creator => "creator",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagOrigin {
+    Auto,
+    UserOverride,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderOriginKind {
+    #[default]
+    Local,
+    Cloud,
+    Mixed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TagOverrideAction {
+    Add,
+    Exclude,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaxonomyTagDto {
+    pub id: i64,
+    pub facet: FacetKey,
+    pub slug: String,
+    pub label_it: String,
+    pub label_en: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelTagDto {
+    pub facet: FacetKey,
+    pub slug: String,
+    pub label_it: String,
+    pub label_en: String,
+    pub origin: TagOrigin,
+    /// Automatic tags: 0.55–1.0; user overrides: 1.0.
+    pub confidence: f64,
+    pub motivation_it: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderScrubItemDto {
+    pub model_id: i64,
+    pub display_title: String,
+    pub thumbnail: ThumbnailDto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FolderCardDto {
@@ -91,6 +169,17 @@ pub struct FolderCardDto {
     pub nested_folder_count: i64,
     pub sample_titles: Vec<String>,
     pub has_cloud_placeholder: bool,
+    pub hero_thumbnail: Option<ThumbnailDto>,
+    #[serde(default)]
+    pub mosaic_thumbnails: Vec<ThumbnailDto>,
+    #[serde(default)]
+    pub scrub_items: Vec<FolderScrubItemDto>,
+    #[serde(default)]
+    pub resin_model_count: i64,
+    #[serde(default)]
+    pub fdm_model_count: i64,
+    #[serde(default)]
+    pub origin_kind: FolderOriginKind,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,6 +229,8 @@ pub struct ModelCardDto {
     pub total_bytes: i64,
     pub updated_at: i64,
     pub hero_thumbnail: Option<ThumbnailDto>,
+    #[serde(default)]
+    pub tags: Vec<ModelTagDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +313,8 @@ pub struct ModelDetailDto {
     pub updated_at: i64,
     pub hero_thumbnail: Option<ThumbnailDto>,
     pub files: Vec<FileCardDto>,
+    #[serde(default)]
+    pub tags: Vec<ModelTagDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

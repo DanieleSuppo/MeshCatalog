@@ -9,7 +9,7 @@ import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
 import { isEmbeddedPreview, isImage, isMesh, isOnlineOnly } from './components/ViewerAsset';
 import { TopCommandBar } from './components/TopCommandBar';
-import type { FileCardDto, FolderTreeNode, IndexerProgressEvent, ModelCardDto, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
+import type { FacetKey, FileCardDto, FolderTreeNode, IndexerProgressEvent, ModelCardDto, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
 
 function pathTo(nodes: FolderTreeNode[], id: number | null): FolderTreeNode[] {
   if (id === null) return [];
@@ -127,6 +127,10 @@ export function App() {
     setRevision(v => v + 1);
     select(s => s && (!changedModels || (s.modelId !== null && changedModels.has(s.modelId))) ? { ...s, revision: s.revision + 1 } : s);
   }, []);
+  const overrideTag: typeof ipc.override_model_tag = async (id, facet, slug, action) => {
+    await ipc.override_model_tag(id, facet, slug, action);
+    refresh(new Set([id]));
+  };
   const indexer = useIndexer(refresh);
   const [activeSourceFilter, setFilter] = useState<SourceFilter>('all');
   const [activeSourceId, setSource] = useState<number | null>(null);
@@ -134,12 +138,25 @@ export function App() {
   const [viewMode, setView] = useState<ViewMode>('models');
   const [searchText, setSearchText] = useState('');
   const [text, setText] = useState('');
+  const [activeFacets, setFacets] = useState<Partial<Record<FacetKey, string[]>>>({});
+  const hasActiveFacets = Object.keys(activeFacets).length > 0;
+  const isFiltered = !!text || hasActiveFacets;
+  const toggleFacet = (facet: FacetKey, slug: string) => setFacets(current => {
+    const values = current[facet] ?? [];
+    const next = { ...current };
+    if (!values.includes(slug)) next[facet] = [...values, slug];
+    else if (values.length > 1) next[facet] = values.filter(value => value !== slug);
+    else delete next[facet];
+    return next;
+  });
+  const clearFacets = () => setFacets({});
   const [navOpen, setNavOpen] = useState(false);
   const [busy, setBusy] = useState<number | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const sources = useCatalogRead(ipc.list_sources, revision);
+  const taxonomy = useCatalogRead(ipc.list_taxonomy_tags, 0);
   const loadTree = useCallback(() => ipc.get_folder_tree(activeSourceFilter), [activeSourceFilter]);
   const tree = useCatalogRead(loadTree, revision);
   const trail = useMemo(() => pathTo(tree.value ?? [], activeFolderId), [tree.value, activeFolderId]);
@@ -164,7 +181,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [searchText]);
   const query: SearchQuery = useMemo(() => ({ text, viewMode, sourceFilter: activeSourceFilter, sourceId: activeSourceId,
-    folderId: activeFolderId, offset: 0, limit: 96, facets: {} }), [text, viewMode, activeSourceFilter, activeSourceId, activeFolderId]);
+    folderId: activeFolderId, offset: 0, limit: 96, facets: activeFacets }), [text, viewMode, activeSourceFilter, activeSourceId, activeFolderId, activeFacets]);
   const load = useCallback(() => ipc.search_catalog(query), [query]);
   const catalog = useCatalogRead(load, revision);
   const page = catalog.value;
@@ -199,22 +216,27 @@ export function App() {
     <SourceSidebar sources={sources.value ?? []} tree={tree.value ?? []} activeFolderId={activeFolderId} activeSourceId={activeSourceId} activePath={trail}
       filter={activeSourceFilter} onFilter={changeFilter} onNavigate={navigate} actionError={actionError || sources.error || tree.error || null}
       busySourceId={busy ?? (indexer.status?.activeSourceId ?? null)} onAddFolder={addFolder} onRemoveSource={removeSource} onScanSource={indexer.scan}
+      taxonomyTags={taxonomy.value} facetCounts={page?.facetCounts} activeFacets={activeFacets} onToggleFacet={toggleFacet} onClearFacets={clearFacets}
+      taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry}
       loading={!sources.value && !sources.error} onRetry={sources.error || tree.error ? () => refresh() : undefined} />
     <main className="catalog-main">
       <div className="catalog-heading">
         <nav className="breadcrumbs" aria-label="Percorso del catalogo"><button onClick={() => changeFilter(activeSourceFilter)}>Catalogo</button>{trail.slice(0, -1).map(n => <span key={n.id}><Icon name="arrow" /><button onClick={() => navigate(n.sourceId, n.id)}>{n.name}</button></span>)}</nav>
         <h1 ref={heading} tabIndex={-1}>{scope}</h1>
-        <p role="status">{page ? `${modelCountLabel(page.totalModels)} · ${formatNumber(page.totalFiles)} file${text ? ' nella ricerca' : ''}` : catalog.error ? 'Conteggi non disponibili' : 'Lettura del catalogo…'}</p>
+        <p role="status">{page ? `${modelCountLabel(page.totalModels)} · ${formatNumber(page.totalFiles)} file${hasActiveFacets ? ' con i filtri attivi' : text ? ' nella ricerca' : ''}` : catalog.error ? 'Conteggi non disponibili' : 'Lettura del catalogo…'}</p>
       </div>
       {catalog.error && <div className="notice" role="alert">{catalog.error} <button onClick={catalog.retry}>Riprova</button></div>}
       {hasContent ? <CatalogGrid query={query} firstPage={page} revision={revision} selectedItemId={selection?.itemId ?? null} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect} />
-        : page && !catalog.error ? <EmptyCatalog title={text ? 'Nessun risultato' : firstRun ? 'Il catalogo è vuoto' : 'Nessun elemento indicizzato'}>
-          <p>{text ? 'Prova un altro titolo, percorso o formato.' : firstRun ? 'Aggiungi la prima cartella dei modelli. I file originali restano sul disco, in sola lettura.' : 'Avvia una scansione o scegli un’altra cartella.'}</p>
-          {text ? <button onClick={() => setSearchText('')}>Cancella ricerca</button> : firstRun ? <button onClick={addFolder}>Aggiungi cartella</button> : null}
+        : page && !catalog.error ? <EmptyCatalog title={isFiltered ? 'Nessun risultato' : firstRun ? 'Il catalogo è vuoto' : 'Nessun elemento indicizzato'}>
+          <p>{hasActiveFacets ? 'Prova a rimuovere un filtro per ampliare i risultati.' : text ? 'Prova un altro titolo, percorso o formato.' : firstRun ? 'Aggiungi la prima cartella dei modelli. I file originali restano sul disco, in sola lettura.' : 'Avvia una scansione o scegli un’altra cartella.'}</p>
+          {isFiltered ? <button onClick={() => { setSearchText(''); setText(''); clearFacets(); heading.current?.focus(); }}>
+            {text && hasActiveFacets ? 'Cancella ricerca e filtri' : text ? 'Cancella ricerca' : 'Azzera filtri'}
+          </button> : firstRun ? <button onClick={addFolder}>Aggiungi cartella</button> : null}
         </EmptyCatalog> : null}
     </main>
     <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
       detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}
+      taxonomyTags={taxonomy.value} taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry} onOverrideTag={overrideTag}
       onClose={closeInspector} quickLook={quickLook} onQuickLook={() => setQuickLook(true)} />
     {quickLook && selectedItem && <QuickLookModal title={detail.value?.displayTitle ?? modelCard?.displayTitle ?? itemFile?.filename ?? 'QuickLook'}
       file={selectedFile} pieces={pieces} preview={detail.value?.heroThumbnail ?? modelCard?.heroThumbnail} error={detail.error}

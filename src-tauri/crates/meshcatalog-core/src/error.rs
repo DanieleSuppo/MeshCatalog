@@ -18,6 +18,7 @@ pub enum IpcErrorCode {
     ConfirmationRequired,
     MeshTooLargeBlocked,
     CorruptMeshOrAsset,
+    InvalidTag,
 }
 
 #[derive(Debug, Error)]
@@ -56,6 +57,8 @@ pub enum IpcError {
     MeshTooLargeBlocked,
     #[error("Il file è cambiato, è corrotto o non può essere letto.")]
     CorruptMeshOrAsset,
+    #[error("Tag non valido. Seleziona un valore del catalogo.")]
+    InvalidTag,
 }
 
 impl IpcError {
@@ -78,6 +81,7 @@ impl IpcError {
             Self::ConfirmationRequired(_) => IpcErrorCode::ConfirmationRequired,
             Self::MeshTooLargeBlocked => IpcErrorCode::MeshTooLargeBlocked,
             Self::CorruptMeshOrAsset => IpcErrorCode::CorruptMeshOrAsset,
+            Self::InvalidTag => IpcErrorCode::InvalidTag,
         }
     }
 }

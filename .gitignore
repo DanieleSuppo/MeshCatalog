@@ -34,8 +34,7 @@ thumbnails/
 .agents/ctx.cache.md
 
 # Secrets & Environment
-.env
-.env.*
+.env*
 !.env.example
 *.p12
 *.pfx

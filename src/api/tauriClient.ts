@@ -10,6 +10,8 @@ import type {
   SearchResultPage,
   SourceDto,
   SourceFilter,
+  TagOverrideAction,
+  TaxonomyTagDto,
   ViewerMeshData,
 } from '../types/catalog';
 
@@ -27,6 +29,9 @@ export const get_folder_tree = (sourceFilter: SourceFilter) =>
   invoke<FolderTreeNode[]>('get_folder_tree', { sourceFilter });
 export const search_catalog = (query: SearchQuery) => invoke<SearchResultPage>('search_catalog', { query });
 export const get_model_detail = (modelId: number) => invoke<ModelDetailDto>('get_model_detail', { modelId });
+export const list_taxonomy_tags = () => invoke<TaxonomyTagDto[]>('list_taxonomy_tags');
+export const override_model_tag = (modelId: number, facet: string, slug: string, action: TagOverrideAction) =>
+  invoke<void>('override_model_tag', { modelId, facet, slug, action });
 
 export const pause_index_scan = (sourceId?: number) =>
   invoke<void>('pause_index_scan', sourceId === undefined ? undefined : { sourceId });

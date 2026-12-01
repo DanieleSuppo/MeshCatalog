@@ -6,4 +6,5 @@ pub mod hasher;
 pub mod mesh;
 pub mod pipeline;
 pub mod scanner;
+pub mod taxonomy;
 pub mod thumbs;

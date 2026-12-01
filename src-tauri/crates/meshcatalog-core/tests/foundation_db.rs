@@ -3,6 +3,15 @@ mod common;
 use meshcatalog_core::db::Database;
 use rusqlite::{params, Connection, ErrorCode};
 
+fn assert_no_unresolved_table(conn: &Connection) -> rusqlite::Result<()> {
+    assert!(!conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='unresolved_model_overrides')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?);
+    Ok(())
+}
+
 #[test]
 fn initial_schema_enforces_constraints_and_supports_accent_insensitive_search() {
     let db = Connection::open_in_memory().unwrap();
@@ -62,9 +71,10 @@ fn database_reopens_without_losing_data_and_readers_cannot_write() {
     let db = Database::open(&path).unwrap();
     db.with_writer(|writer| {
         assert_eq!(writer.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
-        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 5)] {
+        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 7)] {
             assert_eq!(writer.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?, value);
         }
+        assert_no_unresolved_table(writer)?;
         let tx = writer.transaction()?;
         tx.execute("INSERT INTO sources (kind, name, root_uri, created_at) VALUES ('local_dir', 'Test', ?1, 1)", params!["local://D:/Test"])?;
         // A reader must not wait on the writer lock or observe uncommitted rows.
@@ -341,6 +351,303 @@ fn upgrades_real_v4_and_resumes_geometry_without_replacing_embedded_thumbnails()
             AND f.thumb_id IS NULL AND m.hero_thumb_id IS NULL", [], |r|r.get::<_, i64>(0))?, 1);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn upgrades_v6_without_rewriting_live_or_fingerprint_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let v6 = Connection::open(&path).unwrap();
+    for migration in [
+        include_str!("../migrations/001_initial_schema.sql"),
+        include_str!("../migrations/002_allow_unassociated_images.sql"),
+        include_str!("../migrations/003_folder_visibility.sql"),
+        include_str!("../migrations/004_m2_thumbnails_and_geometry.sql"),
+        include_str!("../migrations/005_m2_zup_and_sliced_3mf.sql"),
+        include_str!("../migrations/006_m3_taxonomy_and_smart_folders.sql"),
+    ] {
+        v6.execute_batch(migration).unwrap();
+    }
+    v6.execute_batch("PRAGMA user_version=6;
+        INSERT INTO sources(id,kind,name,root_uri,created_at) VALUES (3,'local_dir','Test','local://test',0);
+        INSERT INTO models(id,source_id,container_kind,canonical_uri,display_title,raw_name,has_cloud_placeholder,updated_at)
+            VALUES (11,3,'folder_pack','local://test/pack','Archive','pack',1,0);
+        INSERT INTO tags(id,facet,slug,label_it,label_en) VALUES (42,'theme','fantasy','Fantasy','Fantasy');
+        INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json)
+            VALUES (11,42,'user_override',1,1,'{}');
+        INSERT INTO fingerprint_overrides(fingerprint,tag_id,is_excluded,updated_at) VALUES ('old-full-fingerprint',42,0,123);")
+        .unwrap();
+    drop(v6);
+    let db = Database::open(&path).unwrap();
+    db.with_reader(|c| {
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 7);
+        assert_no_unresolved_table(c)?;
+        for (sql, expected) in [
+            ("SELECT count(*) FROM model_tags WHERE model_id=11 AND tag_id=42 AND origin='user_override' AND is_excluded=1 AND evidence_json='{}'", 1),
+            ("SELECT count(*) FROM fingerprint_overrides WHERE fingerprint='old-full-fingerprint' AND tag_id=42 AND NOT is_excluded AND updated_at=123", 1),
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, expected, "{sql}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn upgrades_v5_without_changing_catalog_ids_or_fts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let v5 = Connection::open(&path).unwrap();
+    for migration in [
+        include_str!("../migrations/001_initial_schema.sql"),
+        include_str!("../migrations/002_allow_unassociated_images.sql"),
+        include_str!("../migrations/003_folder_visibility.sql"),
+        include_str!("../migrations/004_m2_thumbnails_and_geometry.sql"),
+        include_str!("../migrations/005_m2_zup_and_sliced_3mf.sql"),
+    ] {
+        v5.execute_batch(migration).unwrap();
+    }
+    v5.execute_batch("PRAGMA user_version=5;
+        INSERT INTO sources (id,kind,name,root_uri,created_at) VALUES (3,'local_dir','Test','local://test',0);
+        INSERT INTO thumbnails VALUES (42,'lys:key','thumb.webp','lys_preview',1,256,256,0);
+        INSERT INTO folders (id,source_id,rel_path,name,hero_thumb_id) VALUES (7,3,'','Test',42);
+        INSERT INTO models (id,source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,fingerprint,hero_thumb_id,updated_at)
+            VALUES (11,3,7,'folder_pack','local://test/pack','Archive','pack','fingerprint',42,0);
+        INSERT INTO files (id,model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id)
+            VALUES (21,11,3,7,'local://test/pack/scene.lyt','pack/scene.lyt','scene.lyt','lyt','local_resident',60,42);
+        INSERT INTO file_references (file_id,ord,ref_path) VALUES (21,0,'mesh.stl');
+        INSERT INTO files_fts (rowid,file_id,model_id,filename) VALUES (21,21,11,'scene');
+        INSERT INTO models_fts (rowid,model_id,title) VALUES (11,11,'Archive');").unwrap();
+    drop(v5);
+
+    let db = Database::open(&path).unwrap();
+    db.with_reader(|c| {
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 7);
+        assert_no_unresolved_table(c)?;
+        for sql in [
+            "SELECT count(*) FROM sources WHERE id=3 AND root_uri='local://test'",
+            "SELECT count(*) FROM folders WHERE id=7 AND source_id=3 AND hero_thumb_id=42 AND scrub_json IS NULL",
+            "SELECT count(*) FROM models WHERE id=11 AND folder_id=7 AND hero_thumb_id=42 AND fingerprint='fingerprint' AND taxonomy_version=0",
+            "SELECT count(*) FROM files WHERE id=21 AND model_id=11 AND thumb_id=42 AND uri='local://test/pack/scene.lyt'",
+            "SELECT count(*) FROM thumbnails WHERE id=42 AND rel_webp_path='thumb.webp'",
+            "SELECT count(*) FROM file_references WHERE file_id=21 AND ord=0 AND ref_path='mesh.stl'",
+            "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'scene' AND rowid=21 AND file_id=21 AND model_id=11",
+            "SELECT count(*) FROM models_fts WHERE models_fts MATCH 'archive' AND rowid=11 AND model_id=11",
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1, "{sql}");
+        }
+        for (index, columns) in [
+            ("idx_models_taxonomy_version", ["taxonomy_version", "source_id"]),
+            ("idx_model_tags_model", ["model_id", "is_excluded"]),
+        ] {
+            let actual = c.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?
+                .query_map([index], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(actual, columns);
+        }
+        Ok(())
+    }).unwrap();
+
+    use meshcatalog_core::{
+        pipeline::{run_pending_taxonomy, PauseGate},
+        taxonomy::TAXONOMY_RULES_VERSION,
+    };
+    use tokio_util::sync::CancellationToken;
+    assert_eq!(db.sources_with_pending_taxonomy().unwrap(), [3]);
+    assert_eq!(
+        run_pending_taxonomy(
+            &db,
+            3,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut common::Events::default()
+        )
+        .unwrap(),
+        1
+    );
+    assert!(db.sources_with_pending_taxonomy().unwrap().is_empty());
+    db.with_reader(|c| {
+        assert_eq!(c.query_row("SELECT taxonomy_version FROM models WHERE id=11 AND hero_thumb_id=42 AND fingerprint='fingerprint'", [], |r| r.get::<_, i64>(0))?, TAXONOMY_RULES_VERSION);
+        for sql in [
+            "SELECT count(*) FROM files WHERE id=21 AND model_id=11 AND thumb_id=42",
+            "SELECT count(*) FROM file_references WHERE file_id=21 AND ref_path='mesh.stl'",
+            "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'scene' AND rowid=21",
+            "SELECT count(*) FROM models_fts WHERE models_fts MATCH 'tags_it_en:resina' AND rowid=11",
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1, "{sql}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn database_syncs_controlled_tags_and_preserves_existing_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let db = Database::open(&path).unwrap();
+    let snapshot = |db: &Database| {
+        db.with_reader(|c| {
+            let tags = c
+                .prepare("SELECT id,facet,slug,label_it,label_en FROM tags ORDER BY id")?
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(tags)
+        })
+        .unwrap()
+    };
+    let original = snapshot(&db);
+    for (facet, count) in [
+        ("print_tech", 3),
+        ("category", 6),
+        ("theme", 8),
+        ("support_state", 4),
+        ("scale", 6),
+    ] {
+        assert_eq!(
+            original.iter().filter(|tag| tag.1 == facet).count(),
+            count,
+            "{facet}"
+        );
+    }
+    assert!(original
+        .iter()
+        .any(|tag| tag.1 == "creator" && tag.2 == "artisan_guild"));
+    let resin = original
+        .iter()
+        .find(|tag| tag.1 == "print_tech" && tag.2 == "resin")
+        .unwrap();
+    assert_eq!((resin.3.as_str(), resin.4.as_str()), ("Resina", "Resin"));
+    db.with_writer(|c| {
+        c.execute("UPDATE tags SET label_it='Old IT', label_en='Old EN' WHERE id=?1", [resin.0])?;
+        c.execute("INSERT INTO fingerprint_overrides(fingerprint,tag_id,updated_at) VALUES ('fingerprint',?1,0)", [resin.0])?;
+        Ok(())
+    }).unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let reopened = Database::open(&path).unwrap();
+        assert_eq!(snapshot(&reopened), original);
+        reopened
+            .with_reader(|c| {
+                assert_eq!(
+                    c.query_row(
+                        "SELECT tag_id FROM fingerprint_overrides WHERE fingerprint='fingerprint'",
+                        [],
+                        |r| r.get::<_, i64>(0)
+                    )?,
+                    resin.0
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn embedded_taxonomy_references_only_controlled_tags() {
+    use meshcatalog_core::{
+        contracts::FacetKey,
+        taxonomy::{dictionary, TAXONOMY_RULES_VERSION},
+    };
+    use std::collections::BTreeSet;
+
+    let rules = dictionary();
+    assert_eq!(TAXONOMY_RULES_VERSION, 3);
+    for (facet, slugs) in [
+        (FacetKey::PrintTech, &["resin", "fdm", "unknown"][..]),
+        (
+            FacetKey::Category,
+            &[
+                "miniature",
+                "scenery",
+                "creature_vehicle",
+                "bust_statue",
+                "base_bit",
+                "functional",
+            ],
+        ),
+        (
+            FacetKey::Theme,
+            &[
+                "fantasy",
+                "scifi",
+                "grimdark",
+                "historical",
+                "horror",
+                "cyberpunk_modern",
+                "anime_pop",
+                "everyday_tech",
+            ],
+        ),
+        (
+            FacetKey::SupportState,
+            &["presupported", "unsupported", "mixed", "slicer_project"],
+        ),
+        (
+            FacetKey::Scale,
+            &["28mm", "32mm", "75mm", "1_10", "1_6", "terrain_28mm"],
+        ),
+    ] {
+        assert_eq!(
+            rules
+                .tags(facet)
+                .iter()
+                .map(|tag| tag.slug.as_str())
+                .collect::<Vec<_>>(),
+            slugs
+        );
+    }
+    let mut aliases = BTreeSet::new();
+    for creator in rules.tags(FacetKey::Creator) {
+        assert!(!creator.aliases.is_empty());
+        for alias in &creator.aliases {
+            assert!(alias
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b' '));
+            assert!(aliases.insert(alias), "duplicate alias: {alias}");
+        }
+        for (&facet, slug) in &creator.priors {
+            assert!(rules.tag(facet, slug).is_some(), "unknown prior: {slug}");
+        }
+    }
+    assert!(rules
+        .tag(FacetKey::Creator, "artisan_guild")
+        .unwrap()
+        .aliases
+        .iter()
+        .any(|alias| alias == "ag"));
+    assert!(rules.tag(FacetKey::Creator, "unknown_studio").is_none());
+    for rule in &rules.query_expansions {
+        assert!(rules.tag(rule.facet, &rule.slug).is_some());
+        assert!(!rule.phrases.is_empty() && !rule.synonyms.is_empty());
+    }
+    assert!(rules
+        .query_expansions
+        .iter()
+        .any(|rule| rule.facet == FacetKey::SupportState
+            && rule.slug == "presupported"
+            && rule.phrases.iter().any(|word| word == "già supportato")));
+    let patterns = regex::RegexSet::new(&rules.release_patterns).unwrap();
+    for release in [
+        "2024-11",
+        "2025_03",
+        "Nov24",
+        "March_2025",
+        "Vol.12",
+        "Wave_3",
+        "Release_04",
+    ] {
+        assert!(patterns.is_match(release), "{release}");
+    }
+    assert!(!patterns.is_match("King Thror"));
+    assert!(rules.weights.path_ancestor < rules.weights.path_intermediate);
+    assert!(rules.weights.path_intermediate < rules.weights.path_leaf);
 }
 
 #[test]

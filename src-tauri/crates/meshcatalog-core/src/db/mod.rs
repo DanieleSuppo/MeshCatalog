@@ -16,6 +16,16 @@ use rusqlite::{Connection, OpenFlags};
 use crate::error::IpcError;
 
 const READER_COUNT: usize = 4;
+const FOLDER_MOSAIC_LIMIT: usize = 3;
+const FOLDER_SCRUB_LIMIT: usize = 12;
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredScrubItem {
+    model_id: i64,
+    display_title: String,
+    thumb_id: i64,
+}
 
 pub struct Database {
     writer: Mutex<Connection>,
@@ -52,6 +62,8 @@ impl Database {
         if journal != "wal" {
             return Err(IpcError::WalUnavailable);
         }
+
+        writer::sync_taxonomy_tags(&mut writer)?;
 
         let mut readers = Vec::with_capacity(READER_COUNT);
         for _ in 0..READER_COUNT {

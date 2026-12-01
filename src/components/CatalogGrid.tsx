@@ -16,7 +16,7 @@ interface GridProps {
   selectedItemId: number | null;
 }
 
-// Folder roots have recursive totals but deliberately return no direct items.
+// Only unfiltered root browsing uses recursive totals without displaying items.
 export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, selectedItemId }: GridProps) {
   const viewport = useRef<HTMLDivElement>(null);
   const [columns, setColumns] = useState(1);
@@ -29,17 +29,19 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
     return () => observer.disconnect();
   }, []);
 
-  const folders = firstPage.subfolders;
-  const count = !query.text && query.folderId === null ? 0 : query.viewMode === 'models' ? firstPage.totalModels : firstPage.totalFiles;
+  const isFiltered = !!query.text || Object.values(query.facets).some(values => values.length > 0);
+  const folders = isFiltered ? [] : firstPage.subfolders;
+  const count = !isFiltered && query.folderId === null ? 0 : query.viewMode === 'models' ? firstPage.totalModels : firstPage.totalFiles;
   const folderRows = Math.ceil(folders.length / columns);
   const itemHeader = folderRows ? folderRows + 1 : 0;
   const firstItemRow = itemHeader + 1;
   const rowCount = itemHeader + (count ? 1 + Math.ceil(count / columns) : 0);
-  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 220 : 260;
+  const itemRowHeight = query.viewMode === 'models' ? 300 : 260;
+  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 284 : itemRowHeight;
   const rows = useVirtualizer({ count: rowCount, getScrollElement: () => viewport.current, estimateSize: rowHeight, overscan: 2 });
-  // Reset scroll only when navigation criteria change (folder, source/filter, view mode, text).
+  // Reset scroll only when the navigation or search criteria change.
   // Refresh (revision/firstPage) and pagination (offset pages) must keep the position.
-  const criteriaKey = `${query.text}\0${query.viewMode}\0${query.sourceFilter}\0${query.sourceId ?? ''}\0${query.folderId ?? ''}`;
+  const criteriaKey = JSON.stringify([query.text, query.viewMode, query.sourceFilter, query.sourceId, query.folderId, query.facets]);
   useEffect(() => {
     viewport.current?.scrollTo?.({ top: 0 });
     // scrollTo may be unavailable in test DOM; scrollTop assignment is the observable contract.
@@ -47,7 +49,7 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
     rows.scrollToIndex(0, { align: 'start' });
   }, [criteriaKey, rows]);
   // Some row indices change kind (heading / folder / item) when the width or inventory changes.
-  useEffect(() => rows.measure(), [rows, columns, itemHeader]);
+  useEffect(() => rows.measure(), [rows, columns, itemHeader, itemRowHeight]);
   const visible = rows.getVirtualItems();
   const first = Math.max(0, (visible[0]?.index ?? 0) - firstItemRow) * columns;
   const last = Math.min(count - 1, ((visible.at(-1)?.index ?? 0) - firstItemRow + 1) * columns - 1);
@@ -83,7 +85,7 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
           const isFolder = index < itemHeader;
           const from = (index - (isFolder ? 1 : firstItemRow)) * columns;
           return <div key={key} className={`virtual-row${heading ? ' section-row' : ''}`} style={{ height: size, transform: `translateY(${start}px)`, gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}>
-            {heading ? <h2>{folderHeader ? (query.folderId === null ? 'Cartelle sorgente' : 'Sottocartelle') : query.text ? 'Risultati della ricerca' : query.viewMode === 'models' ? 'Modelli / Pack' : 'Singoli file'} <span className="number">{formatNumber(folderHeader ? folders.length : count)}</span></h2>
+            {heading ? <h2>{folderHeader ? (query.folderId === null ? 'Cartelle sorgente' : 'Sottocartelle') : isFiltered ? 'Risultati della ricerca' : query.viewMode === 'models' ? 'Modelli / Pack' : 'Singoli file'} <span className="number">{formatNumber(folderHeader ? folders.length : count)}</span></h2>
               : isFolder ? folders.slice(from, from + columns).map(folder => <FolderCard key={folder.id} folder={folder} onOpen={onOpen} />)
               : Array.from({ length: Math.min(columns, count - from) }, (_, j) => {
                 const item = pageAt(from + j);

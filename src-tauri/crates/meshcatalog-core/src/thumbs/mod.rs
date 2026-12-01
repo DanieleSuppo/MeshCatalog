@@ -234,24 +234,30 @@ fn prune_orphan_cache_with(
         let tx = conn.transaction()?;
         let paths = {
             let mut stmt = tx.prepare(
-                "DELETE FROM thumbnails AS t
-                WHERE NOT EXISTS(SELECT 1 FROM files WHERE thumb_id=t.id)
-                  AND NOT EXISTS(SELECT 1 FROM models WHERE hero_thumb_id=t.id)
-                  AND NOT EXISTS(SELECT 1 FROM folders WHERE hero_thumb_id=t.id)
+                "WITH refs(id) AS (
+                    SELECT thumb_id FROM files
+                    UNION ALL SELECT hero_thumb_id FROM models
+                    UNION ALL SELECT hero_thumb_id FROM folders
+                    UNION ALL SELECT p.value FROM folders f, json_each(coalesce(f.preview_json, '[]')) p
+                    UNION ALL SELECT json_extract(s.value, '$.thumbId')
+                    FROM folders f, json_each(coalesce(f.scrub_json, '[]')) s
+                )
+                DELETE FROM thumbnails WHERE id NOT IN (SELECT id FROM refs WHERE id IS NOT NULL)
                 RETURNING rel_webp_path",
             )?;
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<std::collections::BTreeSet<_>, _>>()?
         };
-        let mut orphaned = Vec::new();
-        for path in paths {
-            let retained = tx
-                .prepare_cached("SELECT EXISTS(SELECT 1 FROM thumbnails WHERE rel_webp_path=?1)")?
-                .query_row([&path], |row| row.get::<_, bool>(0))?;
-            if !retained {
-                orphaned.push(path);
-            }
-        }
+        let orphaned = if paths.is_empty() {
+            Vec::new()
+        } else {
+            // Different thumbnail IDs can share one cache file.
+            let mut stmt = tx.prepare_cached(
+                "SELECT value FROM json_each(?1) EXCEPT SELECT rel_webp_path FROM thumbnails",
+            )?;
+            let rows = stmt.query_map([serde_json::json!(paths).to_string()], |row| row.get(0))?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        };
         tx.commit()?;
         Ok(orphaned)
     })?;

@@ -4,7 +4,7 @@ import { load_image_for_viewer } from '../api/tauriClient';
 import { loadViewerMesh, viewerFileKey, type MeshConfirmation } from '../api/viewerMeshCache';
 import { userMessage } from '../api/useCatalogRead';
 import type { FileCardDto, GeometryMetricsDto, IpcError, ThumbnailDto, ViewerMeshData } from '../types/catalog';
-import { formatBytes, formatNumber } from './CatalogLabels';
+import { cloudFileNotice, formatBytes, formatNumber } from './CatalogLabels';
 import { ThumbnailPreview } from './ThumbnailPreview';
 
 const ThreeViewport = lazy(() => import('./ThreeViewport'));
@@ -136,7 +136,7 @@ function ImageViewer({ file, preview, caption }: AssetProps & { caption?: string
 
 export function ViewerAsset({ file, preview }: AssetProps) {
   const thumb = preview ?? file.thumbnail;
-  if (isOnlineOnly(file)) return <><ThumbnailPreview thumb={thumb} /><p className="notice">File Online-Only: nessun download avviato.</p></>;
+  if (isOnlineOnly(file)) return <><ThumbnailPreview thumb={thumb} /><p className="notice">{cloudFileNotice(file.storageState)}</p></>;
   if (isImage(file)) return <ImageViewer key={viewerFileKey(file)} file={file} preview={thumb} />;
   if (isEmbeddedPreview(file)) {
     return <ImageViewer key={viewerFileKey(file)} file={file} preview={thumb} caption={file.ext === 'lys' ? LYCHEE_CAPTION : SLICED_CAPTION} />;

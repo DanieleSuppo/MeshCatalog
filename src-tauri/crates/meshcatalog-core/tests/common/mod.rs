@@ -3,7 +3,10 @@ use meshcatalog_core::{
     db::Database,
     pipeline::PipelineSink,
 };
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 pub struct Fixture {
     _temp: tempfile::TempDir,
@@ -14,11 +17,17 @@ pub struct Fixture {
 
 impl Fixture {
     pub fn new() -> Self {
+        Self::with_catalog(|_, _| {})
+    }
+
+    pub fn with_catalog(prepare: impl FnOnce(&Path, &Path)) -> Self {
         let temp = tempfile::tempdir().unwrap();
-        let db = Database::open(&temp.path().join("catalog.db")).unwrap();
         let root = temp.path().join("library");
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
+        let path = temp.path().join("catalog.db");
+        prepare(&path, &root);
+        let db = Database::open(&path).unwrap();
         let source = db.add_local_source(&root, Some("Test library")).unwrap();
         Self {
             _temp: temp,

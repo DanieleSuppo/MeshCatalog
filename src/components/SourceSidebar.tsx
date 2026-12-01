@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { userMessage } from '../api/useCatalogRead';
-import type { FolderTreeNode, SourceDto, SourceFilter } from '../types/catalog';
-import { formatNumber, Icon, modelCountLabel } from './CatalogLabels';
+import type { FacetKey, FolderTreeNode, SearchQuery, SearchResultPage, SourceDto, SourceFilter, TaxonomyTagDto } from '../types/catalog';
+import { facetGroups, formatNumber, Icon, modelCountLabel } from './CatalogLabels';
 
 export { userMessage as sourceErrorMessage };
 export interface SourceSidebarProps {
@@ -20,6 +20,13 @@ export interface SourceSidebarProps {
   onRemoveSource: (sourceId: number) => void;
   loading?: boolean;
   onRetry?: () => void;
+  taxonomyTags?: TaxonomyTagDto[];
+  facetCounts?: SearchResultPage['facetCounts'];
+  activeFacets?: SearchQuery['facets'];
+  onToggleFacet?: (facet: FacetKey, slug: string) => void;
+  onClearFacets?: () => void;
+  taxonomyError?: string;
+  onRetryTaxonomy?: () => void;
 }
 
 type TreeProps = Pick<SourceSidebarProps, 'onNavigate' | 'activeFolderId' | 'activePath'>;
@@ -62,9 +69,35 @@ function SourceEntry({ source, root, props }: { source: SourceDto; root?: Folder
   </li>;
 }
 
+function AutomaticFilters({ taxonomyTags = [], facetCounts, activeFacets = {}, onToggleFacet, onClearFacets,
+  taxonomyError, onRetryTaxonomy }: SourceSidebarProps) {
+  const pending = facetCounts === undefined;
+  const counts = facetCounts ?? {};
+  const hasSelection = Object.values(activeFacets).some(values => values.length > 0);
+  return <section className="automatic-filters" aria-labelledby="automatic-filters-title">
+    <div className="panel-head"><h3 id="automatic-filters-title">FILTRI AUTOMATICI</h3>
+      <button type="button" aria-label="Azzera filtri" disabled={!hasSelection || !onClearFacets} onClick={onClearFacets}>Azzera</button>
+    </div>
+    {taxonomyError && <div className="notice" role="alert">Filtri non disponibili: {taxonomyError} {onRetryTaxonomy && <button onClick={onRetryTaxonomy}>Riprova</button>}</div>}
+    {facetGroups.map(([facet, title]) => {
+      const tags = taxonomyTags.filter(tag => tag.facet === facet);
+      if (!tags.length) return null;
+      return <fieldset key={facet} className="facet-group"><legend>{title}</legend><div className="facet-options">
+        {tags.map(tag => {
+          const checked = activeFacets[facet]?.includes(tag.slug) ?? false;
+          const count = counts[facet]?.find(option => option.slug === tag.slug)?.count ?? 0;
+          return <label key={tag.slug} className="facet-option"><input type="checkbox" checked={checked}
+            disabled={!onToggleFacet || (!pending && !count && !checked)} onChange={() => onToggleFacet?.(facet, tag.slug)} />
+            {tag.labelIt} <span className="number">{pending ? '—' : formatNumber(count)}</span></label>;
+        })}
+      </div></fieldset>;
+    })}
+  </section>;
+}
+
 export function SourceSidebar(props: SourceSidebarProps) {
   const { sources, tree = [], activeSourceId, filter, actionError } = props;
-  return <aside id="sources" className="source-sidebar" aria-label="Sorgenti locali">
+  return <aside id="sources" className="source-sidebar" aria-label="Sorgenti e filtri">
     <div className="panel-head"><h2>Sorgenti</h2><span className="number">{formatNumber(sources.length)}</span></div>
     <nav aria-label="Ambito del catalogo" className="scope-nav">{(['all', 'local'] as const).map(f => <button key={f}
       aria-current={filter === f && activeSourceId === null ? 'location' : undefined} onClick={() => props.onFilter(f)}>{f === 'all' ? 'Tutte le sorgenti' : 'Locali'}</button>)}</nav>
@@ -75,5 +108,6 @@ export function SourceSidebar(props: SourceSidebarProps) {
         : <p className="muted">{props.loading ? 'Caricamento sorgenti…' : actionError ? 'Sorgenti non disponibili.' : 'Nessuna sorgente registrata.'}</p>}
     </nav>
     <button className="add-source" onClick={props.onAddFolder} aria-label="Aggiungi cartella sorgente"><Icon name="add" />Aggiungi cartella</button>
+    {(!!props.taxonomyTags?.length || props.taxonomyError) && <AutomaticFilters {...props} />}
   </aside>;
 }

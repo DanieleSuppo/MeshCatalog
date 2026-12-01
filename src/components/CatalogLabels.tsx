@@ -1,4 +1,9 @@
-import type { ContainerKind, StorageState } from '../types/catalog';
+import type { ContainerKind, FacetKey, StorageState } from '../types/catalog';
+
+export const facetGroups: ReadonlyArray<[FacetKey, string]> = [
+  ['print_tech', 'Tecnologia di stampa'], ['category', 'Categoria'], ['theme', 'Tema'],
+  ['support_state', 'Stato supporti'], ['scale', 'Scala'], ['creator', 'Creator'],
+];
 
 export const containers: Record<ContainerKind, string> = { folder_pack: 'Pack', zip_archive: 'Archivio ZIP', single_file: 'File singolo' };
 export const storage: Record<StorageState, string> = { local_resident: 'Locale', cloud_placeholder: 'Cloud / Online-Only', zip_entry: 'Voce ZIP', dropbox_remote: 'Remoto' };
@@ -23,4 +28,9 @@ const paths = {
 export function Icon({ name }: { name: keyof typeof paths }) {
   return <svg aria-hidden="true" focusable="false" className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
 }
-export const CloudBadge = () => <span className="cloud-badge">Cloud / Online-Only</span>;
+export const CloudBadge = ({ placeholder }: { placeholder: boolean }) =>
+  <span className="cloud-badge">{placeholder ? storage.cloud_placeholder : 'Cloud'}</span>;
+
+export const cloudFileNotice = (state: StorageState) => state === 'dropbox_remote'
+  ? 'File remoto Dropbox: nessun download avviato.'
+  : 'File Online-Only: nessun download avviato.';
