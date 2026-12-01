@@ -92,13 +92,25 @@ impl Database {
                 ViewMode::Files => &files,
             };
             if browse || !groups.is_empty() {
-                page.total_models = models.count(&tx, &facets)?;
-                page.total_files = files.count(&tx, &facets)?;
+                if filtered || query.folder_id.is_some() {
+                    let (count, items) = selection.count_and_items(&tx, query, &facets)?;
+                    page.items = items;
+                    match query.view_mode {
+                        ViewMode::Models => {
+                            page.total_models = count;
+                            page.total_files = files.count(&tx, &facets)?;
+                        }
+                        ViewMode::Files => {
+                            page.total_models = models.count(&tx, &facets)?;
+                            page.total_files = count;
+                        }
+                    }
+                } else {
+                    page.total_models = models.count(&tx, &facets)?;
+                    page.total_files = files.count(&tx, &facets)?;
+                }
                 if !filtered {
                     page.subfolders = subfolders(&tx, query)?;
-                }
-                if filtered || query.folder_id.is_some() {
-                    page.items = selection.items(&tx, query, &facets)?;
                 }
             }
             let counts = if (!browse && groups.is_empty()) || !has_active_tags(&tx)? {
@@ -312,52 +324,64 @@ impl Selection {
         .query_row(params_from_iter(params), |row| row.get(0))
     }
 
-    fn items(
+    fn count_and_items(
         &self,
         conn: &Connection,
         query: &SearchQuery,
         facets: &[ActiveFacet],
-    ) -> rusqlite::Result<Vec<SearchItemDto>> {
+    ) -> rusqlite::Result<(i64, Vec<SearchItemDto>)> {
         let Self {
             cte,
             predicate,
             params,
             view,
         } = self;
-        let (columns, joins, order) = match view {
-            ViewMode::Models => (MODEL_COLUMNS, "LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id", "i.display_title COLLATE NOCASE,i.id"),
+        let (columns, joins, sort_name) = match view {
+            ViewMode::Models => (MODEL_COLUMNS, "LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id", "i.display_title"),
             ViewMode::Files => (
                 FILE_COLUMNS,
                 "LEFT JOIN files p ON p.id=i.parent_archive_id AND p.source_id=i.source_id LEFT JOIN thumbnails t ON t.id=i.thumb_id",
-                "i.filename COLLATE NOCASE,i.id",
+                "i.filename",
             ),
         };
-        let mut items: Vec<_> = conn
-            .prepare_cached(&format!(
-                "{cte}SELECT {columns} FROM {} JOIN sources s ON s.id=i.source_id {joins}
-             WHERE {predicate}{} ORDER BY {order} LIMIT ? OFFSET ?",
-                self.table(),
-                self.filter_sql(facets)
-            ))?
-            .query_map(
-                params_from_iter(
-                    params
-                        .iter()
-                        .cloned()
-                        .chain([Value::from(query.limit), Value::from(query.offset)]),
-                ),
-                |row| match view {
-                    ViewMode::Models => model_card(row).map(SearchItemDto::Model),
-                    ViewMode::Files => file_card(row, true).map(SearchItemDto::File),
-                },
-            )?
-            .collect::<Result<_, _>>()?;
+        let with = if cte.is_empty() { "WITH " } else { ", " };
+        let table = self.table();
+        // Share the match work, then hydrate only the requested page. LEFT JOIN preserves the count on empty pages.
+        let mut stmt = conn.prepare_cached(&format!(
+            "{cte}{with}matched AS MATERIALIZED (
+                SELECT i.id,{sort_name} AS sort_name FROM {table} WHERE {predicate}{}
+            ), page AS (
+                SELECT id,sort_name FROM matched ORDER BY sort_name COLLATE NOCASE,id LIMIT ? OFFSET ?
+            )
+            SELECT {columns},total.n AS result_count FROM (SELECT count(*) AS n FROM matched) total
+            LEFT JOIN page ON 1 LEFT JOIN {table} ON i.id=page.id
+            LEFT JOIN sources s ON s.id=i.source_id {joins}
+            ORDER BY page.sort_name COLLATE NOCASE,page.id",
+            self.filter_sql(facets)
+        ))?;
+        let mut rows = stmt.query(params_from_iter(
+            params
+                .iter()
+                .cloned()
+                .chain([Value::from(query.limit), Value::from(query.offset)]),
+        ))?;
+        let mut row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        let count = row.get("result_count")?;
+        let mut items = Vec::new();
+        while row.get_ref(0)?.as_i64_or_null()?.is_some() {
+            items.push(match view {
+                ViewMode::Models => SearchItemDto::Model(model_card(row)?),
+                ViewMode::Files => SearchItemDto::File(file_card(row, true)?),
+            });
+            let Some(next) = rows.next()? else { break };
+            row = next;
+        }
         for item in &mut items {
             if let SearchItemDto::Model(model) = item {
                 model.tags = model_tags(conn, model.id)?;
             }
         }
-        Ok(items)
+        Ok((count, items))
     }
 
     fn facet_counts(

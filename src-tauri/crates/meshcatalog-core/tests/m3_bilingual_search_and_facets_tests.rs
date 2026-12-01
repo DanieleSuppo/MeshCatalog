@@ -253,6 +253,31 @@ fn file_search_inherits_parent_context_but_never_a_sibling_filename() {
 }
 
 #[test]
+fn file_pages_keep_totals_and_nocase_id_order_even_when_empty() {
+    let (_tmp, db) = catalog(false);
+    db.with_writer(|conn| {
+        conn.execute(
+            "UPDATE files SET filename='REPLACEMENT.stl' WHERE id=12",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut q = query("pupazzetti fantasy");
+    q.view_mode = ViewMode::Files;
+    q.folder_id = Some(2);
+    q.facets.insert("print_tech".into(), vec!["resin".into()]);
+    for (limit, offset, expected) in [(1, 0, &[11][..]), (1, 1, &[12]), (1, 2, &[]), (0, 0, &[])] {
+        q.limit = limit;
+        q.offset = offset;
+        let page = db.search_catalog(&q).unwrap();
+        assert_eq!((page.total_models, page.total_files), (1, 2));
+        assert_eq!(ids(&page), expected);
+        assert_eq!(counts(&page, "category"), [("miniature", 1)]);
+    }
+}
+
+#[test]
 fn model_cards_and_details_hydrate_only_active_tags_with_evidence() {
     let (_tmp, db) = catalog(false);
     let page = db.search_catalog(&query("Elven Ranger")).unwrap();

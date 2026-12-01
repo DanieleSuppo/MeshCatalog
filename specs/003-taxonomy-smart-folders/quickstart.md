@@ -71,6 +71,20 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-wind
 npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked
 ```
 
+### Evidenza automatica — regressione prestazionale FTS5 (2026-12-01)
+
+- **Gate precedente (`46c45e8`, Windows nativo):** vista `Files`, cartella ricorsiva, `.st` in `109,3099 ms`; vista `Files`, `pupazzetti fantasy` con filtri in `109,2497 ms`. Entrambi superavano il limite invariato di `100 ms`.
+- **Diagnosi con fixture sintetiche sul target MSVC:** `EXPLAIN QUERY PLAN` mostrava che totale e pagina ripetevano le `MATCH` FTS5 e l'espansione dai modelli padre ai file. La pagina univa anche sorgente, archivio padre e miniatura prima di `LIMIT`. In una ripetizione diagnostica, `.st` spendeva `27,52 ms` nel conteggio file e `30,51 ms` nella pagina; `pupazzetti fantasy` rispettivamente `18,50 ms` e `21,52 ms`, più `21,96 ms` per le facce. La patch condivide i candidati della vista attiva tra totale e pagina; carica i dettagli solo dopo `LIMIT/OFFSET`. Il piano finale su WSL2 mostra `MATERIALIZE matched` una volta per conteggio e pagina, seguito da `MATERIALIZE page` prima dei join di dettaglio. I conteggi disgiuntivi continuano a usare i propri candidati prima dei filtri per faccia.
+- **WSL2:** `fmt --check` e `clippy --locked -D warnings` verdi; `cargo test --locked -p meshcatalog-core`: **120 passati, 0 falliti, 1 ignorato**. Tre ripetizioni mirate, 9 test passati per ripetizione.
+- **Windows 11 Pro build `26300`, NTFS locale, `x86_64-pc-windows-msvc`:** copia isolata aggiornata alla revisione Inspector `360dccb` con la patch. Build frontend: exit `0` in `8,153 s`. `cargo check --locked --workspace`: exit `0` in `2,699 s`. `cargo test --locked --workspace`: exit `0` in `46,359 s`, **127 passati, 0 falliti, 1 ignorato**. `Cargo.lock` invariato. Il test ignorato su entrambe le piattaforme richiede un adattatore nativo `wgpu`.
+
+| Piattaforma, tre ripetizioni mirate | `Files`, cartella ricorsiva, `.st` (3 misure) | `Files`, `pupazzetti fantasy` (9 misure) | Massimo di tutte le query misurate |
+| --- | ---: | ---: | ---: |
+| WSL2 | `34,72–35,05 ms` | `33,27–37,27 ms` | `50,76 ms` |
+| Windows nativo | `45,51–49,85 ms` | `45,82–56,59 ms` | `72,43 ms` |
+
+Le tre ripetizioni native hanno passato 9 test ciascuna. Le fixture coprono fino a `50.010` righe per vista e, nel benchmark bilingue, `10.240` pack sintetici con cinque file ciascuno più le fixture di base. Nessun catalogo personale o credenziale Dropbox usati. `tauri dev` e gli scenari A–D non sono stati eseguiti: **T038 resta aperto**.
+
 ### Scenario A — Zero Idratazione & Read-Only su Segnaposto Dropbox *Online-Only* (`SC-005`)
 1. Aprire una collezione mista contenente cartelle locali residenti e segnaposto Dropbox *Online-Only* (cartelle di creator, archivi `.zip` e `.stl` remoti).
 2. Verificare il completamento del backfill tassonomico all'avvio e l'esecuzione di una scansione completa + ricerche bilingui + navigazione Smart Folder.
