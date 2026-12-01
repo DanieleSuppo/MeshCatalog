@@ -15,7 +15,10 @@ use crate::{
     },
 };
 
-use super::Database;
+use super::{
+    writer::{archive_unresolved_overrides, UnresolvedOverrideScope},
+    Database,
+};
 
 impl Database {
     pub fn list_sources(&self) -> Result<Vec<SourceDto>, IpcError> {
@@ -109,6 +112,7 @@ impl Database {
     pub fn remove_source(&self, id: i64) -> Result<(), IpcError> {
         self.with_writer(|conn| {
             let tx = conn.transaction()?;
+            archive_unresolved_overrides(&tx, UnresolvedOverrideScope::SourceRemoval(id))?;
             tx.execute("DELETE FROM files_fts WHERE file_id IN (SELECT id FROM files WHERE source_id = ?1)", [id])?;
             tx.execute("DELETE FROM models_fts WHERE model_id IN (SELECT id FROM models WHERE source_id = ?1)", [id])?;
             if tx.execute("DELETE FROM sources WHERE id = ?1", [id])? == 0 {

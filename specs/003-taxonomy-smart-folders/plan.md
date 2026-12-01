@@ -7,7 +7,8 @@
 
 La Milestone M3 arricchisce l'infrastruttura locale di **MeshCatalog** (M1 indicizzatore + `FTS5` + guard Win32; M2 miniature `.webp` via `mcthumb` + parser mesh + Viewer 3D on-demand) con comprensione semantica automatica, ricerca naturale bilingue e navigazione visiva intelligente delle cartelle, nel pieno rispetto dei vincoli architetturali non negoziabili:
 - **Motore Tassonomico Automatico Multi-Segnale & Dizionario Versionato (`rules_v1.json`):** Classificatore deterministico puro a 4 segnali in `meshcatalog-core::taxonomy` su 6 facce ortogonali (`print_tech`, `category`, `theme`, `support_state`, `scale`, `creator` a vocabolario controllato), con ereditarietà dal percorso a prevalenza di foglia, euristiche strutturali sui file interni (`.lys`/`.lyt`, `presupported`/`unsupported` $\rightarrow$ `mixed`, `.3mf`/`.gcode`, vocabolario parti), pulizia intelligente di `display_title` con fallback non vuoto, soglia di confidenza `>= 0,55` ed evidenza leggibile in italiano (`motivationIt`).
-- **Backfill Incrementale & Persistenza Override per Impronta (`006_m3_taxonomy_and_smart_folders.sql`):** Migrazione additiva (`user_version = 5 -> 6`) con `models.taxonomy_version` (`DEFAULT 0`) e `folders.scrub_json`; backfill automatico non bloccante all'avvio su modelli M1–M2 e segnaposto `cloud_placeholder` con **0 byte** scaricati; sincronizzazione immediata o differita su `fingerprint_overrides` per sopravvivere a spostamenti, rinomine e futuri aggiornamenti delle regole.
+- **Backfill Incrementale & Persistenza Override per Impronta (`006_m3_taxonomy_and_smart_folders.sql`):** Migrazione additiva (`user_version = 5 -> 6`) con `models.taxonomy_version` (`DEFAULT 0`) e `folders.scrub_json`; backfill automatico non bloccante all'avvio su modelli M1–M2 e segnaposto `cloud_placeholder` con **0 byte** scaricati; sincronizzazione immediata o differita su `fingerprint_overrides` per sopravvivere a spostamenti e rinomine con identità verificata e a futuri aggiornamenti delle regole.
+- **Registro delle Correzioni non Risolte (`007_unresolved_model_overrides.sql`):** Migrazione additiva (`user_version = 6 -> 7`). Il writer conserva le correzioni prima di eliminare un modello senza impronta verificata, anche in `remove_source`, dove non copia il percorso. Il registro è locale e non esegue replay o potatura automatica. ID e URI storici sono solo provenienza.
 - **Ricerca Naturale Bilingue IT↔EN, Facce Disgiuntive & Smart Folder (`< 16 ms`):** Parser bilingue con espansione semantica e quoting sicuro `FTS5`, filtri a facce `OR` intra-faccia / `AND` inter-faccia con conteggi disgiuntivi dinamici, switch automatico a risultati ricorsivi sull'ambito attivo quando almeno una faccia è selezionata, piena continuità tra **Modelli / Pack (Default)** e **Singoli File**, **Smart Folder Card** ricorsive (*1 Hero + 3 Thumbnails* + *Hover Scrub* fino a 12 modelli + badge riepilogativi) a zero WebGL e correzione inline (`×` / `+`) nell'Inspector.
 
 ---
@@ -18,7 +19,8 @@ La Milestone M3 arricchisce l'infrastruttura locale di **MeshCatalog** (M1 indic
 **Primary Dependencies**:
 - **Backend (`src-tauri/crates/meshcatalog-core` + `src-tauri`):** Nessuna nuova dipendenza Cargo aggiunta rispetto a M2 (`tauri` v2, `rusqlite` `bundled` `WAL` + `FTS5`, `blake3`, `serde`, `serde_json`, `regex`, `thiserror`, `tokio-util`, `rayon`). Il dizionario `rules_v1.json` viene incorporato con `include_str!` e parsato con `serde_json` (`LazyLock`).
 - **Frontend (`src/`):** Nessuna nuova dipendenza npm aggiunta (`react` 19, `react-dom` 19, `@tanstack/react-virtual`, `@tauri-apps/api` v2, `three`, `@react-three/fiber` v9, `@react-three/drei` v10, Vite 6).  
-**Storage**: SQLite locale (`%LOCALAPPDATA%\MeshCatalog\catalog.db`, migrazione additiva `006_m3_taxonomy_and_smart_folders.sql`, `user_version = 6`) con tabelle `tags`, `model_tags`, `fingerprint_overrides`, indice virtuale `models_fts` (`tags_it_en` sincronizzato) e `folders.preview_json` / `folders.scrub_json` / `folders.summary_json`. Zero scritture o sidecar nelle cartelle utente.  
+**Storage**: SQLite locale (`%LOCALAPPDATA%\MeshCatalog\catalog.db`, migrazioni additive `006_m3_taxonomy_and_smart_folders.sql` e `007_unresolved_model_overrides.sql`, `user_version = 7`) con tabelle `tags`, `model_tags`, `fingerprint_overrides`, `unresolved_model_overrides`, indice virtuale `models_fts` (`tags_it_en` sincronizzato) e `folders.preview_json` / `folders.scrub_json` / `folders.summary_json`. Zero scritture o sidecar nelle cartelle utente.
+
 **Testing**:
 - **WSL2 (Linux):** `cargo fmt --all --check --manifest-path src-tauri/Cargo.toml`, `cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings`, `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core` (unit & integration test per classificatore 4-segnali, pulizia titoli, backfill `006`, parser bilingue IT↔EN, facce disgiuntive, Smart Folder ricorsive, `prune_orphan_cache` esteso, `override_model_tag` e riconciliazione spostamenti/rinomine), più `npm run build` (`tsc --noEmit` + Vite) e `npm test` (`node --test` + `jsdom`).
 - **Windows 10/11 (`x86_64-pc-windows-msvc`):** `cargo check --locked --workspace`, `cargo test --locked --workspace` e verifica E2E interattiva con `npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked` su catalogo reale misto SSD + segnaposto Dropbox *Online-Only*.  
@@ -48,7 +50,9 @@ La Milestone M3 arricchisce l'infrastruttura locale di **MeshCatalog** (M1 indic
 | **IV. Code-Driven Automatic Bilingual Taxonomy (No Rule-Builder UI)** | PASS | PASS | Tutta l'intelligenza semantica risiede in `taxonomy/rules_v1.json` versionato nel repository (`TAXONOMY_RULES_VERSION = 1`), inclusa la lista chiusa di `creator` e alias. La UI espone solo i filtri laterali e la correzione inline `×` / `+` nell'Inspector dal vocabolario controllato (con errore `INVALID_TAG` su IPC per chiavi sconosciute), persistita via `fingerprint_overrides` (immediata o differita al calcolo di `fingerprint`). |
 | **V. Zero Proprietary Licenses & Cross-OS WSL2 <-> Windows Verification** | PASS | PASS | Nessuna nuova dipendenza proprietaria o esterna: usa solo `serde_json` / `regex` / `rusqlite` già nel lockfile. Tutta la logica tassonomica, FTS5 bilingue, Smart Folder e override risiede in `meshcatalog-core` e viene testata integralmente in WSL2, lasciando a Windows MSVC il gate E2E su WebView2 e segnaposto NTFS *Online-Only*. |
 
-**Verifica Continuità & Migrazione M2 $\rightarrow$ M3:** La migrazione `006_m3_taxonomy_and_smart_folders.sql` (`user_version = 5 -> 6`) è puramente additiva (`ALTER TABLE models ADD COLUMN taxonomy_version ...`, `ALTER TABLE folders ADD COLUMN scrub_json ...`, due nuovi indici) e mantiene intatti tutti gli ID esistenti e le garanzie di immutabilità di `thumbnails`. Nessuna violazione della Costituzione: *Complexity Tracking* vuoto.
+**Verifica Continuità & Migrazione M2 $\rightarrow$ M3:** La migrazione `006_m3_taxonomy_and_smart_folders.sql` (`user_version = 5 -> 6`) aggiunge due colonne e due indici. La migrazione `007_unresolved_model_overrides.sql` (`user_version = 6 -> 7`) aggiunge soltanto il registro. Entrambe preservano gli ID esistenti e l'immutabilità di `thumbnails`.
+
+La tabella sopra valuta il design. Il gate implementativo del Principio IV (`T037`) resta aperto: il registro conserva le correzioni irrisolte, ma non assicura la sopravvivenza effettiva dopo una rinomina senza identità verificata (`SC-004`). `T038` resta aperto per gli scenari reali Windows.
 
 ---
 
@@ -61,7 +65,7 @@ specs/003-taxonomy-smart-folders/
 ├── spec.md                    # Specifica funzionale M3 e chiarificazioni (input)
 ├── plan.md                    # Questo file (/speckit-plan)
 ├── research.md                # Decisioni architetturali M3 (dizionario, 4 segnali, parser bilingue, Smart Folder, backfill/override)
-├── data-model.md              # Migrazione 006 (user_version = 6), JSON evidence/preview/scrub/summary, sync FTS5, retention thumbnails
+├── data-model.md              # Migrazioni 006/007 (user_version = 7), JSON, sync FTS5, retention miniature e correzioni senza impronta
 ├── quickstart.md              # Scenari di verifica automatici WSL2 + E2E Windows 10/11
 └── contracts/
     └── tauri-ipc.md           # Estensioni additive DTO, list_taxonomy_tags, override_model_tag, search_catalog/get_model_detail estesi, INVALID_TAG
@@ -90,7 +94,8 @@ src-tauri/
 ├── crates/
 │   └── meshcatalog-core/
 │       ├── migrations/
-│       │   └── 006_m3_taxonomy_and_smart_folders.sql
+│       │   ├── 006_m3_taxonomy_and_smart_folders.sql
+│       │   └── 007_unresolved_model_overrides.sql
 │       ├── src/
 │       │   ├── lib.rs                 # Esportazione modulo pub mod taxonomy
 │       │   ├── contracts.rs           # Nuovi DTO M3 e campi additivi su FolderCardDto, ModelCardDto, ModelDetailDto
@@ -103,10 +108,11 @@ src-tauri/
 │       │   │   ├── classifier.rs      # Motore 4-segnali (path leaf-proximity, file structure/mixed, title cleaning, confidenza >= 0.55 + evidence_json)
 │       │   │   └── query_parser.rs    # Normalizzazione sicura accenti/trattini/punteggiatura + espansione concetti IT↔EN per FTS5
 │       │   ├── db/
-│       │   │   ├── migrations.rs      # Registrazione 006_m3_taxonomy_and_smart_folders.sql (user_version = 6) + seed/sync tabella tags
+│       │   │   ├── migrations.rs      # Registrazione migrazioni 006 e 007 (user_version = 7)
 │       │   │   ├── mod.rs             # Sync vocabolario rules_v1.json in tags all'apertura
 │       │   │   ├── queries.rs         # Ricerca bilingue IT↔EN, logica facce OR/AND, scope ricorsivo, facetCounts disgiuntivi, ViewMode::Files ereditarietà, hydration FolderCardDto/ModelTagDto
-│       │   │   └── writer.rs          # Applicazione classificazione in Passata 2, backfill taxonomy_version, override_model_tag, sync/reconcile fingerprint_overrides, sync models_fts.tags_it_en, refresh_folders ricorsivo (Hero + mosaic + scrub_json + summary)
+│       │   │   ├── sources.rs         # Rimozione sorgente e conservazione override senza percorso nella stessa transazione
+│       │   │   └── writer.rs          # Archivio correzioni non risolte; applicazione classificazione in Passata 2, backfill taxonomy_version, override_model_tag, sync/reconcile fingerprint_overrides, sync models_fts.tags_it_en, refresh_folders ricorsivo (Hero + mosaic + scrub_json + summary)
 │       │   ├── pipeline/
 │       │   │   ├── mod.rs             # Integrazione classificazione Passata 2 + refresh_folders finale prima di prune_cache
 │       │   │   └── graphics.rs        # Refresh folder summaries su batch completati di Passata 2/3 e runner backfill tassonomia
@@ -126,7 +132,7 @@ tests/
 └── taxonomy_and_smart_folders.test.mjs  # Test UI frontend (Smart Folder Bento + Scrub, sidebar facce disgiuntive, Inspector × / +, switch Modelli <-> File)
 ```
 
-**Structure Decision**: Mantenuta invariata la separazione consolidata M1–M2 tra `meshcatalog-core` (logica pura platform-independent verificabile in WSL2: dizionario `rules_v1.json`, classificatore a 4 segnali, parser bilingue `query_parser.rs`, migrazione `006`, query/writer SQLite, Smart Folder aggregation e `prune_orphan_cache`), `src-tauri/src/` (sottile adattatore IPC e orchestrazione `ScannerService` per backfill avvio) e `src/` (componenti React virtualizzati a zero WebGL in griglia).
+**Structure Decision**: Mantenuta invariata la separazione consolidata M1–M2 tra `meshcatalog-core` (logica pura platform-independent verificabile in WSL2: dizionario `rules_v1.json`, classificatore a 4 segnali, parser bilingue `query_parser.rs`, migrazioni `006`/`007`, query/writer SQLite, Smart Folder aggregation e `prune_orphan_cache`), `src-tauri/src/` (sottile adattatore IPC e orchestrazione `ScannerService` per backfill avvio) e `src/` (componenti React virtualizzati a zero WebGL in griglia).
 
 ---
 
@@ -137,6 +143,7 @@ tests/
    - Implementazione `rules_v1.json`, estensione `scanner/title.rs` (`King Thror (Dwarves)` + fallback non vuoto) e `classifier.rs` (4 segnali, prevalenza foglia, `mixed`, soglia `0.55`, `evidence_json`).
 2. **Fase 2 — Persistenza Tassonomica, Backfill & Override per Impronta (`db/writer.rs`, `pipeline/`, `ScannerService`):**
    - Integrazione classificazione e riconciliazione `fingerprint_overrides` (immediata + differita) in Passata 2 (`finish_scan`, `reconcile_move`), aggiornamento `models_fts.tags_it_en`, backfill asincrono all'avvio per `taxonomy_version < TAXONOMY_RULES_VERSION` (**0 byte** su `cloud_placeholder`).
+   - Migrazione `007` e archiviazione transazionale di aggiunte/esclusioni senza identità verificata su sparizione e rimozione sorgente. Nessun replay, deduplicazione o pruning automatico, UUID o nuove dipendenze.
 3. **Fase 3 — Smart Folder Ricorsive & Protezione Cache (`db/writer.rs`, `thumbs/mod.rs`):**
    - Calcolo bottom-up in `refresh_folders` di `hero_thumb_id`, `preview_json` (max 3 secondarie), `scrub_json` (max 12 voci in round-robin tra sottocartelle) e `summary_json` (`resin`/`fdm`/`local`/`cloud`).
    - Aggiornamento `prune_orphan_cache` su `preview_json` e `scrub_json` + refresh dopo Passata 2/3.
@@ -151,4 +158,4 @@ tests/
 
 ## Complexity Tracking
 
-*Nessuna violazione della Costituzione presente: tabella non applicabile.*
+*Nessuna deroga al design. Limite implementativo del Principio IV tracciato in `spec.md`, `T037` e nello Scenario D.*

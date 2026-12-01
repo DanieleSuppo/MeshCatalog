@@ -44,7 +44,7 @@ description: "Actionable, dependency-ordered task list for Milestone M3: Motore 
 - [X] T009 [P] Add migration `005 -> 006` upgrade and controlled `tags` seeding tests (asserting `user_version = 6`, preserved M1/M2 `models`/`files`/`thumbnails`/`FTS5` IDs, `models.taxonomy_version = 0`, `folders.scrub_json = NULL`, both new indexes, and idempotent `tags.id` preservation across reopens) in `src-tauri/crates/meshcatalog-core/tests/foundation_db.rs`, and add M3 DTO + `INVALID_TAG` serialization tests (updating the strict `assert_wire` `ModelCardDto` fixture at `L21` with `"tags": []`) in `src-tauri/crates/meshcatalog-core/tests/foundation_contracts.rs`
 - [X] T010 [P] Update shared frontend IPC fixtures in `tests/fixtures/catalog.mjs` (adding `heroThumbnail`, `mosaicThumbnails`, `scrubItems`, `resinModelCount`, `fdmModelCount`, `originKind` on folders, `tags` on models/details, and `list_taxonomy_tags` / `override_model_tag` command handlers) and verify existing contract tests (including `list_taxonomy_tags` and `override_model_tag` wire assertions) in `tests/tauriClient.test.mjs` remain green
 
-**Checkpoint**: Foundation ready — `catalog.db` migrates cleanly from `user_version = 5` to `6`, `tags` is seeded from `rules_v1.json`, and all M3 Rust/TS contracts and `INVALID_TAG` error mappings are locked.
+**Checkpoint**: Foundation ready — `catalog.db` migrates from `user_version = 5` via `006` to `6`, then via `007` to `7` (T039). Tags are seeded from `rules_v1.json` and all M3 Rust/TS contracts and `INVALID_TAG` error mappings are locked.
 
 ---
 
@@ -132,7 +132,12 @@ description: "Actionable, dependency-ordered task list for Milestone M3: Motore 
 - [X] T032 [US4] Add `#[tauri::command] override_model_tag` (`model_id: i64, facet: String, slug: String, action: TagOverrideAction`) in `src-tauri/src/commands.rs` and register it in `tauri::generate_handler!` in `src-tauri/src/lib.rs`
 - [X] T034 [US4] Extend `src/components/InspectorPanel.tsx` and wire `onOverrideTag` + `taxonomyTags` in `src/App.tsx`: display each `ModelTagDto` pill grouped/labeled cleanly with hover/focus `motivationIt` tooltip, inline `×` exclude control, and `+` controlled vocabulary picker (`list_taxonomy_tags`) excluding already-active tags and offering zero free-text tag creation or rule-builder UI; immediately trigger `refresh` on override success (surface `userMessage` on error) and render no model tag section/controls when `modelId === null`
 
-**Checkpoint**: User Story 4 is complete — users can audit tag motivations, exclude mistakes (`×`) or add controlled tags (`+`) in two clicks, see instant search/facet/badge updates, and retain all overrides across rescans, rule upgrades, and moves/renames.
+### Review follow-up for User Story 4
+
+- [X] T039 [US4] Register additive `src-tauri/crates/meshcatalog-core/migrations/007_unresolved_model_overrides.sql` in `src-tauri/crates/meshcatalog-core/src/db/migrations.rs` (`user_version = 6 -> 7`). Keep tag IDs append-only and verify migration preserves live and fingerprint overrides in `src-tauri/crates/meshcatalog-core/tests/foundation_db.rs`.
+- [X] T040 [US4] Archive unresolved user corrections in the same writer transaction as unmatched model deletion and `remove_source` (`src-tauri/crates/meshcatalog-core/src/db/{writer,sources}.rs`). For explicit source removal, do not copy the path. Do not replay from provenance or automatically delete corrections. Verify rename → residency → rescans and source removal → re-add in `src-tauri/crates/meshcatalog-core/tests/m3_overrides_and_backfill_tests.rs`; record observed behavior in Scenario D.
+
+**Checkpoint**: Inline correction and replay by verified fingerprint are implemented. Archival without replay is not effective persistence after a rename without verified identity. `SC-004` remains unmet in that case; `T037` and `T038` remain open.
 
 ---
 
@@ -142,7 +147,7 @@ description: "Actionable, dependency-ordered task list for Milestone M3: Motore 
 
 - [X] T035 [P] Run full WSL2 Rust verification (`cargo fmt --all --check --manifest-path src-tauri/Cargo.toml`, `cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings`, `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core`) and fix any warnings or test failures in `src-tauri/crates/meshcatalog-core/`
 - [X] T036 [P] Run full WSL2 frontend verification (`npm ci && npm run build && npm test`) confirming zero `tsc --noEmit` errors, zero WebGL/Three.js imports leaked into `FolderCard`/`ModelOrFileCard`/`CatalogGrid` chunks, and 100% pass across M1 (`catalog-browser.test.mjs`, `catalog-scroll-reset.test.mjs`, `t022_sidebar_topbar.test.mjs`, `tauriClient.test.mjs`), M2 (`viewer_and_scrub.test.mjs`, `viewer-mesh-cache.test.mjs`, `viewer-resources.test.mjs`), and M3 (`taxonomy_and_smart_folders.test.mjs`) `node --test` suites
-- [ ] T037 Audit `src-tauri/` and `src/` against Constitution Principles I–V (`0` writes outside `%LOCALAPPDATA%\MeshCatalog`, `0` unguarded disk/cloud opens during taxonomy classification, backfill, Smart Folder refresh, or `override_model_tag`, `0` WebGL contexts in grid cards, `0` rule-builder or free-form tag creation paths, `INVALID_TAG` enforcement, and `src-tauri/Cargo.lock` / `package-lock.json` free of unauthorized proprietary packages)
+- [ ] T037 Audit `src-tauri/` and `src/` against Constitution Principles I–V (`0` writes outside `%LOCALAPPDATA%\MeshCatalog`, `0` unguarded disk/cloud opens during taxonomy classification, backfill, Smart Folder refresh, or `override_model_tag`, `0` WebGL contexts in grid cards, `0` rule-builder or free-form tag creation paths, `INVALID_TAG` enforcement, and `src-tauri/Cargo.lock` / `package-lock.json` free of unauthorized proprietary packages). Principle IV remains open: archival without replay does not satisfy override survival after a rename without verified identity.
 - [ ] T038 On native Windows 10/11 (`x86_64-pc-windows-msvc`), execute `cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace`, `cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace`, and `npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked`, validating `quickstart.md` Scenarios A, B, C, and D (`0`-byte Dropbox Smart Sync *Online-Only*, `< 100 ms` bilingual search + disjunctive facets + `Modelli / Pack` ↔ `Singoli File` on `10,000+` models, `< 16 ms` Smart Folder Bento + 12-model *Hover Scrub*, and `×`/`+` inline overrides surviving rescans and folder/`.zip` moves) and record evidence in `specs/003-taxonomy-smart-folders/quickstart.md`
 
 ---
@@ -165,11 +170,11 @@ description: "Actionable, dependency-ordered task list for Milestone M3: Motore 
 | **FR-012** (Smart Folder 12-Model *Hover Scrub* + Framed `displayTitle` + Badges) | `T024`, `T025`, `T027`, `T028`, `T029`, `T038` | `m3_smart_folder_and_prune_tests.rs`, `taxonomy_and_smart_folders.test.mjs`, Scenario C |
 | **FR-013** (`< 16 ms` 2D Grid, `0` WebGL in Cards, Read-Only User Folders) | `T028`, `T029`, `T036`, `T037`, `T038` | `taxonomy_and_smart_folders.test.mjs`, `T037`, Windows Scenario C |
 | **FR-014** (Inline `×`/`+` in Inspector + Tooltip + No Rule Builder + `INVALID_TAG`) | `T005`, `T006`, `T008`, `T020`, `T030`, `T031`, `T032`, `T033`, `T034`, `T037` | `m3_overrides_and_backfill_tests.rs`, `taxonomy_and_smart_folders.test.mjs` |
-| **FR-015** (Immediate & Deferred `fingerprint_overrides` Persistence Across Moves) | `T030`, `T031`, `T032`, `T034`, `T038` | `m3_overrides_and_backfill_tests.rs`, Windows Scenario D |
+| **FR-015** (Immediate & Deferred `fingerprint_overrides` Persistence Across Moves) | `T030`, `T031`, `T032`, `T034`, `T038`, `T039`, `T040` | `m3_overrides_and_backfill_tests.rs`, Windows Scenario D |
 | **SC-001** (`>= 90%` Accuracy, `0%` Tags `< 0.55`) | `T011`, `T013`, `T035`, `T038` | `m3_taxonomy_classifier_tests.rs`, Windows Scenario B |
 | **SC-002** (`>= 95%` Bilingual Recall, `< 100 ms` on `10,000+` Models, View Continuity) | `T017`, `T018`, `T019`, `T021`, `T023`, `T035`, `T036`, `T038` | `m3_bilingual_search_and_facets_tests.rs`, Windows Scenario B |
 | **SC-003** (`100%` Smart Folder Coverage, 12-Model Scrub, `0` WebGL, `< 16 ms` Scroll) | `T024`, `T025`, `T028`, `T029`, `T035`, `T036`, `T038` | `m3_smart_folder_and_prune_tests.rs`, `taxonomy_and_smart_folders.test.mjs`, Scenario C |
-| **SC-004** (`100%` Override Survival Across Rescans, Rule Updates & Moves) | `T030`, `T031`, `T033`, `T034`, `T035`, `T038` | `m3_overrides_and_backfill_tests.rs`, Windows Scenario D |
+| **SC-004** (`100%` Override Survival Across Rescans, Rule Updates & Moves) | `T030`, `T031`, `T033`, `T034`, `T035`, `T037`, `T038`, `T040` | `m3_overrides_and_backfill_tests.rs`, Windows Scenario D; unmet without verified identity |
 | **SC-005** (`0` Bytes Downloaded from Cloud, `0` Files Written in User Folders) | `T011`, `T016`, `T024`, `T030`, `T037`, `T038` | WSL2 `MockMetadataInspector` suites + Windows Scenario A |
 
 ---
@@ -231,13 +236,13 @@ Task: "T022 [P] [US2] Add FILTRI AUTOMATICI 6-facet UI in src/components/SourceS
 3. Complete **Phase 3: User Story 1** (`T011`–`T016`).
 4. **STOP and VALIDATE**: Run `cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --test m3_taxonomy_classifier_tests` in WSL2 and confirm `>= 90%` classification accuracy, `0%` tags `< 0.55`, non-empty cleaned `display_title`s, `taxonomy_version` backfill, and `0`-byte `cloud_placeholder` behavior.
 
-### Incremental Delivery (M3 Complete)
+### Incremental Delivery (M3 target; gates open)
 
 1. **Setup + Foundational** (`T001`–`T010`) → Controlled `rules_v1.json` vocabulary, migration `006` (`user_version = 6`), M3 Rust/TS DTOs, and `INVALID_TAG` ready.
 2. **Add US1** (`T011`–`T016`) → 4-signal automatic classification, cleaned titles, `models_fts.tags_it_en`, Pass 2 integration, and startup backfill (MVP).
 3. **Add US2** (`T017`–`T023`) → Bilingual IT↔EN search, disjunctive `OR`/`AND` facets, recursive empty-text facet filtering, `SourceSidebar` filters, and `Modelli / Pack` ↔ `Singoli File` continuity (`< 100 ms`).
 4. **Add US3** (`T024`–`T029`) → Bottom-up recursive Smart Folder Bento (`1 Hero + 3 Thumbnails` + adaptive `< 4`), 12-model *Hover Scrub* with `displayTitle`, `prune_orphan_cache` retention, and `< 16 ms` zero-WebGL grid.
-5. **Add US4** (`T030`–`T034`) → Inspector tag motivation tooltips, inline `×`/`+` overrides constrained to controlled vocabulary, and immediate/deferred `fingerprint_overrides` survival across moves.
+5. **Add US4** (`T030`–`T034`, `T039`–`T040`) → Inspector tag motivation tooltips, inline `×`/`+` overrides constrained to controlled vocabulary, persistence by verified fingerprint, and archival without replay when identity is unresolved.
 6. **Polish & Cross-OS Verify** (`T035`–`T038`) → Full WSL2 CI gate, Constitution I–V audit, and native Windows `x86_64-pc-windows-msvc` `quickstart.md` verification.
 
 ---

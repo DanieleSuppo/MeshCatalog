@@ -160,6 +160,15 @@ Le seguenti capacità sono esplicitamente escluse dalla milestone M3:
 
 ---
 
+## Stato implementativo M3 — correzioni senza identità verificata
+
+- Se il modello catalogato acquisisce un'impronta completa prima di perdere il suo record, le correzioni confluiscono in `fingerprint_overrides` e seguono il contenuto verificato. Se il modello scompare senza tale impronta (es. rinomina di un pack con segnaposto o di uno ZIP mai analizzato), la migrazione `007` consente di conservare aggiunte ed esclusioni in `unresolved_model_overrides`, senza riapplicarle.
+- Se la destinazione rinominata diventa residente, la scansione può rigenerare come automatico il tag escluso. L'aggiunta manuale non compare. La nuova impronta da sola non collega il modello alla correzione archiviata. ID e URI storici sono solo provenienza, non identificano il contenuto.
+- La rimozione esplicita di una sorgente toglie sorgente e modelli dal catalogo. Le correzioni senza impronta verificata vengono conservate localmente senza copiare il percorso in questa operazione. La riaggiunta non le riapplica. Gli archivi precedenti e il registro per impronta restano intatti: `remove_source` non è una cancellazione integrale dei dati locali.
+- **SC-004 non soddisfatto per i modelli rinominati senza identità verificata.** FR-015, SC-004 e il Principio IV restano invariati. Vedi [Scenario D](./quickstart.md#scenario-d--correzione-inline-tag--sopravvivenza-a-spostamentirinomine-sc-004); `T037` e `T038` restano aperti.
+
+---
+
 ## Assumptions
 
 - **Continuità con le milestone M1 e M2:** L'infrastruttura di scansione locale e `.zip` senza estrazione, la protezione anti-idratazione su segnaposto *Online-Only*, la cache locale delle miniature e il viewer 3D on-demand nell'Inspector/QuickLook sono già presenti e restano invariati nei loro principi operativi.

@@ -3,7 +3,7 @@
 **Branch**: `003-taxonomy-smart-folders` | **Date**: 2026-11-30  
 **Spec**: [spec.md](./spec.md) | **M2 Baseline**: [specs/002-thumbnails-3d-viewer/data-model.md](../002-thumbnails-3d-viewer/data-model.md) | **Master DDL**: [docs/02-ARCHITECTURE.md](../../docs/02-ARCHITECTURE.md)
 
-Il modello dati di M3 estende in modo strettamente **additivo e non distruttivo** lo schema SQLite consolidato in M1–M2 (`001`..`005`, `user_version = 5` $\rightarrow$ `6` tramite `006_m3_taxonomy_and_smart_folders.sql`), attivando le tabelle semantiche già predisposte in `001_initial_schema.sql` (`tags`, `model_tags`, `fingerprint_overrides`, `models_fts.tags_it_en`) e aggiungendo la tracciatura della versione delle regole tassonomiche e i dati precalcolati per l'*Hover Scrub* delle Smart Folder.
+Il modello dati di M3 estende in modo strettamente **additivo e non distruttivo** lo schema SQLite consolidato in M1–M2 (`001`..`005`, `user_version = 5` $\rightarrow$ `6` tramite `006_m3_taxonomy_and_smart_folders.sql`, poi $\rightarrow$ `7` tramite `007_unresolved_model_overrides.sql`), attivando le tabelle semantiche già predisposte in `001_initial_schema.sql` (`tags`, `model_tags`, `fingerprint_overrides`, `models_fts.tags_it_en`) e aggiungendo la tracciatura della versione delle regole tassonomiche e i dati precalcolati per l'*Hover Scrub* delle Smart Folder.
 
 ---
 
@@ -16,7 +16,8 @@ sources (1) ──< (N) folders (self-ref parent_id; hero_thumb_id, preview_json
    │                                │          │
    │                                │          ├──< (N) model_tags >── (1) tags (facet, slug, label_it, label_en)
    │                                │          │                             │
-   │                                │          └──< (1) models_fts           └──< (N) fingerprint_overrides (fingerprint, tag_id)
+   │                                │          └──< (1) models_fts           ├──< (N) fingerprint_overrides (fingerprint, tag_id)
+   │                                │                                        └──< (N) unresolved_model_overrides (solo provenienza modello)
    │                                │
    └────────────────────────────────┴──< (N) files (model_id NULL solo per immagini sfuse)
                                                 └──< (N) file_references
@@ -46,6 +47,12 @@ CREATE INDEX idx_model_tags_model ON model_tags(model_id, is_excluded);
 
 ---
 
+### Migrazione additiva `007_unresolved_model_overrides.sql` (`user_version = 6 -> 7`)
+
+Crea `unresolved_model_overrides`, inizialmente vuota. Non modifica modelli, impronte, override già registrati o indici esistenti. Il [DDL di `007`](../../src-tauri/crates/meshcatalog-core/migrations/007_unresolved_model_overrides.sql) è registrato in `MIGRATIONS`; vedi §3.7 per campi e ciclo di vita.
+
+---
+
 ## 3. Entità, Campi e Schemi JSON
 
 ### 3.1 `tags` (Popolata e mantenuta dal dizionario versionato `rules_v1.json`)
@@ -63,6 +70,7 @@ Tabella definita in `001_initial_schema.sql`:
 **Regole di integrità:**
 - Nessuna API IPC inserisce o modifica righe in `tags` su richiesta dell'utente (`FR-014`).
 - Il vocabolario viene sincronizzato all'apertura del database da `rules_v1.json` tramite upsert su `(facet, slug)` preservando `tags.id`.
+- Gli ID dei tag sono append-only: un tag ritirato non è più proposto, ma la sua riga non viene eliminata e il suo ID non viene riciclato. La FK di `unresolved_model_overrides` non ha `ON DELETE CASCADE`, per evitare di perdere correzioni se si tenta di eliminare un tag ancora referenziato.
 
 ---
 
@@ -161,6 +169,24 @@ Aggiornamento obbligatorio a `thumbs::prune_orphan_cache` (estensione di `002` �
   4. `folders.preview_json` (via `json_each(coalesce(folders.preview_json, '[]'))`)
   5. `folders.scrub_json` (via `json_each(coalesce(folders.scrub_json, '[]'))` con `json_extract(value, '$.thumbId')`)
 - Inoltre `refresh_folders` viene invocato dopo gli aggiornamenti di miniature/geometria in Passata 2 e Passata 3 prima di eseguire `prune_orphan_cache`, evitando sia falsi orfani sia riferimenti pendenti nelle Smart Folder.
+
+---
+
+### 3.7 `unresolved_model_overrides` (Conservazione senza riattribuzione)
+
+| Campo | Tipo e significato |
+| :--- | :--- |
+| `id` | `INTEGER PRIMARY KEY`, identifica la riga del registro |
+| `canonical_uri` | `TEXT NOT NULL`, URI storico su sparizione da scansione; stringa vuota su rimozione esplicita, senza copiare il percorso |
+| `former_model_id` | `INTEGER NOT NULL`, ID storico senza FK verso `models`, solo per provenienza |
+| `tag_id` | `INTEGER NOT NULL REFERENCES tags(id)`, senza cascata |
+| `is_excluded` | `INTEGER NOT NULL CHECK (is_excluded IN (0, 1))`, `0` aggiunta, `1` esclusione |
+| `evidence_json` | `TEXT`, evidenza originale della correzione |
+| `archived_at` | `INTEGER NOT NULL`, timestamp Unix di archiviazione |
+
+- Prima di eliminare un modello non riconciliato oppure una sorgente, il writer salva le sole righe `user_override` dei modelli senza impronta completa verificata (`fingerprint IS NULL` o presenza di segnaposto). L'inserimento e la rimozione dei record catalogati sono nella stessa transazione. `remove_source` rimuove anche le relative voci FTS5, senza toccare i file utente o i registri preesistenti. Non è un'operazione di cancellazione integrale dei dati locali.
+- `former_model_id` e `canonical_uri` possono essere riusati: sono solo provenienza, mai chiavi di replay. Non si presume continuità da nome, dimensione, mtime o impronta parziale. Un'impronta ottenuta dopo la perdita del record non prova la corrispondenza con la correzione archiviata.
+- Il registro non alimenta FTS5 o la UI. Non ha lettori applicativi, replay, deduplicazione o pruning automatico. Può crescere con nuove correzioni archiviate. Nessuna correzione utente viene cancellata automaticamente per limitare la crescita.
 
 ---
 

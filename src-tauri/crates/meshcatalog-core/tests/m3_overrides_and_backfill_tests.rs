@@ -101,17 +101,19 @@ fn assert_registered(f: &Fixture, hash: &str, slug: &str, excluded: bool) {
     assert!(updated_at > 0);
 }
 
-fn snapshot(root: &Path) -> Vec<(PathBuf, SystemTime, Option<Vec<u8>>)> {
-    fn visit(path: &Path, snapshot: &mut Vec<(PathBuf, SystemTime, Option<Vec<u8>>)>) {
+type SnapshotEntry = (PathBuf, Option<(SystemTime, Vec<u8>)>);
+
+fn snapshot(root: &Path) -> Vec<SnapshotEntry> {
+    fn visit(path: &Path, snapshot: &mut Vec<SnapshotEntry>) {
         for entry in fs::read_dir(path).unwrap() {
             let entry = entry.unwrap();
             let meta = entry.metadata().unwrap();
             let path = entry.path();
-            snapshot.push((
-                path.clone(),
-                meta.modified().unwrap(),
-                meta.is_file().then(|| fs::read(&path).unwrap()),
-            ));
+            // NTFS can update the directory timestamp after fixture creation has returned.
+            let file = meta
+                .is_file()
+                .then(|| (meta.modified().unwrap(), fs::read(&path).unwrap()));
+            snapshot.push((path.clone(), file));
             if meta.is_dir() {
                 visit(&path, snapshot);
             }
@@ -522,13 +524,21 @@ fn mixed_pack_does_not_export_partial_fingerprint_and_keeps_corrections_after_co
 
 // On Windows exercise the production Win32 guard on a synthetic NTFS OFFLINE file.
 #[cfg(windows)]
-fn mark_fixture_offline(path: &Path) {
+fn set_fixture_offline(path: &Path, offline: bool) {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+    };
+
+    let attributes = if offline {
+        FILE_ATTRIBUTE_OFFLINE
+    } else {
+        FILE_ATTRIBUTE_NORMAL
+    };
 
     let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     assert_ne!(
-        unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+        unsafe { SetFileAttributesW(wide.as_ptr(), attributes) },
         0,
         "{}: {}",
         path.display(),
@@ -564,29 +574,48 @@ fn scan_with_synthetic_offline(f: &Fixture, paths: &[PathBuf]) {
 
 #[test]
 fn unresolved_renames_keep_corrections_without_restoring_them_to_a_copy_or_replacement() {
+    use std::io::Write;
+
     for (old, renamed, placeholder) in [
         ("Obsidian", "Ivory", "/head.stl"),
         ("Obsidian.zip", "Ivory.zip", ""),
     ] {
         let f = Fixture::new();
-        f.file(&format!("{old}{placeholder}"), b"original bytes");
-        if !placeholder.is_empty() {
-            f.file("Obsidian/body.stl", b"same resident member");
-        }
-        let original_file = f.root.join(format!("{old}{placeholder}"));
-        let renamed_file = f.root.join(format!("{renamed}{placeholder}"));
+        let write_original_path = |body: &[u8]| {
+            if placeholder.is_empty() {
+                fs::create_dir_all(f.root.join("Fantasy")).unwrap();
+                let mut zip =
+                    ZipWriter::new(fs::File::create(f.root.join("Fantasy").join(old)).unwrap());
+                zip.start_file(
+                    "head.stl",
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
+                )
+                .unwrap();
+                zip.write_all(body).unwrap();
+                zip.finish().unwrap();
+            } else {
+                f.file(&format!("Fantasy/{old}{placeholder}"), body);
+                f.file("Fantasy/Obsidian/body.stl", b"same resident member");
+            }
+        };
+        write_original_path(b"original bytes");
+        let folder = f.root.join("Fantasy");
+        let original_file = folder.join(format!("{old}{placeholder}"));
+        let renamed_file = folder.join(format!("{renamed}{placeholder}"));
         #[cfg(windows)]
-        mark_fixture_offline(&original_file);
+        set_fixture_offline(&original_file, true);
         scan_with_synthetic_offline(&f, std::slice::from_ref(&original_file));
         let (original, hash) = model(&f, old);
         assert_eq!(hash, None);
+        assert!(indexed(&f, original, "fantasy"));
         correct_model(&f, original);
+        check_corrections(&f, original);
         if !placeholder.is_empty() {
             // A live copy with the exact same bytes is not evidence of a move.
-            f.file("Copy/head.stl", b"original bytes");
-            f.file("Copy/body.stl", b"same resident member");
+            f.file("Fantasy/Copy/head.stl", b"original bytes");
+            f.file("Fantasy/Copy/body.stl", b"same resident member");
         }
-        fs::rename(f.root.join(old), f.root.join(renamed)).unwrap();
+        fs::rename(folder.join(old), folder.join(renamed)).unwrap();
         scan_with_synthetic_offline(&f, std::slice::from_ref(&renamed_file));
         let (destination, hash) = model(&f, renamed);
         assert_eq!(hash, None);
@@ -594,24 +623,41 @@ fn unresolved_renames_keep_corrections_without_restoring_them_to_a_copy_or_repla
             assert!(model(&f, "Copy").1.is_some());
         }
         // Recreate the original URI with different bytes of the same length.
-        f.file(&format!("{old}{placeholder}"), b"replaced bytes");
-        if !placeholder.is_empty() {
-            f.file("Obsidian/body.stl", b"same resident member");
-        }
+        write_original_path(b"replaced bytes");
         #[cfg(windows)]
-        mark_fixture_offline(&original_file);
-        scan_with_synthetic_offline(&f, &[original_file, renamed_file]);
+        set_fixture_offline(&original_file, true);
+        scan_with_synthetic_offline(&f, &[original_file.clone(), renamed_file.clone()]);
         let (replacement, hash) = model(&f, old);
         assert_eq!(hash, None);
-        let has_override = |id| {
-            f.db.get_model_detail(id)
-                .unwrap()
-                .tags
-                .iter()
-                .any(|tag| tag.origin == TagOrigin::UserOverride)
-        };
-        assert!(!has_override(destination));
-        assert!(!has_override(replacement));
+
+        // The files become resident outside the scanner. Rescan through the real pipeline.
+        #[cfg(windows)]
+        for path in [&original_file, &renamed_file] {
+            set_fixture_offline(path, false);
+        }
+        let before = snapshot(&f.root);
+        for _ in 0..2 {
+            scan(&f, &OsMetadataInspector);
+            let (id, hash) = model(&f, renamed);
+            assert_eq!(id, destination);
+            let hash = hash.unwrap();
+            let (id, other_hash) = model(&f, old);
+            assert_eq!(id, replacement);
+            assert_ne!(other_hash.unwrap(), hash);
+            if !placeholder.is_empty() {
+                assert_eq!(model(&f, "Copy").1.as_deref(), Some(hash.as_str()));
+            }
+            for id in [destination, replacement] {
+                let detail = f.db.get_model_detail(id).unwrap();
+                assert!(detail
+                    .tags
+                    .iter()
+                    .any(|tag| tag.slug == "fantasy" && tag.origin == TagOrigin::Auto));
+                assert!(!detail.tags.iter().any(|tag| tag.slug == "artisan_guild"));
+                assert!(indexed(&f, id, "fantasy"));
+            }
+        }
+        assert_eq!(snapshot(&f.root), before);
         f.db.with_reader(|c| {
             // Check exclusions too; visible tags alone cannot detect misapplied exclusions.
             assert_eq!(
@@ -657,6 +703,59 @@ fn unresolved_renames_keep_corrections_without_restoring_them_to_a_copy_or_repla
         })
         .unwrap();
     }
+}
+
+#[test]
+fn removing_and_readding_source_preserves_unresolved_corrections_without_retaining_its_path() {
+    let mut f = Fixture::new();
+    f.file("Fantasy/Placeholder.stl", b"placeholder");
+    f.file("Resident.stl", b"resident");
+    let path = f.root.join("Fantasy/Placeholder.stl");
+    let before = snapshot(&f.root);
+    #[cfg(windows)]
+    set_fixture_offline(&path, true);
+    scan_with_synthetic_offline(&f, std::slice::from_ref(&path));
+    let (placeholder, hash) = model(&f, "Placeholder.stl");
+    assert_eq!(hash, None);
+    let (resident, hash) = model(&f, "Resident.stl");
+    let hash = hash.unwrap();
+    correct_model(&f, placeholder);
+    correct_model(&f, resident);
+
+    f.db.remove_source(f.source).unwrap();
+    assert!(f.db.list_sources().unwrap().is_empty());
+    assert!(!indexed(&f, resident, "artisan guild"));
+    assert!(matches!(
+        f.db.get_model_detail(placeholder),
+        Err(IpcError::ModelNotFound)
+    ));
+    f.db.with_reader(|c| {
+        let mut stmt = c.prepare(
+            "SELECT t.slug, u.is_excluded FROM unresolved_model_overrides u
+             JOIN tags t ON t.id=u.tag_id
+             WHERE former_model_id=?1 AND canonical_uri='' AND json_extract(evidence_json,'$.source')='user_override'
+             ORDER BY t.slug",
+        )?;
+        let saved = stmt.query_map([placeholder], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(saved, [("artisan_guild".into(), false), ("fantasy".into(), true)]);
+        assert_eq!(c.query_row("SELECT count(*) FROM unresolved_model_overrides", [], |r| r.get::<_, i64>(0))?, 2);
+        Ok(())
+    }).unwrap();
+    assert_registered(&f, &hash, "fantasy", true);
+
+    f.source = f.db.add_local_source(&f.root, None).unwrap();
+    scan_with_synthetic_offline(&f, std::slice::from_ref(&path));
+    #[cfg(windows)]
+    set_fixture_offline(&path, false);
+    scan(&f, &OsMetadataInspector);
+    let (placeholder, new_hash) = model(&f, "Placeholder.stl");
+    assert!(new_hash.is_some());
+    assert!(indexed(&f, placeholder, "fantasy"));
+    assert!(!indexed(&f, placeholder, "artisan guild"));
+    assert_eq!(registry(&f, &new_hash.unwrap(), "fantasy"), None);
+    check_corrections(&f, model(&f, "Resident.stl").0);
+    assert_eq!(snapshot(&f.root), before);
 }
 
 #[test]
