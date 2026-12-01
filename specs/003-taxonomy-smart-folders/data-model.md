@@ -90,13 +90,14 @@ Tabella definita in `001_initial_schema.sql`:
 **Schema `evidence_json`:**
 ```json
 {
-  "version": 1,
+  "version": 2,
   "source": "path | file_structure | creator_prior | title | mixed_rule | fallback | user_override",
   "token": "Resina/Artisan_Guild",
   "weight": 0.92,
   "motivationIt": "Ereditato da cartella 'Resina/Artisan_Guild' e file .lys"
 }
 ```
+- `version` = `TAXONOMY_RULES_VERSION` (`2`): vale sia per i tag `'auto'` del classificatore sia per i tag `'user_override'` (`override_evidence`).
 - Quando `origin = 'user_override'` e `is_excluded = 0`: `motivationIt` = `"Aggiunto manualmente dall'utente"`.
 - Quando `origin = 'user_override'` e `is_excluded = 1`: `motivationIt` = `"Escluso dall'utente"`.
 
@@ -111,14 +112,14 @@ Tabella definita in `001_initial_schema.sql`:
 | `fingerprint` | `TEXT NOT NULL` | Impronta aggregata `models.fingerprint` (`BLAKE3` per `folder_pack`/`single_file`/`zip_archive`) |
 | `tag_id` | `INTEGER NOT NULL` | `REFERENCES tags(id) ON DELETE CASCADE` |
 | `is_excluded` | `INTEGER NOT NULL DEFAULT 0` | `0` = aggiunta manuale persistente; `1` = esclusione permanente |
-| `updated_at` | `INTEGER NOT NULL` | Unix timestamp dell'ultima modifica utente |
+| `updated_at` | `INTEGER NOT NULL` | Ultima modifica utente in **microsecondi Unix** per le nuove scritture (`next_override_timestamp`); le righe legacy precedenti al passaggio ai microsecondi sono in **secondi Unix** e ordinano quindi sempre prima delle nuove a parità di `tag_id` |
 
 **Regole di sincronizzazione immediata e differita:**
 1. **`override_model_tag` con `models.fingerprint IS NOT NULL`:** scrive su `model_tags` e immediatamente upsert su `fingerprint_overrides` nella medesima transazione.
 2. **`override_model_tag` con `models.fingerprint IS NULL`** (es. segnaposto *Online-Only* o modello in attesa di Passata 2): scrive immediatamente su `model_tags` (`origin = 'user_override'`); nessun accesso ai file.
 3. **Flush differito e riconciliazione (`finish_scan` / `reconcile_move`):**
-   - Appena Passata 2 calcola `models.fingerprint` per un modello che ha righe `model_tags` con `origin = 'user_override'`, queste vengono esportate in `fingerprint_overrides` (`ON CONFLICT(fingerprint, tag_id) DO UPDATE` basato su timestamp più recente).
-   - Quando viene rilevato un modello (nuovo percorso o `reconcile_move`) con `fingerprint` presente in `fingerprint_overrides`, tutte le righe corrispondenti vengono applicate a `model_tags` con `origin = 'user_override'` e `confidence = 1.0`, sovrascrivendo eventuali tag `auto` conflittuali.
+   - Appena Passata 2 calcola `models.fingerprint` per un modello che ha righe `model_tags` con `origin = 'user_override'`, queste vengono esportate in `fingerprint_overrides` (`ON CONFLICT(fingerprint, tag_id) DO UPDATE` basato su timestamp più recente). L'export usa `coalesce(editedAt, 0)` dall'`evidence_json`, quindi una riga senza timestamp non sostituisce mai un intento verificato, e **salta le righe ripristinate** (`evidence_json.restored = true`: una riga ripristinata non conta mai come nuova modifica utente e non viene mai riesportata).
+   - Quando viene rilevato un modello (nuovo percorso o `reconcile_move`) con `fingerprint` presente in `fingerprint_overrides`, le righe corrispondenti vengono applicate a `model_tags` con `origin = 'user_override'` e `confidence = 1.0`, sovrascrivendo eventuali tag `auto` conflittuali, **salvo guardia copie**: se esiste un'altra copia **residente** (`NOT has_cloud_placeholder`) con la stessa impronta, il ripristino viene saltato per non riattribuire correzioni a contenuti ambigui (nessun replay su move ambigui, copie residenti o sostituti). Le righe ripristinate portano `evidence_json.restored = true` (senza `editedAt`).
 
 ---
 
