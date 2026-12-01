@@ -541,7 +541,14 @@ mod tests {
                     ))
                 },
             )?;
-            assert_eq!(row, (1, "FDM Bracket".into(), true));
+            assert_eq!(
+                row,
+                (
+                    meshcatalog_core::taxonomy::TAXONOMY_RULES_VERSION,
+                    "FDM Bracket".into(),
+                    true,
+                )
+            );
             Ok(())
         })
         .unwrap();
