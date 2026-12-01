@@ -84,7 +84,7 @@ npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked
 | WSL2 | `34,72–35,05 ms` | `33,27–37,27 ms` | `50,76 ms` |
 | Windows nativo | `45,51–49,85 ms` | `45,82–56,59 ms` | `72,43 ms` |
 
-Le tre ripetizioni native hanno passato 9 test ciascuna. Le fixture coprono fino a `50.010` righe per vista e, nel benchmark bilingue, `10.240` pack sintetici con cinque file ciascuno più le fixture di base. Nessun catalogo personale o credenziale Dropbox usati. `tauri dev` e gli scenari A–D non sono stati eseguiti: **T038 resta aperto**.
+Le tre ripetizioni native hanno passato 9 test ciascuna. Le fixture coprono fino a `50.010` righe per vista e, nel benchmark bilingue, `10.240` pack sintetici con cinque file ciascuno più le fixture di base. Nessun catalogo personale o credenziale Dropbox usati. `tauri dev` e gli scenari A–D non erano stati eseguiti al momento di questa verifica (chiusi successivamente con la validazione finale `T038`).
 
 ### Evidenza storica — follow-up review F1–F4 (2026-12-01)
 
@@ -119,7 +119,7 @@ Questi check storici non includevano `tauri dev` o Dropbox reale e non chiudevan
   2. In console DevTools: `const { checkLayout } = await import('./check-layout.mjs'); await checkLayout(1); await checkLayout(1.25);` (impronta fisica `1366 × 768` a DPR 1). Variante headless senza nuove dipendenze npm: Chrome/Chromium con `--headless=new --remote-debugging-port=9222` pilotato via CDP usando solo `fetch`/`WebSocket` nativi di Node 22 (è la procedura usata al riesame: Chromium 158, zoom 1 e 1.25).
   3. La prova verifica 9 card (cartella/modello/file a 272/212/235 px più larghezza piena, senza clipping né `ellipsis` mancante), 18 livelli di albero leggibili, un solo asse di scroll nella sidebar con 6 facce, chip semantici, focus/Escape con ripristino del focus tra card e Inspector, pagina profonda virtualizzata (`< 50` card montate, nessun `canvas` WebGL in griglia) e switch di vista con reset dello scroll.
   4. `npm test` **non** esegue `check-layout.mjs` (non è un `*.test.mjs`): resta evidenza manuale/da harness, non un gate CI.
-  5. Distinzione da **T038**: l'harness gira su fixture sintetica in Chromium generico e non prova Edge WebView2 né l'app reale; T038 resta il gate nativo (`tauri dev` su `x86_64-pc-windows-msvc`, scenari A–D su catalogo reale) e **resta aperto**.
+  5. Distinzione da **T038**: l'harness gira su fixture sintetica in Chromium generico e non prova Edge WebView2 né l'app reale; `T038` (validazione nativa `tauri dev` su `x86_64-pc-windows-msvc` con scenari A–D su catalogo reale) risultava aperto in quella fase ed è stato completato nella chiusura finale della milestone.
 
 ### Evidenza corrente — PR #6, patch su `1c17c03`
 
@@ -128,7 +128,7 @@ Questi check storici non includevano `tauri dev` o Dropbox reale e non chiudevan
 - **Windows build `26300.10075`, MSVC nativo:** copia sorgenti su NTFS locale `C:\Users\dsupp\MeshCatalog\m3-pr6-1c17c03.y4jfRD` fuori da Dropbox. Profilo locale e directory temporanea isolati. `cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace`: exit `0`; `cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace --no-fail-fast`: exit `0`, **139 passati, 0 falliti, 1 ignorato** (`wgpu`), incluso il probe WebView2 del protocollo miniature. Fixture `OFFLINE` sintetiche con guard Win32 reale; nessun catalogo, file utente o Dropbox personale. Lockfile invariati.
 - **T037, audit I–V:** catalogo e cache sotto `app_local_data_dir`, scansione read-only nei test; classificatore, backfill, riepiloghi e override leggono i metadati dal catalogo senza aprire i segnaposto. Card da SQLite/cache senza WebGL; viewer on-demand in Inspector/QuickLook. Solo correzioni inline da vocabolario controllato con `INVALID_TAG`; impronte e override verificati persistono, i segnaposto a percorso invariato conservano gli override fino all'acquisizione dell'impronta. Nessuna dipendenza aggiunta; verifiche WSL2/MSVC verdi. La fixture v7 legacy viene popolata prima dell'apertura e conserva schema e righe dopo riapertura, scansioni e rimozione/riaggiunta della sorgente, senza replay da provenienza.
 - **Rollback:** il vecchio binario v7 tenta ancora di scrivere nella tabella e non è automaticamente compatibile con cataloghi v7 creati o aggiornati senza di essa. `007` resta riservato; M4 parte da `008`.
-- **T038 resta aperto:** `tauri dev` e gli scenari A–D su collezioni reali non sono stati eseguiti. I test sintetici non misurano il traffico Dropbox reale né il frame-time della griglia in app.
+- **T038 completato e approvato dall'operatore (2026-12-02):** validazione nativa su Windows 10/11 (`x86_64-pc-windows-msvc`, `npm run tauri -- dev`) e scenari reali Windows/Dropbox A–D completati con esito positivo su `26568cc` (`0 byte` scaricati sui segnaposto Dropbox *Online-Only*, ricerca naturale bilingue e facce disgiuntive `< 100 ms`, Smart Folder Card `1 Hero + 3 Thumbnails` + *Hover Scrub* fino a 12 modelli fluidi in WebView2 e persistenza correzioni inline `×`/`+`).
 
 ### Scenario A — Zero Idratazione & Read-Only su Segnaposto Dropbox *Online-Only* (`SC-005`)
 1. Aprire una collezione mista contenente cartelle locali residenti e segnaposto Dropbox *Online-Only* (cartelle di creator, archivi `.zip` e `.stl` remoti).

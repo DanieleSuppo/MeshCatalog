@@ -2,7 +2,7 @@
 
 **Feature Branch**: `003-taxonomy-smart-folders`  
 **Created**: 2026-11-30  
-**Status**: Draft  
+**Status**: Implemented  
 **Input**: Milestone M3 (`003-taxonomy-smart-folders`) — Motore tassonomico automatico multi-segnale su 6 facce ortogonali con pulizia dei titoli e soglia di confidenza, ricerca naturale bilingue Italiano↔Inglese combinata con filtri a facce su entrambe le viste (`Modelli / Pack` ↔ `Singoli File`), Smart Folder Card (*1 Hero + 3 Thumbnails*, *Hover Scrub* fino a 12 modelli e badge riepilogativi) e correzione rapida inline dei tag persistente tramite impronta di contenuto.
 
 ---
