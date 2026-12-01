@@ -85,12 +85,15 @@ before(async () => {
       result.files.push({ ...mesh, id: 97, ext: '3mf', filename: 'piastra_plate_1.gcode.3mf', relPath: 'piastra_plate_1.gcode.3mf', geometry: null });
       Object.assign(mesh, meshOverrides);
       result.fileCount = result.files.length;
-      if (packOnlineOnly || zipEntryOnlineOnly) result.files.forEach(file => { file.storageState = 'cloud_placeholder'; });
+      if (packOnlineOnly || zipEntryOnlineOnly) result.files.forEach(file => {
+        file.storageState = zipEntryOnlineOnly === 'dropbox_remote' ? 'dropbox_remote' : 'cloud_placeholder';
+      });
     }
     if (command === 'search_catalog' && result.items.length) {
       if (args.query.viewMode === 'models') result.items[0].heroThumbnail = thumb;
       else if (zipEntryOnlineOnly) {
-        Object.assign(result.items[0], { id: 91, modelId: 20, parentArchiveId: 89, filename: 'pezzo.stl', relPath: 'pezzo.stl', ext: 'stl', storageState: 'cloud_placeholder', thumbnail: thumb });
+        const filename = zipEntryOnlineOnly === 'dropbox_remote' ? 'remoto.stl' : 'pezzo.stl';
+        Object.assign(result.items[0], { id: 91, modelId: 20, parentArchiveId: 89, filename, relPath: filename, ext: 'stl', storageState: zipEntryOnlineOnly === 'dropbox_remote' ? 'dropbox_remote' : 'cloud_placeholder', thumbnail: thumb });
       } else Object.assign(result.items[0], { storageState: imageOnlineOnly ? 'cloud_placeholder' : 'local_resident', thumbnail: { ...thumb, id: 43, frameCount: 1, width: 256 } });
     }
     return result;
@@ -305,6 +308,35 @@ test('Online-Only archive member gets a grid badge and blocks QuickLook before v
   await until(() => !$('dialog'), 'Close QuickLook');
   zipEntryOnlineOnly = false;
   await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
+});
+
+test('Dropbox remote piece uses Cloud labels without claiming it is a local placeholder', async () => {
+  zipEntryOnlineOnly = 'dropbox_remote';
+  try {
+    (await until(() => button('Singoli File'), 'Render view controls')).click();
+    await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
+    await until(() => {
+      const folder = button('Atelier', $('main'));
+      if (!folder) return button('remoto.stl', $('main'));
+      folder.click();
+      return true;
+    }, 'Enter source or show remote piece');
+    const piece = await until(() => button('remoto.stl', $('main')), 'Show remote piece');
+    assert.equal(piece.querySelector('.cloud-badge')?.textContent, 'Cloud');
+    const before = calls.length;
+    piece.click();
+    await until(() => $('#inspector .notice')?.textContent.includes('remoto'), 'Show remote Inspector notice');
+    assert.equal($('#inspector .cloud-badge')?.textContent, 'Cloud');
+    spaceOnSelectedCard();
+    await until(() => $('dialog .notice')?.textContent.includes('remoto'), 'Show remote QuickLook notice');
+    assert.doesNotMatch($('dialog').textContent, /Online-Only/);
+    assert.ok(!calls.slice(before).some(([name]) => /^load_.*_viewer$/.test(name)));
+    key($('dialog'), 'Escape');
+    await until(() => !$('dialog'), 'Close QuickLook');
+  } finally {
+    zipEntryOnlineOnly = false;
+    await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
+  }
 });
 
 test('Space opens standalone 2D with no model detail IPC and never loads Online-Only bytes', async () => {

@@ -520,6 +520,145 @@ fn mixed_pack_does_not_export_partial_fingerprint_and_keeps_corrections_after_co
     assert_eq!(snapshot(&f.root), before);
 }
 
+// On Windows exercise the production Win32 guard on a synthetic NTFS OFFLINE file.
+#[cfg(windows)]
+fn mark_fixture_offline(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_OFFLINE};
+
+    let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
+    assert_ne!(
+        unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) },
+        0,
+        "{}: {}",
+        path.display(),
+        io::Error::last_os_error()
+    );
+}
+
+fn scan_with_synthetic_offline(f: &Fixture, paths: &[PathBuf]) {
+    use meshcatalog_core::scanner::attr_guard::FILE_ATTRIBUTE_OFFLINE;
+    #[cfg(windows)]
+    {
+        for path in paths {
+            let flags = OsMetadataInspector.inspect(path).unwrap().flags;
+            assert_ne!(flags.file_attributes & FILE_ATTRIBUTE_OFFLINE, 0);
+        }
+        scan(f, &OsMetadataInspector);
+    }
+    #[cfg(not(windows))]
+    scan(
+        f,
+        &MockMetadataInspector::new(paths.iter().cloned().map(|path| {
+            (
+                path,
+                RawWin32AttrFlags {
+                    file_attributes: FILE_ATTRIBUTE_OFFLINE,
+                    reparse_tag: None,
+                    is_symlink: false,
+                },
+            )
+        })),
+    );
+}
+
+#[test]
+fn unresolved_renames_keep_corrections_without_restoring_them_to_a_copy_or_replacement() {
+    for (old, renamed, placeholder) in [
+        ("Obsidian", "Ivory", "/head.stl"),
+        ("Obsidian.zip", "Ivory.zip", ""),
+    ] {
+        let f = Fixture::new();
+        f.file(&format!("{old}{placeholder}"), b"original bytes");
+        if !placeholder.is_empty() {
+            f.file("Obsidian/body.stl", b"same resident member");
+        }
+        let original_file = f.root.join(format!("{old}{placeholder}"));
+        let renamed_file = f.root.join(format!("{renamed}{placeholder}"));
+        #[cfg(windows)]
+        mark_fixture_offline(&original_file);
+        scan_with_synthetic_offline(&f, std::slice::from_ref(&original_file));
+        let (original, hash) = model(&f, old);
+        assert_eq!(hash, None);
+        correct_model(&f, original);
+        if !placeholder.is_empty() {
+            // A live copy with the exact same bytes is not evidence of a move.
+            f.file("Copy/head.stl", b"original bytes");
+            f.file("Copy/body.stl", b"same resident member");
+        }
+        fs::rename(f.root.join(old), f.root.join(renamed)).unwrap();
+        scan_with_synthetic_offline(&f, std::slice::from_ref(&renamed_file));
+        let (destination, hash) = model(&f, renamed);
+        assert_eq!(hash, None);
+        if !placeholder.is_empty() {
+            assert!(model(&f, "Copy").1.is_some());
+        }
+        // Recreate the original URI with different bytes of the same length.
+        f.file(&format!("{old}{placeholder}"), b"replaced bytes");
+        if !placeholder.is_empty() {
+            f.file("Obsidian/body.stl", b"same resident member");
+        }
+        #[cfg(windows)]
+        mark_fixture_offline(&original_file);
+        scan_with_synthetic_offline(&f, &[original_file, renamed_file]);
+        let (replacement, hash) = model(&f, old);
+        assert_eq!(hash, None);
+        let has_override = |id| {
+            f.db.get_model_detail(id)
+                .unwrap()
+                .tags
+                .iter()
+                .any(|tag| tag.origin == TagOrigin::UserOverride)
+        };
+        assert!(!has_override(destination));
+        assert!(!has_override(replacement));
+        f.db.with_reader(|c| {
+            // Check exclusions too; visible tags alone cannot detect misapplied exclusions.
+            assert_eq!(
+                c.query_row(
+                    "SELECT count(*) FROM model_tags WHERE origin='user_override'",
+                    [],
+                    |r| r.get::<_, i64>(0)
+                )?,
+                0
+            );
+            assert_eq!(
+                c.query_row("SELECT count(*) FROM fingerprint_overrides", [], |r| r
+                    .get::<_, i64>(0))?,
+                0
+            );
+            let mut stmt = c.prepare(
+                "SELECT canonical_uri, t.slug, u.is_excluded FROM unresolved_model_overrides u
+                 JOIN tags t ON t.id=u.tag_id
+                 WHERE former_model_id=?1 AND json_extract(u.evidence_json,'$.source')='user_override'
+                 ORDER BY t.slug",
+            )?;
+            let saved = stmt
+                .query_map([original], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, bool>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(saved.len(), 2);
+            assert!(saved
+                .iter()
+                .all(|(uri, _, _)| uri.ends_with(&format!("/{old}"))));
+            assert_eq!(
+                saved
+                    .iter()
+                    .map(|(_, slug, excluded)| (slug.as_str(), *excluded))
+                    .collect::<Vec<_>>(),
+                [("artisan_guild", false), ("fantasy", true)]
+            );
+            Ok(())
+        })
+        .unwrap();
+    }
+}
+
 #[test]
 fn provisional_destination_correction_survives_move_reconciliation() {
     let f = Fixture::new();

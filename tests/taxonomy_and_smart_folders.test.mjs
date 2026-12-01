@@ -224,6 +224,16 @@ test('US3: each badge describes the recursive counts and the actual origin', asy
   }
 });
 
+test('US3: cloud origin and local placeholders have distinct badges', async () => {
+  for (const [originKind, hasCloudPlaceholder, badge] of [
+    ['local', false, null], ['cloud', false, 'Cloud'],
+    ['mixed', false, 'Cloud'], ['mixed', true, 'Cloud / Online-Only'],
+  ]) {
+    await render(FolderCard, { folder: { ...folder, originKind, hasCloudPlaceholder } });
+    assert.equal($('.cloud-badge')?.textContent ?? null, badge);
+  }
+});
+
 test('US3: horizontal scrub selects at most twelve cached models, ignores touch and restores the mosaic', async t => {
   const contexts = t.mock.method(window.HTMLCanvasElement.prototype, 'getContext', () => null);
   await render(FolderCard, { folder });

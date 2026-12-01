@@ -156,6 +156,32 @@ fn natural_queries_use_tags_phrases_and_safe_prefixes() {
 }
 
 #[test]
+fn symbol_only_text_does_not_disable_an_active_facet() {
+    let (_tmp, db) = catalog(false);
+    for text in ["-", "🔥", "("] {
+        let mut q = query(text);
+        q.folder_id = Some(2);
+        let no_facets = db.search_catalog(&q).unwrap();
+        assert_eq!((no_facets.total_models, no_facets.total_files), (0, 0));
+        assert!(no_facets.items.is_empty() && no_facets.subfolders.is_empty());
+
+        q.facets.insert("print_tech".into(), vec!["resin".into()]);
+        for (view, expected) in [
+            (ViewMode::Models, &[1, 3, 5][..]),
+            (ViewMode::Files, &[11, 12, 31, 51, 52][..]),
+        ] {
+            q.view_mode = view;
+            let filtered = db.search_catalog(&q).unwrap();
+            assert_eq!(ids(&filtered), expected, "{text}");
+            assert_eq!((filtered.total_models, filtered.total_files), (3, 5));
+            assert!(filtered.subfolders.is_empty());
+            // Facet counts are in models in either view, independent of file fan-out.
+            assert_eq!(counts(&filtered, "print_tech")[0], ("resin", 3));
+        }
+    }
+}
+
+#[test]
 fn facets_apply_or_and_and_disjunctive_counts_in_scope() {
     let (_tmp, db) = catalog(false);
     let mut q = query("");

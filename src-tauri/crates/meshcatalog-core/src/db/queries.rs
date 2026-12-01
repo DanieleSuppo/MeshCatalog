@@ -71,7 +71,10 @@ impl Database {
         let start = Instant::now();
         let browse = query.text.trim().is_empty();
         let groups = parse_bilingual_query(&query.text);
-        let filtered = !browse || query.facets.values().any(|slugs| !slugs.is_empty());
+        let has_facets = query.facets.values().any(|slugs| !slugs.is_empty());
+        let filtered = !browse || has_facets;
+        // Symbol-only input alone matches nothing, but cannot disable facet-only filtering.
+        let matchable = browse || !groups.is_empty() || has_facets;
         let mut page = SearchResultPage {
             total_models: 0,
             total_files: 0,
@@ -91,7 +94,7 @@ impl Database {
                 ViewMode::Models => &models,
                 ViewMode::Files => &files,
             };
-            if browse || !groups.is_empty() {
+            if matchable {
                 if filtered || query.folder_id.is_some() {
                     let (count, items) = selection.count_and_items(&tx, query, &facets)?;
                     page.items = items;
@@ -113,7 +116,7 @@ impl Database {
                     page.subfolders = subfolders(&tx, query)?;
                 }
             }
-            let counts = if (!browse && groups.is_empty()) || !has_active_tags(&tx)? {
+            let counts = if !matchable || !has_active_tags(&tx)? {
                 BTreeMap::new()
             } else if !filtered && query.folder_id.is_some() {
                 Selection::new(query, query.view_mode, true, &groups).facet_counts(&tx, &facets)?

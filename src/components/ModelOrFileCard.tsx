@@ -10,13 +10,14 @@ export function ModelOrFileCard({ item, selected, onInspect }: {
   const title = model ? item.displayTitle : item.filename;
   const path = model ? item.relativePath : item.relPath;
   const ext = model ? item.primaryExt : item.ext;
-  const cloud = model ? item.hasCloudPlaceholder : item.storageState === 'cloud_placeholder';
+  const placeholder = model ? item.hasCloudPlaceholder : item.storageState === 'cloud_placeholder';
+  const cloud = placeholder || (!model && item.storageState === 'dropbox_remote');
   const content = <>
     <ThumbnailPreview thumb={model ? item.heroThumbnail : item.thumbnail} scrub />
-    <span className="card-line"><span className="format-badge">{ext?.toUpperCase() || 'PACK'}</span><span className="kind-label">{model ? containers[item.containerKind] : cloud ? 'File' : storage[item.storageState]}</span></span>
+    <span className="card-line"><span className="format-badge">{ext?.toUpperCase() || 'PACK'}</span><span className="kind-label">{model ? containers[item.containerKind] : placeholder ? 'File' : storage[item.storageState]}</span></span>
     <strong className="card-title truncate" title={title}>{title}</strong>
     <span className="card-path truncate" title={path}>{path || 'Radice sorgente'}</span>
-    <span className="card-foot"><span>{model ? `${formatNumber(item.fileCount)} file · ` : ''}{formatBytes(model ? item.totalBytes : item.sizeBytes)}</span>{cloud && <CloudBadge />}</span>
+    <span className="card-foot"><span>{model ? `${formatNumber(item.fileCount)} file · ` : ''}{formatBytes(model ? item.totalBytes : item.sizeBytes)}</span>{cloud && <CloudBadge placeholder={placeholder} />}</span>
   </>;
   return id === null ? <article className="catalog-card item-card" role="button" tabIndex={0} aria-label={title}
     aria-controls="inspector" aria-pressed={selected} onClick={() => onInspect(null)}

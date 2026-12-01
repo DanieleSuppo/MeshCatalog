@@ -62,7 +62,7 @@ export function FolderCard({ folder, onOpen }: { folder: FolderCardDto; onOpen: 
         {folder.resinModelCount > 0 && <span className="folder-badge" data-tech="resin">Resina {formatNumber(folder.resinModelCount)}</span>}
         {folder.fdmModelCount > 0 && <span className="folder-badge" data-tech="fdm">FDM {formatNumber(folder.fdmModelCount)}</span>}
       </span>
-      <span className="card-foot"><span>{formatNumber(folder.nestedFolderCount)} {folder.nestedFolderCount === 1 ? 'sottocartella' : 'sottocartelle'}</span>{folder.hasCloudPlaceholder && <CloudBadge />}</span>
+      <span className="card-foot"><span>{formatNumber(folder.nestedFolderCount)} {folder.nestedFolderCount === 1 ? 'sottocartella' : 'sottocartelle'}</span>{(folder.hasCloudPlaceholder || folder.originKind !== 'local') && <CloudBadge placeholder={folder.hasCloudPlaceholder} />}</span>
     </span>
   </button>;
 }

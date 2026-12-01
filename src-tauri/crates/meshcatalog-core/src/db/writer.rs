@@ -307,7 +307,7 @@ pub(crate) fn write_groups(
           .collect::<Result<Vec<_>, _>>()?;
         for (id, uri) in empty {
             if !history.contains_key(source_relative(&root, &uri)?) {
-                delete_model(&tx, id)?;
+                delete_unmatched_model(&tx, id)?;
             }
         }
         let mut visibility = tx.prepare_cached(
@@ -642,7 +642,7 @@ pub(crate) fn finish_scan(
             }
         }
         for id in obsolete {
-            delete_model(&tx, id)?;
+            delete_unmatched_model(&tx, id)?;
         }
         let folders = tx
             .prepare("SELECT id,rel_path FROM folders WHERE source_id=?1 ORDER BY rel_path DESC")?
@@ -704,6 +704,18 @@ fn delete_disk_files(tx: &Transaction<'_>, ids: &[i64]) -> rusqlite::Result<()> 
         files.execute([id])?;
     }
     Ok(())
+}
+
+fn delete_unmatched_model(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
+    // Neither the old URI nor a stale/partial fingerprint can identify a new model.
+    tx.prepare_cached(
+        "INSERT INTO unresolved_model_overrides(canonical_uri,former_model_id,tag_id,is_excluded,evidence_json,archived_at)
+         SELECT m.canonical_uri,m.id,mt.tag_id,mt.is_excluded,mt.evidence_json,?2
+         FROM models m JOIN model_tags mt ON mt.model_id=m.id
+         WHERE m.id=?1 AND (m.fingerprint IS NULL OR m.has_cloud_placeholder) AND mt.origin='user_override'",
+    )?
+    .execute(params![id, unix_seconds(SystemTime::now())])?;
+    delete_model(tx, id)
 }
 
 fn delete_model(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {

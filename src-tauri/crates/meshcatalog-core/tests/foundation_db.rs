@@ -62,7 +62,7 @@ fn database_reopens_without_losing_data_and_readers_cannot_write() {
     let db = Database::open(&path).unwrap();
     db.with_writer(|writer| {
         assert_eq!(writer.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
-        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 6)] {
+        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 7)] {
             assert_eq!(writer.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?, value);
         }
         let tx = writer.transaction()?;
@@ -344,6 +344,45 @@ fn upgrades_real_v4_and_resumes_geometry_without_replacing_embedded_thumbnails()
 }
 
 #[test]
+fn upgrades_v6_without_rewriting_live_or_fingerprint_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let v6 = Connection::open(&path).unwrap();
+    for migration in [
+        include_str!("../migrations/001_initial_schema.sql"),
+        include_str!("../migrations/002_allow_unassociated_images.sql"),
+        include_str!("../migrations/003_folder_visibility.sql"),
+        include_str!("../migrations/004_m2_thumbnails_and_geometry.sql"),
+        include_str!("../migrations/005_m2_zup_and_sliced_3mf.sql"),
+        include_str!("../migrations/006_m3_taxonomy_and_smart_folders.sql"),
+    ] {
+        v6.execute_batch(migration).unwrap();
+    }
+    v6.execute_batch("PRAGMA user_version=6;
+        INSERT INTO sources(id,kind,name,root_uri,created_at) VALUES (3,'local_dir','Test','local://test',0);
+        INSERT INTO models(id,source_id,container_kind,canonical_uri,display_title,raw_name,has_cloud_placeholder,updated_at)
+            VALUES (11,3,'folder_pack','local://test/pack','Archive','pack',1,0);
+        INSERT INTO tags(id,facet,slug,label_it,label_en) VALUES (42,'theme','fantasy','Fantasy','Fantasy');
+        INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json)
+            VALUES (11,42,'user_override',1,1,'{}');
+        INSERT INTO fingerprint_overrides(fingerprint,tag_id,is_excluded,updated_at) VALUES ('old-full-fingerprint',42,0,123);")
+        .unwrap();
+    drop(v6);
+    let db = Database::open(&path).unwrap();
+    db.with_reader(|c| {
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 7);
+        for (sql, expected) in [
+            ("SELECT count(*) FROM model_tags WHERE model_id=11 AND tag_id=42 AND origin='user_override' AND is_excluded=1 AND evidence_json='{}'", 1),
+            ("SELECT count(*) FROM fingerprint_overrides WHERE fingerprint='old-full-fingerprint' AND tag_id=42 AND NOT is_excluded AND updated_at=123", 1),
+            ("SELECT count(*) FROM unresolved_model_overrides", 0),
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, expected, "{sql}");
+        }
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn upgrades_v5_without_changing_catalog_ids_or_fts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.db");
@@ -372,7 +411,7 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
 
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 6);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 7);
         for sql in [
             "SELECT count(*) FROM sources WHERE id=3 AND root_uri='local://test'",
             "SELECT count(*) FROM folders WHERE id=7 AND source_id=3 AND hero_thumb_id=42 AND scrub_json IS NULL",
