@@ -16,8 +16,7 @@ sources (1) ──< (N) folders (self-ref parent_id; hero_thumb_id, preview_json
    │                                │          │
    │                                │          ├──< (N) model_tags >── (1) tags (facet, slug, label_it, label_en)
    │                                │          │                             │
-   │                                │          └──< (1) models_fts           ├──< (N) fingerprint_overrides (fingerprint, tag_id)
-   │                                │                                        └──< (N) unresolved_model_overrides (solo provenienza modello)
+   │                                │          └──< (1) models_fts           └──< (N) fingerprint_overrides (fingerprint, tag_id)
    │                                │
    └────────────────────────────────┴──< (N) files (model_id NULL solo per immagini sfuse)
                                                 └──< (N) file_references
@@ -42,14 +41,16 @@ CREATE INDEX idx_model_tags_model ON model_tags(model_id, is_excluded);
 
 **Compatibilità Upgrade M1/M2 $\rightarrow$ M3:**
 - Tutti i record esistenti in `sources`, `folders`, `models`, `files`, `thumbnails`, `file_references`, `models_fts` e `files_fts` mantengono intatti i rispettivi `id`, `uri`, `hero_thumb_id`, `thumb_id` e `fingerprint`.
-- I modelli già indicizzati ereditano `taxonomy_version = 0` e `scrub_json = NULL`; all'avvio di M3 il servizio background esegue la classificazione automatica incrementale (`taxonomy_version = 0 -> 1`) e ricalcola `folders.hero_thumb_id`, `folders.preview_json`, `folders.scrub_json` e `folders.summary_json` con **0 byte** scaricati su `cloud_placeholder`.
+- I modelli già indicizzati ereditano `taxonomy_version = 0` e `scrub_json = NULL`; all'avvio di M3 il servizio background esegue la classificazione automatica incrementale (`taxonomy_version < TAXONOMY_RULES_VERSION`) e ricalcola `folders.hero_thumb_id`, `folders.preview_json`, `folders.scrub_json` e `folders.summary_json` con **0 byte** scaricati su `cloud_placeholder`.
 - L'indice `idx_models_taxonomy_version(taxonomy_version, source_id)` resta valido per ogni futuro incremento di `TAXONOMY_RULES_VERSION` senza richiedere nuove migrazioni parziali.
 
 ---
 
-### Migrazione additiva `007_unresolved_model_overrides.sql` (`user_version = 6 -> 7`)
+### Slot `007_unresolved_model_overrides.sql` (`user_version = 6 -> 7`)
 
-Crea `unresolved_model_overrides`, inizialmente vuota. Non modifica modelli, impronte, override già registrati o indici esistenti. Il [DDL di `007`](../../src-tauri/crates/meshcatalog-core/migrations/007_unresolved_model_overrides.sql) è registrato in `MIGRATIONS`; vedi §3.7 per campi e ciclo di vita.
+Il [file `007`](../../src-tauri/crates/meshcatalog-core/migrations/007_unresolved_model_overrides.sql) è il settimo elemento di `MIGRATIONS` e contiene solo un commento. I nuovi DB e gli upgrade v5/v6 arrivano a v7 senza `unresolved_model_overrides`, senza riscrivere modelli, impronte o override. Nei DB v7 che hanno già la tabella legacy, schema e righe restano intatti: nessuna lettura, scrittura o replay applicativi. M4 parte da `008`.
+
+Il vecchio binario v7 si aspetta la tabella durante rimozione di modelli o sorgenti; non è automaticamente compatibile con un DB v7 creato o aggiornato senza la tabella. Non è previsto un downgrade dello schema.
 
 ---
 
@@ -70,7 +71,7 @@ Tabella definita in `001_initial_schema.sql`:
 **Regole di integrità:**
 - Nessuna API IPC inserisce o modifica righe in `tags` su richiesta dell'utente (`FR-014`).
 - Il vocabolario viene sincronizzato all'apertura del database da `rules_v1.json` tramite upsert su `(facet, slug)` preservando `tags.id`.
-- Gli ID dei tag sono append-only: un tag ritirato non è più proposto, ma la sua riga non viene eliminata e il suo ID non viene riciclato. La FK di `unresolved_model_overrides` non ha `ON DELETE CASCADE`, per evitare di perdere correzioni se si tenta di eliminare un tag ancora referenziato.
+- Gli ID dei tag sono append-only: un tag ritirato non è più proposto, ma la sua riga non viene eliminata e il suo ID non viene riciclato.
 
 ---
 
@@ -90,14 +91,14 @@ Tabella definita in `001_initial_schema.sql`:
 **Schema `evidence_json`:**
 ```json
 {
-  "version": 2,
+  "version": 3,
   "source": "path | file_structure | creator_prior | title | mixed_rule | fallback | user_override",
   "token": "Resina/Artisan_Guild",
   "weight": 0.92,
   "motivationIt": "Ereditato da cartella 'Resina/Artisan_Guild' e file .lys"
 }
 ```
-- `version` = `TAXONOMY_RULES_VERSION` (`2`): vale sia per i tag `'auto'` del classificatore sia per i tag `'user_override'` (`override_evidence`).
+- `version` = `TAXONOMY_RULES_VERSION` (`3`) per le nuove evidenze automatiche e manuali; il backfill non riscrive le evidenze manuali preesistenti.
 - Quando `origin = 'user_override'` e `is_excluded = 0`: `motivationIt` = `"Aggiunto manualmente dall'utente"`.
 - Quando `origin = 'user_override'` e `is_excluded = 1`: `motivationIt` = `"Escluso dall'utente"`.
 
@@ -115,11 +116,11 @@ Tabella definita in `001_initial_schema.sql`:
 | `updated_at` | `INTEGER NOT NULL` | Ultima modifica utente in **microsecondi Unix** per le nuove scritture (`next_override_timestamp`); le righe legacy precedenti al passaggio ai microsecondi sono in **secondi Unix** e ordinano quindi sempre prima delle nuove a parità di `tag_id` |
 
 **Regole di sincronizzazione immediata e differita:**
-1. **`override_model_tag` con `models.fingerprint IS NOT NULL`:** scrive su `model_tags` e immediatamente upsert su `fingerprint_overrides` nella medesima transazione.
-2. **`override_model_tag` con `models.fingerprint IS NULL`** (es. segnaposto *Online-Only* o modello in attesa di Passata 2): scrive immediatamente su `model_tags` (`origin = 'user_override'`); nessun accesso ai file.
+1. **`override_model_tag` con impronta verificata** (`models.fingerprint IS NOT NULL` e nessun segnaposto): scrive su `model_tags` e immediatamente upsert su `fingerprint_overrides` nella medesima transazione.
+2. **`override_model_tag` con `models.fingerprint IS NULL`** (es. segnaposto *Online-Only* o modello in attesa di Passata 2): scrive immediatamente su `model_tags` (`origin = 'user_override'`); nessun accesso ai file. L'override resta sul modello a percorso invariato fino all'acquisizione dell'impronta. Se il modello scompare prima, le correzioni non verificate scompaiono con il record e non vengono riattribuite da URI, ID, mtime o impronta parziale. `remove_source` rimuove i record e le relative voci FTS5, ma non i file utente né gli override già registrati per impronta. Non è una cancellazione integrale dei dati locali.
 3. **Flush differito e riconciliazione (`finish_scan` / `reconcile_move`):**
    - Appena Passata 2 calcola `models.fingerprint` per un modello che ha righe `model_tags` con `origin = 'user_override'`, queste vengono esportate in `fingerprint_overrides` (`ON CONFLICT(fingerprint, tag_id) DO UPDATE` basato su timestamp più recente). L'export usa `coalesce(editedAt, 0)` dall'`evidence_json`, quindi una riga senza timestamp non sostituisce mai un intento verificato, e **salta le righe ripristinate** (`evidence_json.restored = true`: una riga ripristinata non conta mai come nuova modifica utente e non viene mai riesportata).
-   - Quando viene rilevato un modello (nuovo percorso o `reconcile_move`) con `fingerprint` presente in `fingerprint_overrides`, le righe corrispondenti vengono applicate a `model_tags` con `origin = 'user_override'` e `confidence = 1.0`, sovrascrivendo eventuali tag `auto` conflittuali, **salvo guardia copie**: se esiste un'altra copia **residente** (`NOT has_cloud_placeholder`) con la stessa impronta, il ripristino viene saltato per non riattribuire correzioni a contenuti ambigui (nessun replay su move ambigui, copie residenti o sostituti). Le righe ripristinate portano `evidence_json.restored = true` (senza `editedAt`).
+   - Un modello riconciliato da `reconcile_move` conserva le proprie assegnazioni. Per un record ricostruito senza identità attiva o spostamento riconciliato, il ripristino richiede una corrispondenza verificata in `fingerprint_overrides`. Salta gli spostamenti ambigui e non applica correzioni se esiste un'altra copia **residente** con la stessa impronta. Non sovrascrive correzioni locali. Le righe ripristinate portano `evidence_json.restored = true` (senza `editedAt`).
 
 ---
 
@@ -129,7 +130,7 @@ Tabella definita in `001_initial_schema.sql`:
 | :--- | :--- |
 | `models.display_title` | Titolo pulito calcolato dal Segnale 3 (es. `King Thror (Dwarves)`), sempre non vuoto |
 | `models.raw_name` | Nome grezzo originale invariato per tracciabilità e ricerca |
-| `models.taxonomy_version` | `0` (non classificato) o `TAXONOMY_RULES_VERSION` (`1`) |
+| `models.taxonomy_version` | `0` (non classificato), versione precedente (in attesa di backfill) o `TAXONOMY_RULES_VERSION` (`3`, guardia per l'alias ambiguo `OPR`) |
 | `models_fts.title` | `display_title || ' ' || raw_name` |
 | `models_fts.path_tokens` | Percorso relativo alla sorgente normalizzato (include cartelle non censite come creator) |
 | `models_fts.file_tokens` | Nomi ed estensioni dei file membri (`rel_path`, `ext`) |
@@ -170,24 +171,6 @@ Aggiornamento obbligatorio a `thumbs::prune_orphan_cache` (estensione di `002` �
   4. `folders.preview_json` (via `json_each(coalesce(folders.preview_json, '[]'))`)
   5. `folders.scrub_json` (via `json_each(coalesce(folders.scrub_json, '[]'))` con `json_extract(value, '$.thumbId')`)
 - Inoltre `refresh_folders` viene invocato dopo gli aggiornamenti di miniature/geometria in Passata 2 e Passata 3 prima di eseguire `prune_orphan_cache`, evitando sia falsi orfani sia riferimenti pendenti nelle Smart Folder.
-
----
-
-### 3.7 `unresolved_model_overrides` (Conservazione senza riattribuzione)
-
-| Campo | Tipo e significato |
-| :--- | :--- |
-| `id` | `INTEGER PRIMARY KEY`, identifica la riga del registro |
-| `canonical_uri` | `TEXT NOT NULL`, URI storico su sparizione da scansione; stringa vuota su rimozione esplicita, senza copiare il percorso |
-| `former_model_id` | `INTEGER NOT NULL`, ID storico senza FK verso `models`, solo per provenienza |
-| `tag_id` | `INTEGER NOT NULL REFERENCES tags(id)`, senza cascata |
-| `is_excluded` | `INTEGER NOT NULL CHECK (is_excluded IN (0, 1))`, `0` aggiunta, `1` esclusione |
-| `evidence_json` | `TEXT`, evidenza originale della correzione |
-| `archived_at` | `INTEGER NOT NULL`, timestamp Unix di archiviazione |
-
-- Prima di eliminare un modello non riconciliato oppure una sorgente, il writer salva le sole righe `user_override` dei modelli senza impronta completa verificata (`fingerprint IS NULL` o presenza di segnaposto). L'inserimento e la rimozione dei record catalogati sono nella stessa transazione. `remove_source` rimuove anche le relative voci FTS5, senza toccare i file utente o i registri preesistenti. Non è un'operazione di cancellazione integrale dei dati locali.
-- `former_model_id` e `canonical_uri` possono essere riusati: sono solo provenienza, mai chiavi di replay. Non si presume continuità da nome, dimensione, mtime o impronta parziale. Un'impronta ottenuta dopo la perdita del record non prova la corrispondenza con la correzione archiviata.
-- Il registro non alimenta FTS5 o la UI. Non ha lettori applicativi, replay, deduplicazione o pruning automatico. Può crescere con nuove correzioni archiviate. Nessuna correzione utente viene cancellata automaticamente per limitare la crescita.
 
 ---
 

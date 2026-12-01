@@ -303,6 +303,12 @@ fn ambiguous_creator_prefixes_require_release_brackets_or_matching_ancestry() {
         ("Parts/avg-mount.stl", "avg-mount", None),
         ("Parts/AG-12_Droid.stl", "AG-12 Droid", None),
         ("Parts/LS_Adapter.stl", "LS Adapter", None),
+        ("Parts/OPR_Adapter.stl", "OPR Adapter", None),
+        (
+            "OnePageRules/Series/OPR_Sentinel.stl",
+            "Sentinel",
+            Some("onepagerules"),
+        ),
         (
             "Artisan Guild/Series/ag_Sentinel.stl",
             "Sentinel",
@@ -359,16 +365,16 @@ fn ambiguous_creator_prefixes_require_release_brackets_or_matching_ancestry() {
 }
 
 #[test]
-fn backfill_corrects_legacy_creator_priors_even_when_title_does_not_change() {
+fn backfill_corrects_v2_opr_title_and_creator_priors() {
     let f = Fixture::new();
-    f.file("AG/Adapter.stl", b"mesh");
+    f.file("Parts/OPR_Adapter.stl", b"mesh");
     scan(&f);
     f.db.with_writer(|c| {
         c.execute_batch(
-            "UPDATE models SET taxonomy_version=1;
+            "UPDATE models SET taxonomy_version=2, display_title='Adapter';
             INSERT OR REPLACE INTO model_tags(model_id,tag_id,origin,confidence)
             SELECT m.id,t.id,'auto',0.6 FROM models m CROSS JOIN tags t
-            WHERE t.slug IN ('artisan_guild','resin','fantasy');",
+            WHERE t.slug IN ('onepagerules','resin','fantasy');",
         )?;
         Ok(())
     })
@@ -384,9 +390,9 @@ fn backfill_corrects_legacy_creator_priors_even_when_title_does_not_change() {
         .unwrap(),
         1
     );
-    assert_eq!(title(&f, "Adapter.stl"), "Adapter");
+    assert_eq!(title(&f, "OPR_Adapter.stl"), "OPR Adapter");
     assert_eq!(
-        tags(&f, "Adapter.stl"),
+        tags(&f, "OPR_Adapter.stl"),
         expected(&[("print_tech", "unknown")])
     );
 }

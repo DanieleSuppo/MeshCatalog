@@ -307,7 +307,7 @@ pub(crate) fn write_groups(
           .collect::<Result<Vec<_>, _>>()?;
         for (id, uri) in empty {
             if !history.contains_key(source_relative(&root, &uri)?) {
-                delete_unmatched_model(&tx, id)?;
+                delete_model(&tx, id)?;
             }
         }
         let mut visibility = tx.prepare_cached(
@@ -642,7 +642,7 @@ pub(crate) fn finish_scan(
             }
         }
         for id in obsolete {
-            delete_unmatched_model(&tx, id)?;
+            delete_model(&tx, id)?;
         }
         for id in acquired_fingerprints {
             export_fingerprint_overrides(&tx, id, None)?;
@@ -712,37 +712,6 @@ fn delete_disk_files(tx: &Transaction<'_>, ids: &[i64]) -> rusqlite::Result<()> 
         fts.execute([id])?;
         files.execute([id])?;
     }
-    Ok(())
-}
-
-fn delete_unmatched_model(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
-    archive_unresolved_overrides(tx, UnresolvedOverrideScope::Model(id))?;
-    delete_model(tx, id)
-}
-
-pub(super) enum UnresolvedOverrideScope {
-    Model(i64),
-    SourceRemoval(i64),
-}
-
-pub(super) fn archive_unresolved_overrides(
-    tx: &Transaction<'_>,
-    scope: UnresolvedOverrideScope,
-) -> rusqlite::Result<()> {
-    let (model_id, source_id) = match scope {
-        UnresolvedOverrideScope::Model(id) => (Some(id), None),
-        UnresolvedOverrideScope::SourceRemoval(id) => (None, Some(id)),
-    };
-    // URI and ID are provenance only. Do not copy the path on explicit removal.
-    tx.prepare_cached(
-        "INSERT INTO unresolved_model_overrides(canonical_uri,former_model_id,tag_id,is_excluded,evidence_json,archived_at)
-         SELECT CASE WHEN ?2 IS NULL THEN m.canonical_uri ELSE '' END,
-                m.id,mt.tag_id,mt.is_excluded,mt.evidence_json,?3
-         FROM models m JOIN model_tags mt ON mt.model_id=m.id
-         WHERE (m.id=?1 OR m.source_id=?2)
-           AND (m.fingerprint IS NULL OR m.has_cloud_placeholder) AND mt.origin='user_override'",
-    )?
-    .execute(params![model_id, source_id, unix_seconds(SystemTime::now())])?;
     Ok(())
 }
 

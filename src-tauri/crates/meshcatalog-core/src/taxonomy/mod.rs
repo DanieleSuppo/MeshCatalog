@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::contracts::FacetKey;
 
-pub const TAXONOMY_RULES_VERSION: i64 = 2;
+pub const TAXONOMY_RULES_VERSION: i64 = 3;
 
 static DICTIONARY: LazyLock<TaxonomyDictionary> = LazyLock::new(|| {
     serde_json::from_str(include_str!("rules_v1.json")).expect("invalid embedded taxonomy rules")
@@ -114,7 +114,7 @@ fn match_creator(name: &str, leaf: bool, confirmed: &[&str]) -> Option<CreatorMa
             rule.aliases.iter().filter_map(move |alias| {
                 let end = alias_prefix(alias_text, alias)?;
                 let rest = &alias_text[end..];
-                let ambiguous = matches!(alias.as_str(), "ag" | "ls" | "avg" | "loot");
+                let ambiguous = matches!(alias.as_str(), "ag" | "ls" | "avg" | "opr" | "loot");
                 let end = if let Some((_, tail)) = bracket {
                     if !rest.trim().is_empty() {
                         return None;

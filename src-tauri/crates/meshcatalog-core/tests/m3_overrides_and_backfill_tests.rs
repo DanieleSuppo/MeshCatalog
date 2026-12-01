@@ -6,6 +6,7 @@ use meshcatalog_core::{
         IndexerBatchUpdatedEvent, IndexerErrorEvent, IndexerProgressEvent, SearchQuery,
         SourceFilter, TagOrigin, TagOverrideAction::*, ViewMode,
     },
+    db::Database,
     error::IpcError,
     pipeline::{run_pending_taxonomy, run_scan, PauseGate, PipelineSink},
     scanner::attr_guard::{
@@ -14,7 +15,7 @@ use meshcatalog_core::{
     },
     taxonomy::TAXONOMY_RULES_VERSION,
 };
-use rusqlite::{params, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::{
     fs, io,
     path::{Path, PathBuf},
@@ -718,7 +719,7 @@ fn scan_with_synthetic_offline(f: &Fixture, paths: &[PathBuf]) {
 }
 
 #[test]
-fn unresolved_renames_keep_corrections_without_restoring_them_to_a_copy_or_replacement() {
+fn unresolved_renames_do_not_restore_corrections_to_a_copy_or_replacement() {
     use std::io::Write;
 
     for (old, renamed, placeholder) in [
@@ -818,41 +819,89 @@ fn unresolved_renames_keep_corrections_without_restoring_them_to_a_copy_or_repla
                     .get::<_, i64>(0))?,
                 0
             );
-            let mut stmt = c.prepare(
-                "SELECT canonical_uri, t.slug, u.is_excluded FROM unresolved_model_overrides u
-                 JOIN tags t ON t.id=u.tag_id
-                 WHERE former_model_id=?1 AND json_extract(u.evidence_json,'$.source')='user_override'
-                 ORDER BY t.slug",
-            )?;
-            let saved = stmt
-                .query_map([original], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, bool>(2)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            assert_eq!(saved.len(), 2);
-            assert!(saved
-                .iter()
-                .all(|(uri, _, _)| uri.ends_with(&format!("/{old}"))));
-            assert_eq!(
-                saved
-                    .iter()
-                    .map(|(_, slug, excluded)| (slug.as_str(), *excluded))
-                    .collect::<Vec<_>>(),
-                [("artisan_guild", false), ("fantasy", true)]
-            );
+            assert_no_unresolved_table(c)?;
             Ok(())
         })
         .unwrap();
     }
 }
 
+fn assert_no_unresolved_table(c: &Connection) -> Result<(), IpcError> {
+    assert!(!c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='unresolved_model_overrides')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?);
+    Ok(())
+}
+
+fn legacy_rows(c: &Connection) -> rusqlite::Result<Vec<String>> {
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+        7
+    );
+    let mut stmt = c.prepare(
+        "SELECT sql FROM sqlite_schema WHERE name='unresolved_model_overrides'
+         UNION ALL SELECT json_array(id,canonical_uri,former_model_id,tag_id,is_excluded,evidence_json,archived_at)
+         FROM unresolved_model_overrides ORDER BY 1",
+    )?;
+    let rows = stmt.query_map([], |r| r.get(0))?.collect();
+    rows
+}
+
 #[test]
-fn removing_and_readding_source_preserves_unresolved_corrections_without_retaining_its_path() {
-    let mut f = Fixture::new();
+fn legacy_v7_schema_and_rows_survive_reopen_rescan_and_source_removal() {
+    let mut expected = Vec::new();
+    let f = Fixture::with_catalog(|path, root| {
+        let c = Connection::open(path).unwrap();
+        for migration in [
+            include_str!("../migrations/001_initial_schema.sql"),
+            include_str!("../migrations/002_allow_unassociated_images.sql"),
+            include_str!("../migrations/003_folder_visibility.sql"),
+            include_str!("../migrations/004_m2_thumbnails_and_geometry.sql"),
+            include_str!("../migrations/005_m2_zup_and_sliced_3mf.sql"),
+            include_str!("../migrations/006_m3_taxonomy_and_smart_folders.sql"),
+            include_str!("fixtures/legacy_v7_unresolved_model_overrides.sql"),
+        ] {
+            c.execute_batch(migration).unwrap();
+        }
+        c.execute_batch(
+            "PRAGMA user_version=7;
+             PRAGMA foreign_keys=ON;
+             INSERT INTO tags(id,facet,slug,label_it,label_en) VALUES
+             (41,'theme','fantasy','Fantasy','Fantasy'),
+             (42,'creator','artisan_guild','Artisan Guild','Artisan Guild');",
+        )
+        .unwrap();
+        let root = root.to_str().unwrap();
+        #[cfg(windows)]
+        let root = root.trim_start_matches(r"\\?\").replace('\\', "/");
+        c.execute(
+            "INSERT INTO unresolved_model_overrides VALUES
+             (7,?1,1,41,1,'{\"source\":\"user_override\"}',123),
+             (8,?1,1,42,0,'{\"source\":\"user_override\"}',124)",
+            [format!("local://{root}/Fantasy/Placeholder.stl")],
+        )
+        .unwrap();
+        expected = legacy_rows(&c).unwrap();
+        assert_eq!(expected.len(), 3); // DDL plus a historical exclusion and addition.
+    });
+    check_removal_and_rescan(f, |c| {
+        assert_eq!(legacy_rows(c)?, expected);
+        Ok(())
+    });
+}
+
+#[test]
+fn removing_and_readding_source_only_replays_verified_fingerprint_corrections() {
+    check_removal_and_rescan(Fixture::new(), assert_no_unresolved_table);
+}
+
+fn check_removal_and_rescan(
+    mut f: Fixture,
+    check_schema: impl Fn(&Connection) -> Result<(), IpcError>,
+) {
+    f.db.with_reader(&check_schema).unwrap();
     f.file("Fantasy/Placeholder.stl", b"placeholder");
     f.file("Resident.stl", b"resident");
     let path = f.root.join("Fantasy/Placeholder.stl");
@@ -864,8 +913,21 @@ fn removing_and_readding_source_preserves_unresolved_corrections_without_retaini
     assert_eq!(hash, None);
     let (resident, hash) = model(&f, "Resident.stl");
     let hash = hash.unwrap();
+    assert!(indexed(&f, placeholder, "fantasy"));
+    assert!(!indexed(&f, placeholder, "artisan guild"));
     correct_model(&f, placeholder);
     correct_model(&f, resident);
+    let absent = f.root.with_file_name("temporarily-outside-source.stl");
+    fs::rename(&path, &absent).unwrap();
+    scan(&f, &OsMetadataInspector);
+    f.db.with_reader(&check_schema).unwrap();
+    fs::rename(absent, &path).unwrap();
+    scan_with_synthetic_offline(&f, std::slice::from_ref(&path));
+    let (placeholder, no_hash) = model(&f, "Placeholder.stl");
+    assert_eq!(no_hash, None);
+    assert!(indexed(&f, placeholder, "fantasy"));
+    assert!(!indexed(&f, placeholder, "artisan guild"));
+    correct_model(&f, placeholder);
 
     f.db.remove_source(f.source).unwrap();
     assert!(f.db.list_sources().unwrap().is_empty());
@@ -874,19 +936,11 @@ fn removing_and_readding_source_preserves_unresolved_corrections_without_retaini
         f.db.get_model_detail(placeholder),
         Err(IpcError::ModelNotFound)
     ));
-    f.db.with_reader(|c| {
-        let mut stmt = c.prepare(
-            "SELECT t.slug, u.is_excluded FROM unresolved_model_overrides u
-             JOIN tags t ON t.id=u.tag_id
-             WHERE former_model_id=?1 AND canonical_uri='' AND json_extract(evidence_json,'$.source')='user_override'
-             ORDER BY t.slug",
-        )?;
-        let saved = stmt.query_map([placeholder], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        assert_eq!(saved, [("artisan_guild".into(), false), ("fantasy".into(), true)]);
-        assert_eq!(c.query_row("SELECT count(*) FROM unresolved_model_overrides", [], |r| r.get::<_, i64>(0))?, 2);
-        Ok(())
-    }).unwrap();
+    f.db.with_reader(&check_schema).unwrap();
+    let path_db = f.root.with_file_name("catalog.db");
+    drop(f.db);
+    f.db = Database::open(&path_db).unwrap();
+    f.db.with_reader(&check_schema).unwrap();
     assert_registered(&f, &hash, "fantasy", true);
 
     f.source = f.db.add_local_source(&f.root, None).unwrap();
@@ -898,7 +952,10 @@ fn removing_and_readding_source_preserves_unresolved_corrections_without_retaini
     assert!(new_hash.is_some());
     assert!(indexed(&f, placeholder, "fantasy"));
     assert!(!indexed(&f, placeholder, "artisan guild"));
-    assert_eq!(registry(&f, &new_hash.unwrap(), "fantasy"), None);
+    let new_hash = new_hash.unwrap();
+    assert_eq!(registry(&f, &new_hash, "fantasy"), None);
+    assert_eq!(registry(&f, &new_hash, "artisan_guild"), None);
+    f.db.with_reader(&check_schema).unwrap();
     check_corrections(&f, model(&f, "Resident.stl").0);
     assert_eq!(snapshot(&f.root), before);
 }
