@@ -149,7 +149,7 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .folder-card:focus-visible .folder-key-hint:not([hidden]) { display: block; }
 .folder-key-hint, .folder-scrub-title { position: absolute; inset: auto 5px 9px; padding: 2px 6px; border: 1px solid var(--control-edge); border-radius: 4px; background: var(--studio-background); color: var(--studio-text); font-size: .75rem; }
 .folder-scrub-meter { position: absolute; inset: auto 5px 4px; display: block; width: calc(100% - 10px); height: 3px; }
-.folder-announcement { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.folder-announcement, .tag-status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .folder-summary { display: flex; flex: 1 0 auto; min-width: 0; flex-direction: column; }
 .folder-badges { margin-block: 5px; font-variant-numeric: tabular-nums; }
 .folder-badge { padding: 1px 5px; background: var(--badge-format-background); color: var(--badge-format-text); }
@@ -210,13 +210,24 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .inspector-switch, .mesh-metrics, .viewer-piece-label { margin: 8px 0; }
 .mesh-metrics { color: var(--muted); font-variant-numeric: tabular-nums; }
 .viewer-piece-label { display: flex; align-items: center; gap: 8px; }
-.inspector-tags { margin-block: 8px; }
-.tag-pill { position: relative; display: inline-flex; align-items: center; gap: 4px; padding-inline-start: 6px; background: var(--badge-format-background); }
+.model-tags { margin-block: 14px; padding-block: 12px; border-block: 1px solid var(--studio-border); }
+.tag-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; }
+.tag-heading h4 { margin: 0; font-size: .875rem; font-weight: 600; }
+.tag-heading .tag-picker { inline-size: 6.25rem; font: inherit; font-size: .8125rem; color: var(--accent); cursor: pointer; }
+.tag-heading .tag-picker:disabled { color: var(--muted); cursor: default; }
+.model-tags > p { margin-block-start: 8px; font-size: .8125rem; }
+.inspector-tags { align-items: start; gap: 8px 12px; margin-block-start: 8px; }
+.inspector-tags .facet-group { max-inline-size: 100%; }
+.tag-pill { position: relative; max-inline-size: 100%; display: inline-flex; align-items: center; gap: 4px; padding-inline-start: 6px; background: var(--badge-format-background); }
 .tag-exclude, .tag-add { display: inline-grid; place-items: center; min-width: 24px; min-height: 24px; padding: 0 4px; }
-.tag-exclude { border: 0; background: transparent; }
-.tag-add { color: var(--accent); }
-.tag-motivation { visibility: hidden; position: absolute; z-index: 1; inset: 100% auto auto 0; width: max-content; max-width: 16ch; padding: 4px 6px; border: 1px solid var(--control-edge); border-radius: 4px; color: var(--studio-text); background: var(--studio-background); }
-.tag-pill:is(:hover, :focus-within) .tag-motivation { visibility: visible; }
+.tag-exclude { flex: none; border: 0; background: transparent; }
+.tag-exclude[aria-disabled] { color: var(--muted); cursor: wait; }
+.tag-motivation { position: absolute; z-index: 1; inset: 100% auto auto 0; width: max-content; max-width: 21ch; padding: 5px 7px; border: 1px solid var(--control-edge); border-radius: 4px; color: var(--studio-text); background: var(--studio-background); }
+/* Anchor to the pill, not the scroll pane, so evidence stays readable at its edges. */
+@supports (anchor-scope: --tag-pill) and (position-area: block-end) {
+  .tag-pill { anchor-name: --tag-pill; anchor-scope: --tag-pill; }
+  .tag-motivation { position: fixed; inset: auto; position-anchor: --tag-pill; position-area: block-end; position-try-fallbacks: flip-block, flip-inline; }
+}
 .viewer-piece-label select, .tag-picker { min-width: 0; max-width: 100%; color: inherit; background: var(--studio-background); padding: 5px; border: 1px solid var(--control-edge); border-radius: 4px; }
 .inspector-piece { display: grid; text-align: start; padding: 2px 4px; border-color: transparent; }
 @media (min-width: 1500px) { :root { --rail: 244px; --inspector: 290px; --gutter: 28px; } }

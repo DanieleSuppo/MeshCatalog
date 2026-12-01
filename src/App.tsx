@@ -127,6 +127,10 @@ export function App() {
     setRevision(v => v + 1);
     select(s => s && (!changedModels || (s.modelId !== null && changedModels.has(s.modelId))) ? { ...s, revision: s.revision + 1 } : s);
   }, []);
+  const overrideTag: typeof ipc.override_model_tag = async (id, facet, slug, action) => {
+    await ipc.override_model_tag(id, facet, slug, action);
+    refresh(new Set([id]));
+  };
   const indexer = useIndexer(refresh);
   const [activeSourceFilter, setFilter] = useState<SourceFilter>('all');
   const [activeSourceId, setSource] = useState<number | null>(null);
@@ -232,6 +236,7 @@ export function App() {
     </main>
     <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
       detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}
+      taxonomyTags={taxonomy.value} taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry} onOverrideTag={overrideTag}
       onClose={closeInspector} quickLook={quickLook} onQuickLook={() => setQuickLook(true)} />
     {quickLook && selectedItem && <QuickLookModal title={detail.value?.displayTitle ?? modelCard?.displayTitle ?? itemFile?.filename ?? 'QuickLook'}
       file={selectedFile} pieces={pieces} preview={detail.value?.heroThumbnail ?? modelCard?.heroThumbnail} error={detail.error}

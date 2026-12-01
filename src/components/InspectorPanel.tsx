@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { FileCardDto, ModelCardDto, ModelDetailDto } from '../types/catalog';
 import { CloudBadge, containers, formatBytes, formatNumber, Icon, storage } from './CatalogLabels';
+import { ModelTags, type TagControls } from './ModelTags';
 import { ThumbnailPreview } from './ThumbnailPreview';
 import { isImage, isMesh, isOnlineOnly, Metrics, ViewerAsset } from './ViewerAsset';
 
@@ -19,7 +20,7 @@ function Files({ files, selected, onSelect }: { files: FileCardDto[]; selected?:
   </div>;
 }
 
-interface InspectorProps {
+interface InspectorProps extends TagControls {
   item?: FileCardDto | ModelCardDto;
   detail?: ModelDetailDto | null;
   file?: FileCardDto;
@@ -31,7 +32,7 @@ interface InspectorProps {
   onQuickLook: () => void;
 }
 
-export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFile, onClose, quickLook, onQuickLook }: InspectorProps) {
+export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFile, onClose, quickLook, onQuickLook, ...tagControls }: InspectorProps) {
   const heading = useRef<HTMLHeadingElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const [show3d, setShow3d] = useState(false);
@@ -76,6 +77,7 @@ export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFil
         </div>
         {file && (active3d || (standalone && !thumb && !quickLook && isImage(file) && !isOnlineOnly(file))) &&
           <div ref={stage} tabIndex={-1} role="region" aria-label="Anteprima del file"><ViewerAsset file={file} preview={thumb} /></div>}
+        {detail && !standalone && <ModelTags detail={detail} {...tagControls} />}
         {(detail || file) && <dl>
           <div><dt>Nome originale</dt><dd>{detail?.rawName ?? file?.filename}</dd></div>
           <div><dt>Percorso canonico</dt><dd>{detail?.canonicalUri ?? file?.uri}</dd></div>

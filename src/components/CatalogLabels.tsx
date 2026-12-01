@@ -1,4 +1,9 @@
-import type { ContainerKind, StorageState } from '../types/catalog';
+import type { ContainerKind, FacetKey, StorageState } from '../types/catalog';
+
+export const facetGroups: ReadonlyArray<[FacetKey, string]> = [
+  ['print_tech', 'Tecnologia di stampa'], ['category', 'Categoria'], ['theme', 'Tema'],
+  ['support_state', 'Stato supporti'], ['scale', 'Scala'], ['creator', 'Creator'],
+];
 
 export const containers: Record<ContainerKind, string> = { folder_pack: 'Pack', zip_archive: 'Archivio ZIP', single_file: 'File singolo' };
 export const storage: Record<StorageState, string> = { local_resident: 'Locale', cloud_placeholder: 'Cloud / Online-Only', zip_entry: 'Voce ZIP', dropbox_remote: 'Remoto' };

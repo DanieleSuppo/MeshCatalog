@@ -279,3 +279,133 @@ test('US3: a 10,001-folder inventory mounts only visible rows and overscan when 
   assert.ok(cards > 0 && cards < 20); assert.equal(viewport.querySelectorAll('.thumbnail').length, cards * 4);
   assert.equal(viewport.querySelector('canvas'), null);
 });
+
+// US4: model detail, the filtered result and disjunctive counts are separate IPC reads.
+const evidence = 'Ereditato dalla cartella Resina';
+const vocabulary = [...tags, { id: 81, facet: 'creator', slug: 'studio_quadrante', labelIt: 'Studio Quadrante', labelEn: 'Studio Quadrante' }];
+async function mountOverrideApp(beforeWrite) {
+  const calls = [];
+  let active = [{ ...tags[0], origin: 'auto', confidence: 0.8, motivationIt: evidence }];
+  mockIPC(async (cmd, args) => {
+    calls.push([cmd, args]);
+    if (cmd === 'list_taxonomy_tags') return vocabulary;
+    if (cmd === 'override_model_tag') {
+      await beforeWrite?.();
+      const { modelId, facet, slug, action } = args;
+      const tag = vocabulary.find(tag => tag.facet === facet && tag.slug === slug);
+      assert.equal(modelId, 20); assert.ok(tag);
+      active = active.filter(t => t.facet !== facet || t.slug !== slug);
+      if (action === 'add') active.push({ ...tag, origin: 'user_override', confidence: 1, motivationIt: 'Aggiunto manualmente dall’utente' });
+      return;
+    }
+    const result = catalogFixture(cmd, args);
+    if (cmd === 'get_model_detail') return { ...result, tags: active };
+    if (cmd !== 'search_catalog') return result;
+    const fits = !args.query.facets.print_tech?.length || active.some(tag => tag.slug === 'resin');
+    const facetCounts = {};
+    for (const tag of vocabulary) (facetCounts[tag.facet] ??= []).push({ slug: tag.slug, labelIt: tag.labelIt,
+      count: Number((fits || tag.facet === 'print_tech') && active.some(t => t.id === tag.id)) });
+    if (args.query.viewMode === 'files') return { ...result, facetCounts };
+    const detail = catalogFixture('get_model_detail', { modelId: 20 });
+    return { ...result, subfolders: args.query.facets.print_tech?.length ? [] : result.subfolders,
+      items: fits ? [detail] : [], totalModels: Number(fits), facetCounts };
+  }, { shouldMockEvents: true });
+  await render(App);
+  await click(findButton($('main'), 'Atelier'));
+  await click($('.item-card'));
+  return calls;
+}
+const exclude = label => $(`#inspector button[aria-label="Escludi ${label}"]`);
+const picker = () => $('#inspector select[aria-label="Aggiungi tag"]');
+async function addTag(label) {
+  const select = picker();
+  const option = [...select.options].find(option => option.text === label);
+  assert.ok(option, `Valore controllato mancante: ${label}`);
+  await act(async () => { select.value = option.value; select.dispatchEvent(new window.Event('change', { bubbles: true })); });
+}
+
+test('US4: the pill explains its tag on pointer hover and keyboard focus; Escape dismisses the explanation first', async () => {
+  await mountOverrideApp();
+  const button = exclude('Resina');
+  assert.ok(button, 'Missing named exclusion control');
+  const pill = button.closest('.tag-pill');
+  const tooltip = () => document.getElementById(button.getAttribute('aria-describedby'));
+  const visible = () => !!tooltip() && !tooltip().hidden && window.getComputedStyle(tooltip()).visibility !== 'hidden';
+  assert.equal(visible(), false);
+  await pointer(pill, 'pointerover', 50); assert.equal(visible(), true);
+  assert.equal(tooltip().getAttribute('role'), 'tooltip'); assert.equal(tooltip().textContent, evidence);
+  await pointer(pill, 'pointerout', 50); assert.equal(visible(), false);
+  await act(async () => button.focus()); assert.equal(visible(), true);
+  await act(async () => button.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true })));
+  assert.equal(visible(), false); assert.equal(document.activeElement, button); assert.equal($('#inspector').dataset.selected, 'true');
+});
+
+test('US4: exclude and controlled add refresh the detail, filtered grid and facet counts without a scan event', async () => {
+  const calls = await mountOverrideApp();
+  await click(checkbox('Resina'));
+  const select = picker();
+  assert.ok(select, 'Missing controlled tag picker');
+  assert.equal($('#inspector input, #inspector textarea, #inspector [contenteditable]'), null);
+  assert.deepEqual([...select.querySelectorAll('optgroup')].map(g => g.label), ['Tecnologia di stampa', 'Categoria', 'Tema', 'Stato supporti', 'Scala', 'Creator']);
+  assert.deepEqual([...select.querySelectorAll('optgroup option')].map(o => o.text).sort(), vocabulary.slice(1).map(t => t.labelIt).sort());
+  assert.equal($('.card-title').textContent, 'Astrolabio 0');
+  await click(exclude('Resina'));
+  assert.equal(exclude('Resina'), null); assert.ok(!$('.item-card')); assert.match($('.empty-catalog').textContent, /Nessun risultato/);
+  assert.match(checkbox('Resina').labels[0].textContent, /0/);
+  await addTag('Resina');
+  assert.ok(exclude('Resina')); assert.equal($('.card-title').textContent, 'Astrolabio 0');
+  assert.match(checkbox('Resina').labels[0].textContent, /1/);
+  await addTag('Studio Quadrante');
+  assert.ok(exclude('Studio Quadrante')); assert.match(checkbox('Studio Quadrante').labels[0].textContent, /1/);
+  assert.equal([...select.options].some(o => o.text === 'Studio Quadrante'), false);
+  assert.deepEqual(calls.filter(([cmd]) => cmd === 'override_model_tag').map(([, args]) => args), [
+    { modelId: 20, facet: 'print_tech', slug: 'resin', action: 'exclude' },
+    { modelId: 20, facet: 'print_tech', slug: 'resin', action: 'add' },
+    { modelId: 20, facet: 'creator', slug: 'studio_quadrante', action: 'add' },
+  ]);
+});
+
+test('US4: a pending write cannot be repeated; an IPC rejection keeps tags intact and permits retry', async () => {
+  let reject;
+  const pending = new Promise((_, fail) => { reject = fail; });
+  let first = true;
+  const calls = await mountOverrideApp(() => { if (first) { first = false; return pending; } });
+  const readCount = () => calls.filter(([cmd]) => cmd === 'search_catalog' || cmd === 'get_model_detail').length;
+  const before = readCount();
+  await click(exclude('Resina')); await click(exclude('Resina'));
+  assert.equal(calls.filter(([cmd]) => cmd === 'override_model_tag').length, 1);
+  await act(async () => reject({ code: 'INVALID_TAG', message: 'internal slug mismatch' }));
+  assert.match($('#inspector [role="alert"]').textContent, /Tag non valido/); assert.ok(exclude('Resina'));
+  assert.equal(readCount(), before);
+  await click(exclude('Resina'));
+  assert.equal($('#inspector [role="alert"]'), null); assert.equal(exclude('Resina'), null);
+});
+
+test('US4: the focused picker stays focusable while saving, without accepting a second choice', async () => {
+  let finish;
+  const pending = new Promise(resolve => { finish = resolve; });
+  const calls = await mountOverrideApp(() => pending);
+  const select = picker();
+  await act(async () => select.focus());
+  await addTag('Artisan Guild');
+  assert.equal(select.disabled, false, 'Disabling a focused native select drops keyboard focus in WebView2');
+  assert.equal([...select.querySelectorAll('optgroup option')].every(option => option.disabled), true);
+  await addTag('Studio Quadrante');
+  await act(async () => finish());
+  assert.equal(calls.filter(([cmd]) => cmd === 'override_model_tag').length, 1);
+  assert.ok(exclude('Artisan Guild')); assert.equal(document.activeElement, select);
+});
+
+test('US4: file selection uses the parent model; standalone images expose no tag section or controls', async () => {
+  const calls = await mountOverrideApp();
+  await click(findButton($('.view-switch'), 'Singoli File'));
+  await click(findButton($('main'), 'Astro_0.zip'));
+  assert.ok(exclude('Resina')); await addTag('Studio Quadrante');
+  assert.deepEqual(calls.find(([cmd]) => cmd === 'override_model_tag')[1], { modelId: 20, facet: 'creator', slug: 'studio_quadrante', action: 'add' });
+  const before = calls.filter(([cmd]) => cmd === 'get_model_detail').length;
+  await click($('article[aria-label="Astrolabio.png"]'));
+  assert.match($('#inspector').textContent, /Astrolabio.png/);
+  assert.equal($('#inspector .tag-pill, #inspector .tag-add, #inspector select, #inspector [role="tooltip"]'), null);
+  assert.doesNotMatch($('#inspector').textContent, /Tag del modello/i);
+  assert.equal(calls.filter(([cmd]) => cmd === 'get_model_detail').length, before);
+});

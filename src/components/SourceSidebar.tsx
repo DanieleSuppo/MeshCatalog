@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { userMessage } from '../api/useCatalogRead';
 import type { FacetKey, FolderTreeNode, SearchQuery, SearchResultPage, SourceDto, SourceFilter, TaxonomyTagDto } from '../types/catalog';
-import { formatNumber, Icon, modelCountLabel } from './CatalogLabels';
+import { facetGroups, formatNumber, Icon, modelCountLabel } from './CatalogLabels';
 
 export { userMessage as sourceErrorMessage };
 export interface SourceSidebarProps {
@@ -68,11 +68,6 @@ function SourceEntry({ source, root, props }: { source: SourceDto; root?: Folder
     {source.lastError && <p className="error-text" role="alert">{source.lastError}</p>}
   </li>;
 }
-
-const facetGroups: ReadonlyArray<[FacetKey, string]> = [
-  ['print_tech', 'Tecnologia di stampa'], ['category', 'Categoria'], ['theme', 'Tema'],
-  ['support_state', 'Stato supporti'], ['scale', 'Scala'], ['creator', 'Creator'],
-];
 
 function AutomaticFilters({ taxonomyTags = [], facetCounts, activeFacets = {}, onToggleFacet, onClearFacets,
   taxonomyError, onRetryTaxonomy }: SourceSidebarProps) {
