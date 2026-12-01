@@ -436,7 +436,10 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
         Ok(())
     }).unwrap();
 
-    use meshcatalog_core::pipeline::{run_pending_taxonomy, PauseGate};
+    use meshcatalog_core::{
+        pipeline::{run_pending_taxonomy, PauseGate},
+        taxonomy::TAXONOMY_RULES_VERSION,
+    };
     use tokio_util::sync::CancellationToken;
     assert_eq!(db.sources_with_pending_taxonomy().unwrap(), [3]);
     assert_eq!(
@@ -452,8 +455,8 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
     );
     assert!(db.sources_with_pending_taxonomy().unwrap().is_empty());
     db.with_reader(|c| {
+        assert_eq!(c.query_row("SELECT taxonomy_version FROM models WHERE id=11 AND hero_thumb_id=42 AND fingerprint='fingerprint'", [], |r| r.get::<_, i64>(0))?, TAXONOMY_RULES_VERSION);
         for sql in [
-            "SELECT count(*) FROM models WHERE id=11 AND taxonomy_version=1 AND hero_thumb_id=42 AND fingerprint='fingerprint'",
             "SELECT count(*) FROM files WHERE id=21 AND model_id=11 AND thumb_id=42",
             "SELECT count(*) FROM file_references WHERE file_id=21 AND ref_path='mesh.stl'",
             "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'scene' AND rowid=21",
@@ -544,7 +547,7 @@ fn embedded_taxonomy_references_only_controlled_tags() {
     use std::collections::BTreeSet;
 
     let rules = dictionary();
-    assert_eq!(TAXONOMY_RULES_VERSION, 1);
+    assert_eq!(TAXONOMY_RULES_VERSION, 2);
     for (facet, slugs) in [
         (FacetKey::PrintTech, &["resin", "fdm", "unknown"][..]),
         (

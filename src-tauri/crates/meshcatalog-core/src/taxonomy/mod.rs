@@ -1,5 +1,6 @@
 mod classifier;
 pub(crate) mod query_parser;
+pub(crate) use classifier::unknown_print_tech;
 pub use classifier::{
     classify_model, ClassificationInput, ClassificationOutput, ClassifiedTag, Evidence,
     TaxonomyFile,
@@ -13,7 +14,7 @@ use serde::Deserialize;
 
 use crate::contracts::FacetKey;
 
-pub const TAXONOMY_RULES_VERSION: i64 = 1;
+pub const TAXONOMY_RULES_VERSION: i64 = 2;
 
 static DICTIONARY: LazyLock<TaxonomyDictionary> = LazyLock::new(|| {
     serde_json::from_str(include_str!("rules_v1.json")).expect("invalid embedded taxonomy rules")
@@ -61,6 +62,80 @@ pub(crate) fn alias_prefix(value: &str, alias: &str) -> Option<usize> {
         rest = &rest[end..];
     }
     Some(value.len() - rest.len())
+}
+
+pub(crate) struct CreatorMatch {
+    pub alias: &'static str,
+    pub rule: &'static TagRule,
+    pub end: usize,
+}
+
+pub(crate) fn creator_path<'a>(
+    source: &'a str,
+    folder: &'a str,
+    name: &'a str,
+    pack: bool,
+) -> Vec<(&'a str, Option<CreatorMatch>)> {
+    let mut segments = vec![source];
+    segments.extend(folder.split('/').filter(|s| !s.is_empty()));
+    if pack && segments.len() > 1 && segments.last() == Some(&name) {
+        segments.pop();
+    }
+    let leaf_index = segments.len();
+    let mut confirmed = Vec::new();
+    segments
+        .into_iter()
+        .chain([crate::scanner::title::stem(name)])
+        .enumerate()
+        .map(|(i, segment)| {
+            let found = match_creator(segment, i == leaf_index, &confirmed);
+            if let Some(creator) = &found {
+                confirmed.push(creator.rule.slug.as_str());
+            }
+            (segment, found)
+        })
+        .collect()
+}
+
+fn match_creator(name: &str, leaf: bool, confirmed: &[&str]) -> Option<CreatorMatch> {
+    let separator = |c: char| c.is_whitespace() || matches!(c, '_' | '.' | '-');
+    let mut prefix = name.trim_start_matches(separator);
+    let mut release = false;
+    while let Some(end) = leading_release(prefix) {
+        release = true;
+        prefix = prefix[end..].trim_start_matches(separator);
+    }
+    let bracket = prefix.strip_prefix('[').and_then(|s| s.split_once(']'));
+    let alias_text = bracket.map_or(prefix, |(label, _)| label);
+    dictionary()
+        .tags(FacetKey::Creator)
+        .iter()
+        .flat_map(|rule| {
+            rule.aliases.iter().filter_map(move |alias| {
+                let end = alias_prefix(alias_text, alias)?;
+                let rest = &alias_text[end..];
+                let ambiguous = matches!(alias.as_str(), "ag" | "ls" | "avg" | "loot");
+                let end = if let Some((_, tail)) = bracket {
+                    if !rest.trim().is_empty() {
+                        return None;
+                    }
+                    name.len() - tail.len()
+                } else {
+                    // A code such as AG-12 is not evidence of a studio release.
+                    let suffix = rest.trim_start_matches(separator);
+                    let dated = leading_release(suffix).is_some();
+                    if (!suffix.is_empty() && (!rest.starts_with(separator) || (!leaf && !dated)))
+                        || (ambiguous
+                            && !(release || dated || confirmed.contains(&rule.slug.as_str())))
+                    {
+                        return None;
+                    }
+                    name.len() - rest.len()
+                };
+                Some(CreatorMatch { alias, rule, end })
+            })
+        })
+        .max_by_key(|creator| creator.alias.len())
 }
 
 pub(crate) fn leading_release(value: &str) -> Option<usize> {

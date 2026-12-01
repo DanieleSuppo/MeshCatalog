@@ -267,11 +267,156 @@ fn add_and_exclude_sync_search_facets_folders_and_fingerprint_before_returning()
             .unwrap();
         correction(&f, id, slug, true);
         assert!(!indexed(&f, id, label));
+        assert!(indexed(&f, id, "unknown"));
+        assert_eq!(facet_matches(&f, "unknown"), 1);
         assert_eq!(facet_matches(&f, slug), 0);
         assert_eq!(folder_counts(&f), vec![(0, 0); 3]);
         assert_registered(&f, &hash, slug, true);
     }
     assert_eq!(snapshot(&f.root), before);
+}
+
+#[test]
+fn duplicate_copies_keep_local_intents_and_stale_exports_cannot_win() {
+    let f = Fixture::new();
+    let rescan = || scan(&f, &OsMetadataInspector);
+    f.file("A/First.stl", b"verified shared mesh");
+    rescan();
+    let (a, hash) = model(&f, "First.stl");
+    let hash = hash.unwrap();
+    let edit = |id, action| {
+        f.db.override_model_tag(id, "print_tech", "resin", action)
+            .unwrap()
+    };
+    edit(a, Add);
+    f.file("B/Second.stl", b"verified shared mesh");
+    rescan();
+    let (b, copy_hash) = model(&f, "Second.stl");
+    assert_eq!(copy_hash.as_deref(), Some(hash.as_str()));
+    assert!(!indexed(&f, b, "resina"));
+    edit(b, Exclude);
+    correction(&f, a, "resin", false);
+    correction(&f, b, "resin", true);
+
+    let offline_a = MockMetadataInspector::new([(
+        f.root.join("A/First.stl"),
+        RawWin32AttrFlags {
+            file_attributes: 0x1000,
+            reparse_tag: None,
+            is_symlink: false,
+        },
+    )]);
+    scan(&f, &offline_a);
+    assert!(model(&f, "First.stl").1.is_none());
+    rescan();
+    assert_registered(&f, &hash, "resin", true);
+    assert!(indexed(&f, a, "resina"));
+    assert!(indexed(&f, b, "unknown"));
+    assert_eq!(facet_matches(&f, "resin"), 1);
+
+    edit(a, Exclude);
+    edit(b, Add);
+    scan(&f, &offline_a);
+    rescan();
+    assert_registered(&f, &hash, "resin", false);
+    assert!(indexed(&f, a, "unknown"));
+    assert!(indexed(&f, b, "resina"));
+    assert_eq!(facet_matches(&f, "resin"), 1);
+    for path in ["A/First.stl", "B/Second.stl"] {
+        fs::remove_file(f.root.join(path)).unwrap();
+    }
+    rescan();
+    f.file("Returned.stl", b"verified shared mesh");
+    rescan();
+    let (returned, _) = model(&f, "Returned.stl");
+    correction(&f, returned, "resin", false);
+    assert_eq!(facet_matches(&f, "resin"), 1);
+
+    // A replayed record is not a new edit, even after losing its verified identity.
+    f.file("D/Fourth.stl", b"verified shared mesh");
+    rescan();
+    let (fourth, _) = model(&f, "Fourth.stl");
+    edit(fourth, Exclude);
+    let offline_returned = MockMetadataInspector::new([(
+        f.root.join("Returned.stl"),
+        RawWin32AttrFlags {
+            file_attributes: 0x1000,
+            reparse_tag: None,
+            is_symlink: false,
+        },
+    )]);
+    scan(&f, &offline_returned);
+    rescan();
+    assert_registered(&f, &hash, "resin", true);
+    correction(&f, returned, "resin", false);
+    correction(&f, fourth, "resin", true);
+}
+
+#[test]
+fn deferred_edit_order_uses_edit_time_not_scan_order_and_ambiguous_moves_do_not_replay() {
+    let f = Fixture::new();
+    let rescan = || scan(&f, &OsMetadataInspector);
+    f.file("A/First.stl", b"verified shared mesh");
+    f.file("B/Second.stl", b"verified shared mesh");
+    let offline_b = MockMetadataInspector::new([(
+        f.root.join("B/Second.stl"),
+        RawWin32AttrFlags {
+            file_attributes: 0x1000,
+            reparse_tag: None,
+            is_symlink: false,
+        },
+    )]);
+    scan(&f, &offline_b);
+    let (a, hash) = model(&f, "First.stl");
+    let hash = hash.unwrap();
+    let (b, deferred) = model(&f, "Second.stl");
+    assert!(deferred.is_none());
+    let edit = |id, action| {
+        f.db.override_model_tag(id, "print_tech", "fdm", action)
+            .unwrap()
+    };
+    edit(a, Exclude);
+    edit(b, Add);
+    assert_registered(&f, &hash, "fdm", true);
+    assert_eq!(facet_matches(&f, "fdm"), 1);
+    rescan();
+    assert_registered(&f, &hash, "fdm", false);
+    correction(&f, a, "fdm", true);
+    correction(&f, b, "fdm", false);
+
+    // Two disappeared copies and only one destination cannot establish model continuity.
+    fs::remove_file(f.root.join("A/First.stl")).unwrap();
+    fs::rename(f.root.join("B/Second.stl"), f.root.join("Returned.stl")).unwrap();
+    rescan();
+    let (returned, same_hash) = model(&f, "Returned.stl");
+    assert_eq!(same_hash.as_deref(), Some(hash.as_str()));
+    assert_ne!(returned, a);
+    assert_ne!(returned, b);
+    assert!(indexed(&f, returned, "unknown"));
+    assert_eq!(facet_matches(&f, "fdm"), 0);
+    assert_registered(&f, &hash, "fdm", false);
+}
+
+#[test]
+fn matched_move_does_not_import_a_deleted_copys_correction() {
+    let f = Fixture::new();
+    let rescan = || scan(&f, &OsMetadataInspector);
+    f.file("A/First.stl", b"verified shared mesh");
+    f.file("B/Second.stl", b"verified shared mesh");
+    rescan();
+    let (a, hash) = model(&f, "First.stl");
+    let (b, copy_hash) = model(&f, "Second.stl");
+    assert_eq!(copy_hash, hash);
+    f.db.override_model_tag(b, "print_tech", "fdm", Add)
+        .unwrap();
+    fs::remove_file(f.root.join("B/Second.stl")).unwrap();
+    rescan();
+    fs::rename(f.root.join("A/First.stl"), f.root.join("Moved.stl")).unwrap();
+    rescan();
+    assert_eq!(model(&f, "Moved.stl"), (a, hash.clone()));
+    assert!(indexed(&f, a, "unknown"));
+    assert_eq!(facet_matches(&f, "fdm"), 0);
+    assert_registered(&f, &hash.unwrap(), "fdm", false);
 }
 
 #[test]

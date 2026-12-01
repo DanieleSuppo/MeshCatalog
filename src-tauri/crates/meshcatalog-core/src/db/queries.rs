@@ -164,7 +164,7 @@ impl Database {
             for file in &mut detail.files {
                 file.lyt_references = refs.remove(&file.id);
             }
-            detail.tags = model_tags(&tx, model_id)?;
+            detail.tags = model_tags(&tx, &[model_id])?.remove(&model_id).unwrap_or_default();
             tx.commit()?;
             Ok(detail)
         })
@@ -379,9 +379,19 @@ impl Selection {
             let Some(next) = rows.next()? else { break };
             row = next;
         }
-        for item in &mut items {
-            if let SearchItemDto::Model(model) = item {
-                model.tags = model_tags(conn, model.id)?;
+        if *view == ViewMode::Models && !items.is_empty() {
+            let ids: Vec<_> = items
+                .iter()
+                .filter_map(|item| match item {
+                    SearchItemDto::Model(model) => Some(model.id),
+                    SearchItemDto::File(_) => None,
+                })
+                .collect();
+            let mut tags = model_tags(conn, &ids)?;
+            for item in &mut items {
+                if let SearchItemDto::Model(model) = item {
+                    model.tags = tags.remove(&model.id).unwrap_or_default();
+                }
             }
         }
         Ok((count, items))
@@ -473,11 +483,21 @@ fn format_facet_counts(
 }
 
 fn taxonomy_tags(conn: &Connection) -> rusqlite::Result<Vec<TaxonomyTagDto>> {
-    let mut stmt = conn.prepare_cached("SELECT id FROM tags WHERE facet=?1 AND slug=?2")?;
+    let mut stmt = conn.prepare_cached("SELECT facet,slug,id FROM tags")?;
+    let mut ids = BTreeMap::<String, BTreeMap<String, i64>>::new();
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        ids.entry(row.get(0)?)
+            .or_default()
+            .insert(row.get(1)?, row.get(2)?);
+    }
     dictionary()
         .vocabulary()
         .map(|(facet, tag)| {
-            let id = stmt.query_row(params![facet.as_str(), tag.slug], |row| row.get(0))?;
+            let id = *ids
+                .get(facet.as_str())
+                .and_then(|tags| tags.get(&tag.slug))
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             Ok(TaxonomyTagDto {
                 id,
                 facet,
@@ -489,40 +509,49 @@ fn taxonomy_tags(conn: &Connection) -> rusqlite::Result<Vec<TaxonomyTagDto>> {
         .collect()
 }
 
-fn model_tags(conn: &Connection, model_id: i64) -> rusqlite::Result<Vec<ModelTagDto>> {
-    let mut stmt = conn.prepare_cached("SELECT t.facet,t.slug,mt.origin,mt.confidence,
+fn model_tags(
+    conn: &Connection,
+    model_ids: &[i64],
+) -> rusqlite::Result<BTreeMap<i64, Vec<ModelTagDto>>> {
+    let mut stmt = conn.prepare_cached("SELECT mt.model_id,t.facet,t.slug,mt.origin,mt.confidence,
         CASE WHEN json_valid(mt.evidence_json) THEN json_extract(mt.evidence_json,'$.motivationIt') END
-        FROM model_tags mt JOIN tags t ON t.id=mt.tag_id WHERE mt.model_id=?1 AND mt.is_excluded=0")?;
-    let mut rows = stmt.query([model_id])?;
-    let mut assigned = BTreeMap::new();
-    while let Some(row) = rows.next()? {
-        assigned.insert(
-            (row.get::<_, String>(0)?, row.get::<_, String>(1)?),
-            (
-                match row.get_ref(2)?.as_str()? {
-                    "auto" => TagOrigin::Auto,
-                    "user_override" => TagOrigin::UserOverride,
-                    _ => return Err(rusqlite::Error::InvalidQuery),
-                },
-                row.get(3)?,
-                row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-            ),
-        );
-    }
-    Ok(dictionary()
+        FROM model_tags mt JOIN tags t ON t.id=mt.tag_id
+        WHERE mt.model_id IN (SELECT value FROM json_each(?1)) AND mt.is_excluded=0")?;
+    let mut rows = stmt.query([serde_json::json!(model_ids).to_string()])?;
+    let vocabulary: BTreeMap<_, _> = dictionary()
         .vocabulary()
-        .filter_map(|(facet, tag)| {
-            let (origin, confidence, motivation_it) =
-                assigned.remove(&(facet.as_str().into(), tag.slug.clone()))?;
-            Some(ModelTagDto {
+        .enumerate()
+        .map(|(rank, (facet, tag))| ((facet.as_str(), tag.slug.as_str()), (rank, facet, tag)))
+        .collect();
+    let mut assigned = BTreeMap::<i64, Vec<_>>::new();
+    while let Some(row) = rows.next()? {
+        let key = (row.get_ref(1)?.as_str()?, row.get_ref(2)?.as_str()?);
+        let Some(&(rank, facet, tag)) = vocabulary.get(&key) else {
+            continue;
+        };
+        let origin = match row.get_ref(3)?.as_str()? {
+            "auto" => TagOrigin::Auto,
+            "user_override" => TagOrigin::UserOverride,
+            _ => return Err(rusqlite::Error::InvalidQuery),
+        };
+        assigned.entry(row.get(0)?).or_default().push((
+            rank,
+            ModelTagDto {
                 facet,
                 slug: tag.slug.clone(),
                 label_it: tag.label_it.clone(),
                 label_en: tag.label_en.clone(),
                 origin,
-                confidence,
-                motivation_it,
-            })
+                confidence: row.get(4)?,
+                motivation_it: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+            },
+        ));
+    }
+    Ok(assigned
+        .into_iter()
+        .map(|(id, mut tags)| {
+            tags.sort_unstable_by_key(|(rank, _)| *rank);
+            (id, tags.into_iter().map(|(_, tag)| tag).collect())
         })
         .collect())
 }

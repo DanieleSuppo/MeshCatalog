@@ -355,7 +355,61 @@ fn list_taxonomy_tags_returns_the_current_canonical_vocabulary_and_stable_ids() 
     assert_eq!(tags[0].id, resin_id);
     assert_eq!(tags[0].label_it, "Resina");
     assert_eq!(tags[0].label_en, "Resin");
+    let unknown = tags.iter().find(|tag| tag.slug == "unknown").unwrap();
+    assert_eq!(
+        (unknown.label_it.as_str(), unknown.label_en.as_str()),
+        ("Sconosciuta", "Unknown")
+    );
     assert!(!tags.iter().any(|tag| tag.slug.starts_with("legacy")));
+}
+
+#[test]
+fn paginated_model_tags_preserve_card_and_vocabulary_order_and_match_detail() {
+    let (_tmp, db) = catalog(false);
+    db.with_writer(|conn| {
+        conn.execute_batch(
+            "INSERT INTO tags VALUES(900,'creator','retired','Vecchio','Retired');
+            INSERT INTO model_tags(model_id,tag_id,origin) VALUES(1,900,'auto');
+            UPDATE models SET display_title='Tie' WHERE id IN (1,2,7);",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let mut q = query("");
+    q.folder_id = Some(3);
+    q.limit = 2;
+    q.offset = 2;
+    let page = db.search_catalog(&q).unwrap();
+    assert_eq!(page.total_models, 4);
+    let mut models = page.items.iter().map(|item| match item {
+        SearchItemDto::Model(model) => model,
+        _ => panic!("expected model"),
+    });
+    let first = models.next().unwrap();
+    let second = models.next().unwrap();
+    assert_eq!((first.id, second.id), (1, 2));
+    for model in [first, second] {
+        let detail = db.get_model_detail(model.id).unwrap();
+        assert_eq!(
+            serde_json::to_value(&model.tags).unwrap(),
+            serde_json::to_value(detail.tags).unwrap()
+        );
+    }
+    assert_eq!(
+        first
+            .tags
+            .iter()
+            .map(|tag| tag.slug.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "resin",
+            "miniature",
+            "fantasy",
+            "28mm",
+            "32mm",
+            "artisan_guild"
+        ]
+    );
 }
 
 #[test]

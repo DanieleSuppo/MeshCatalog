@@ -18,8 +18,8 @@ use crate::{
         walker::{InventoryEntry, WalkCoverage},
     },
     taxonomy::{
-        classify_model, dictionary, ClassificationInput, Evidence, TaxonomyFile,
-        TAXONOMY_RULES_VERSION,
+        classify_model, creator_path, dictionary, unknown_print_tech, ClassificationInput,
+        Evidence, TaxonomyFile, TAXONOMY_RULES_VERSION,
     },
 };
 
@@ -206,7 +206,7 @@ pub(crate) fn write_inventory_batch(
                         None if is_image(ext) => (None, folder),
                         None => {
                             let kind = if ext == "zip" { "zip_archive" } else { "single_file" };
-                            (Some(upsert_model(&tx, source_id, folder, parent_rel, kind, &uri, name, ext, cloud)?), folder)
+                            (Some(upsert_model(&tx, (source_id, &source_name), folder, parent_rel, kind, &uri, name, ext, cloud)?), folder)
                         }
                     };
                     let changed: Option<i64> = tx.prepare_cached(
@@ -271,7 +271,7 @@ pub(crate) fn write_groups(
             let uri = local_uri(&root, model.path);
             let name = if model.path.is_empty() { &source_name } else { model.name };
             let primary = model.members[0];
-            let id = upsert_model(&tx, source_id, folder, model.folder, model.kind, &uri, name, primary.ext,
+            let id = upsert_model(&tx, (source_id, &source_name), folder, model.folder, model.kind, &uri, name, primary.ext,
                                   model.members.iter().any(|f| f.cloud))?;
             for member in &model.members {
                 let member_uri = local_uri(&root, member.path);
@@ -567,7 +567,6 @@ pub(crate) fn finish_scan(
                     )?
                     .execute(params![id, hash])?;
                     if changed != 0 && hash.is_some() {
-                        export_fingerprint_overrides(&tx, id, None)?;
                         acquired_fingerprints.insert(id);
                     }
                     if !history.contains_key(path) {
@@ -616,11 +615,15 @@ pub(crate) fn finish_scan(
             }
             delete_disk_files(&tx, &prune_files)?;
         }
+        let mut restore_candidates = BTreeSet::new();
         for (hash, destinations) in new {
-            if let ([destination], Some([(original, stale)])) = (
+            let ([destination], originals) = (
                 destinations.as_slice(),
                 missing.get(hash.as_str()).map(Vec::as_slice),
-            ) {
+            ) else {
+                continue;
+            };
+            if let Some([(original, stale)]) = originals {
                 // Only the confirmed move's old rows are removed on a partial walk.
                 if coverage.incomplete {
                     delete_disk_files(&tx, stale)?;
@@ -632,17 +635,23 @@ pub(crate) fn finish_scan(
                 acquired_fingerprints.remove(destination);
                 acquired_fingerprints.insert(*original);
                 resync.insert(*original);
-            }
-        }
-        for id in acquired_fingerprints {
-            let restored = restore_fingerprint_overrides(&tx, id)?;
-            let cleared = has_manual_tech(&tx, id)? && clear_unknown_fallback(&tx, id)?;
-            if restored || cleared {
-                resync.insert(id);
+            } else if originals.is_none() {
+                // A matched move keeps its own assignments. Replay the shared ledger
+                // only when rebuilding a model without a known live or moving identity.
+                restore_candidates.insert(*destination);
             }
         }
         for id in obsolete {
             delete_unmatched_model(&tx, id)?;
+        }
+        for id in acquired_fingerprints {
+            export_fingerprint_overrides(&tx, id, None)?;
+            let restored =
+                restore_candidates.contains(&id) && restore_fingerprint_overrides(&tx, id)?;
+            if restored || resync.contains(&id) {
+                sync_unknown_fallback(&tx, id)?;
+                resync.insert(id);
+            }
         }
         let folders = tx
             .prepare("SELECT id,rel_path FROM folders WHERE source_id=?1 ORDER BY rel_path DESC")?
@@ -786,7 +795,10 @@ fn reconcile_move(tx: &Transaction<'_>, original: i64, destination: i64) -> rusq
          SELECT ?1,tag_id,origin,confidence,is_excluded,evidence_json FROM model_tags
          WHERE model_id=?2 AND origin='user_override'
          ON CONFLICT(model_id,tag_id) DO UPDATE SET origin=excluded.origin,confidence=excluded.confidence,
-           is_excluded=excluded.is_excluded,evidence_json=excluded.evidence_json",
+           is_excluded=excluded.is_excluded,evidence_json=excluded.evidence_json
+         WHERE model_tags.origin<>'user_override' OR
+           coalesce(CASE WHEN json_valid(excluded.evidence_json) THEN json_extract(excluded.evidence_json,'$.editedAt') END,0)
+           >= coalesce(CASE WHEN json_valid(model_tags.evidence_json) THEN json_extract(model_tags.evidence_json,'$.editedAt') END,0)",
     )?
     .execute(params![original, destination])?;
     delete_model(tx, destination)?;
@@ -886,7 +898,7 @@ fn reveal_folder(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
 #[allow(clippy::too_many_arguments)]
 fn upsert_model(
     tx: &Transaction<'_>,
-    source: i64,
+    (source, source_name): (i64, &str),
     folder: i64,
     folder_rel_path: &str,
     kind: &str,
@@ -895,7 +907,9 @@ fn upsert_model(
     ext: &str,
     cloud: bool,
 ) -> rusqlite::Result<i64> {
-    let title = contextual_display_title(folder_rel_path, name, kind == "folder_pack", technical);
+    let pack = kind == "folder_pack";
+    let path = creator_path(source_name, folder_rel_path, name, pack);
+    let title = contextual_display_title(name, pack, &path, technical);
     tx.prepare_cached(
         "INSERT INTO models (source_id, folder_id, container_kind, canonical_uri, raw_name, display_title,
            primary_ext, has_cloud_placeholder, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -1021,9 +1035,10 @@ impl Database {
                 .optional()?
                 .ok_or(IpcError::ModelNotFound)?;
             let excluded = action == TagOverrideAction::Exclude;
-            write_model_override(&tx, model, tag, slug, excluded)?;
-            if !excluded && facet == "print_tech" && matches!(slug, "resin" | "fdm") {
-                clear_unknown_fallback(&tx, model)?;
+            let edited_at = next_override_timestamp(&tx, tag)?;
+            write_model_override(&tx, model, tag, slug, excluded, Some(edited_at))?;
+            if facet == "print_tech" && matches!(slug, "resin" | "fdm") {
+                sync_unknown_fallback(&tx, model)?;
             }
             export_fingerprint_overrides(&tx, model, Some(tag))?;
             sync_model_fts(&tx, &root, model, false)?;
@@ -1040,6 +1055,7 @@ fn write_model_override(
     tag: i64,
     slug: &str,
     excluded: bool,
+    edited_at: Option<i64>,
 ) -> rusqlite::Result<()> {
     tx.prepare_cached(
         "INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json)
@@ -1051,13 +1067,13 @@ fn write_model_override(
         model,
         tag,
         excluded,
-        override_evidence(slug, excluded)
+        override_evidence(slug, excluded, edited_at)
     ])?;
     Ok(())
 }
 
-fn override_evidence(slug: &str, excluded: bool) -> String {
-    json!(Evidence {
+fn override_evidence(slug: &str, excluded: bool, edited_at: Option<i64>) -> String {
+    let mut evidence = json!(Evidence {
         version: TAXONOMY_RULES_VERSION,
         source: "user_override",
         token: slug.to_owned(),
@@ -1067,27 +1083,54 @@ fn override_evidence(slug: &str, excluded: bool) -> String {
         } else {
             "Aggiunto manualmente dall'utente".into()
         },
-    })
-    .to_string()
+    });
+    if let Some(edited_at) = edited_at {
+        evidence["editedAt"] = json!(edited_at);
+    } else {
+        evidence["restored"] = json!(true);
+    }
+    evidence.to_string()
 }
 
-fn clear_unknown_fallback(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<bool> {
-    let changed = tx
+fn next_override_timestamp(tx: &Transaction<'_>, tag: i64) -> rusqlite::Result<i64> {
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |time| time.as_micros() as i64);
+    // Use microseconds for new edits. Existing registry values are Unix seconds and
+    // therefore sort before them. Advance past both saved and still-deferred edits.
+    tx.prepare_cached(
+        "SELECT max(?2, coalesce((SELECT max(updated_at) FROM fingerprint_overrides WHERE tag_id=?1),0)+1,
+                coalesce((SELECT max(CASE WHEN json_valid(evidence_json) THEN json_extract(evidence_json,'$.editedAt') END)
+                          FROM model_tags WHERE tag_id=?1 AND origin='user_override'),0)+1)",
+    )?.query_row(params![tag, now], |r| r.get(0))
+}
+
+fn sync_unknown_fallback(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<()> {
+    let known: bool = tx
         .prepare_cached(
+            "SELECT EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id=mt.tag_id
+         WHERE mt.model_id=?1 AND mt.is_excluded=0
+           AND t.facet='print_tech' AND t.slug IN ('resin','fdm'))",
+        )?
+        .query_row([model], |r| r.get(0))?;
+    if known {
+        tx.prepare_cached(
             "DELETE FROM model_tags WHERE model_id=?1 AND origin='auto' AND is_excluded=0
-         AND tag_id=(SELECT id FROM tags WHERE facet='print_tech' AND slug='unknown')",
+             AND tag_id=(SELECT id FROM tags WHERE facet='print_tech' AND slug='unknown')",
         )?
         .execute([model])?;
-    Ok(changed != 0)
-}
-
-fn has_manual_tech(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<bool> {
-    tx.prepare_cached(
-        "SELECT EXISTS (SELECT 1 FROM model_tags mt JOIN tags t ON t.id=mt.tag_id
-         WHERE mt.model_id=?1 AND mt.origin='user_override' AND mt.is_excluded=0
-           AND t.facet='print_tech' AND t.slug IN ('resin','fdm'))",
-    )?
-    .query_row([model], |r| r.get(0))
+    } else {
+        let fallback = unknown_print_tech();
+        tx.prepare_cached(
+            "INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json)
+             SELECT ?1,id,'auto',?2,0,?3 FROM tags WHERE facet='print_tech' AND slug='unknown'
+             ON CONFLICT(model_id,tag_id) DO UPDATE SET confidence=excluded.confidence,evidence_json=excluded.evidence_json
+             WHERE model_tags.origin='auto' AND model_tags.is_excluded=0
+               AND (model_tags.confidence,model_tags.evidence_json) IS NOT (excluded.confidence,excluded.evidence_json)",
+        )?
+        .execute(params![model, fallback.confidence, json!(fallback.evidence).to_string()])?;
+    }
+    Ok(())
 }
 
 fn export_fingerprint_overrides(
@@ -1095,16 +1138,23 @@ fn export_fingerprint_overrides(
     model: i64,
     tag: Option<i64>,
 ) -> rusqlite::Result<()> {
+    // Legacy edits without timestamps may seed an empty slot but cannot replace
+    // a verified intent. A restored row never counts as a new user edit.
     tx.prepare_cached(
-        "INSERT INTO fingerprint_overrides(fingerprint,tag_id,is_excluded,updated_at)
-         SELECT m.fingerprint,mt.tag_id,mt.is_excluded,?3 FROM models m JOIN model_tags mt ON mt.model_id=m.id
-         WHERE m.id=?1 AND m.fingerprint IS NOT NULL AND NOT m.has_cloud_placeholder
-           AND mt.origin='user_override'
-           AND (?2 IS NULL OR mt.tag_id=?2)
+        "WITH edits AS (
+           SELECT m.fingerprint,mt.tag_id,mt.is_excluded,
+             CASE WHEN json_valid(mt.evidence_json) THEN json_extract(mt.evidence_json,'$.editedAt') END AS edited_at,
+             CASE WHEN json_valid(mt.evidence_json) THEN json_extract(mt.evidence_json,'$.restored') END AS restored
+           FROM models m JOIN model_tags mt ON mt.model_id=m.id
+           WHERE m.id=?1 AND m.fingerprint IS NOT NULL AND NOT m.has_cloud_placeholder
+             AND mt.origin='user_override' AND (?2 IS NULL OR mt.tag_id=?2)
+         )
+         INSERT INTO fingerprint_overrides(fingerprint,tag_id,is_excluded,updated_at)
+         SELECT fingerprint,tag_id,is_excluded,coalesce(edited_at,0) FROM edits WHERE restored IS NOT 1
          ON CONFLICT(fingerprint,tag_id) DO UPDATE SET is_excluded=excluded.is_excluded,updated_at=excluded.updated_at
-         WHERE excluded.updated_at >= fingerprint_overrides.updated_at",
+         WHERE excluded.updated_at > fingerprint_overrides.updated_at",
     )?
-    .execute(params![model, tag, unix_seconds(SystemTime::now())])?;
+    .execute(params![model, tag])?;
     Ok(())
 }
 
@@ -1113,6 +1163,9 @@ fn restore_fingerprint_overrides(tx: &Transaction<'_>, model: i64) -> rusqlite::
         "SELECT fo.tag_id,t.slug,fo.is_excluded FROM models m
          JOIN fingerprint_overrides fo ON fo.fingerprint=m.fingerprint JOIN tags t ON t.id=fo.tag_id
          WHERE m.id=?1 AND NOT m.has_cloud_placeholder AND NOT EXISTS (
+           SELECT 1 FROM models copy WHERE copy.fingerprint=m.fingerprint AND copy.id<>m.id
+             AND NOT copy.has_cloud_placeholder
+         ) AND NOT EXISTS (
            SELECT 1 FROM model_tags mt WHERE mt.model_id=m.id AND mt.tag_id=fo.tag_id
              AND (mt.origin='user_override' OR mt.is_excluded=1)
          )",
@@ -1123,7 +1176,7 @@ fn restore_fingerprint_overrides(tx: &Transaction<'_>, model: i64) -> rusqlite::
         })?
         .collect::<Result<Vec<_>, _>>()?;
     for (tag, slug, excluded) in &rows {
-        write_model_override(tx, model, *tag, slug, *excluded)?;
+        write_model_override(tx, model, *tag, slug, *excluded, None)?;
     }
     Ok(!rows.is_empty())
 }
@@ -1175,7 +1228,6 @@ pub(crate) fn apply_taxonomy_batch(
         }
         let (root, source_name) = source(&tx, source_id)?;
         for &id in &ids {
-            restore_fingerprint_overrides(&tx, id)?;
             apply_taxonomy(&tx, id, &root, &source_name)?;
         }
         let folders = refresh_folders(&tx, source_id)?;
@@ -1251,7 +1303,6 @@ fn apply_taxonomy(
         cloud_placeholder: placeholder,
         files: &files,
     });
-    let has_manual_tech = has_manual_tech(tx, id)?;
     let mut desired = Vec::new();
     let mut tag_id = tx.prepare_cached("SELECT id FROM tags WHERE facet=?1 AND slug=?2")?;
     let mut upsert = tx.prepare_cached("INSERT INTO model_tags(model_id,tag_id,origin,confidence,is_excluded,evidence_json) VALUES(?1,?2,'auto',?3,0,?4)
@@ -1259,11 +1310,8 @@ fn apply_taxonomy(
         WHERE model_tags.origin='auto' AND model_tags.is_excluded=0
             AND (model_tags.confidence,model_tags.evidence_json) IS NOT (excluded.confidence,excluded.evidence_json)")?;
     for tag in classification.tags {
-        if has_manual_tech
-            && tag.facet == crate::contracts::FacetKey::PrintTech
-            && tag.slug == "unknown"
-        {
-            continue;
+        if tag.facet == crate::contracts::FacetKey::PrintTech && tag.slug == "unknown" {
+            continue; // Derive fallback from the active assignments below, not raw predictions.
         }
         let tag_id: i64 = tag_id.query_row(params![tag.facet.as_str(), tag.slug], |r| r.get(0))?;
         desired.push(tag_id);
@@ -1276,9 +1324,11 @@ fn apply_taxonomy(
     }
     tx.prepare_cached(
         "DELETE FROM model_tags WHERE model_id=?1 AND origin='auto' AND is_excluded=0
-        AND tag_id NOT IN (SELECT value FROM json_each(?2))",
+        AND tag_id NOT IN (SELECT value FROM json_each(?2)
+            UNION ALL SELECT id FROM tags WHERE facet='print_tech' AND slug='unknown')",
     )?
     .execute(params![id, json!(desired).to_string()])?;
+    sync_unknown_fallback(tx, id)?;
     tx.prepare_cached(
         "UPDATE models SET display_title=?2 WHERE id=?1 AND display_title IS NOT ?2",
     )?
@@ -1392,18 +1442,21 @@ struct RankedSample {
 #[derive(Default)]
 struct FolderPreviews {
     samples: Vec<RankedSample>,
-    // Unassociated files can supply a still Hero, but never a model scrub entry.
-    file_hero: Option<(usize, i64)>,
+    // Before aggregation this is the best direct unassociated file, if any.
+    hero: Option<(usize, i64)>,
 }
 
 impl FolderPreviews {
     fn fill_from_children(&mut self, children: &mut [(String, i64, Self)]) {
         children.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
-        self.file_hero = self
-            .file_hero
+        // Compare direct candidates first; if none exist, compare the selected child
+        // Heroes by the same rank. Poster-only folders never contribute to scrub.
+        self.hero = self
+            .hero
             .into_iter()
-            .chain(children.iter().filter_map(|(_, _, child)| child.file_hero))
-            .min();
+            .chain(self.samples.first().map(|s| (s.rank, s.item.thumb_id)))
+            .min()
+            .or_else(|| children.iter().filter_map(|(_, _, child)| child.hero).min());
         let promoted = if self.samples.is_empty() {
             let best = children
                 .iter()
@@ -1439,14 +1492,16 @@ impl FolderPreviews {
     }
 
     fn hero_and_mosaic(&self) -> (Option<i64>, Vec<i64>) {
-        let mut seen = BTreeSet::new();
-        let mut thumbs = self
+        let hero = self.hero.map(|(_, id)| id);
+        let mut seen: BTreeSet<_> = hero.into_iter().collect();
+        let mosaic = self
             .samples
             .iter()
             .map(|sample| sample.item.thumb_id)
-            .filter(|&id| seen.insert(id));
-        let hero = thumbs.next().or(self.file_hero.map(|(_, id)| id));
-        (hero, thumbs.take(FOLDER_MOSAIC_LIMIT).collect())
+            .filter(|&id| seen.insert(id))
+            .take(FOLDER_MOSAIC_LIMIT)
+            .collect();
+        (hero, mosaic)
     }
 }
 
@@ -1498,8 +1553,8 @@ fn load_folder_previews(
                     },
                 });
             }
-        } else if previews.file_hero.is_none() {
-            previews.file_hero = Some((rank, thumb_id));
+        } else if previews.hero.is_none() {
+            previews.hero = Some((rank, thumb_id));
         }
         rank += 1;
     }

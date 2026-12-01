@@ -7,7 +7,7 @@ use meshcatalog_core::{
         run_pass1, run_pending_taxonomy, run_scan, run_scan_with_previews, PauseGate, PipelineSink,
     },
     scanner::attr_guard::{MockMetadataInspector, OsMetadataInspector, RawWin32AttrFlags},
-    taxonomy::{classify_model, ClassificationInput, TaxonomyFile},
+    taxonomy::{classify_model, ClassificationInput, TaxonomyFile, TAXONOMY_RULES_VERSION},
 };
 use std::{collections::BTreeSet, fs, io::Write};
 use tokio_util::sync::CancellationToken;
@@ -51,7 +51,7 @@ fn tags(f: &Fixture, raw: &str) -> BTreeSet<Tag> {
             assert!((0.55..=1.0).contains(&confidence), "{raw}: {confidence}");
             let evidence: serde_json::Value =
                 serde_json::from_str(&row.get::<_, String>(3)?).unwrap();
-            assert_eq!(evidence["version"], 1);
+            assert_eq!(evidence["version"], TAXONOMY_RULES_VERSION);
             assert!([
                 "path",
                 "file_structure",
@@ -293,6 +293,105 @@ fn fallback_titles_and_weak_signals_preserve_the_raw_name_without_inventing_a_cr
 }
 
 #[test]
+fn ambiguous_creator_prefixes_require_release_brackets_or_matching_ancestry() {
+    let f = Fixture::new();
+    let cases = [
+        ("Parts/Loot_Chest.stl", "Loot Chest", None),
+        ("Parts/Loot Crate.stl", "Loot Crate", None),
+        ("Parts/ag-holder.stl", "ag-holder", None),
+        ("Parts/ls-bracket.stl", "ls-bracket", None),
+        ("Parts/avg-mount.stl", "avg-mount", None),
+        ("Parts/AG-12_Droid.stl", "AG-12 Droid", None),
+        ("Parts/LS_Adapter.stl", "LS Adapter", None),
+        (
+            "Artisan Guild/Series/ag_Sentinel.stl",
+            "Sentinel",
+            Some("artisan_guild"),
+        ),
+        (
+            "Artisan Guild/LS_Crate.stl",
+            "LS Crate",
+            Some("artisan_guild"),
+        ),
+        (
+            "Parts/[LS]_Moon_Rider.stl",
+            "Moon Rider",
+            Some("loot_studios"),
+        ),
+        (
+            "Parts/StationForge_Probe.stl",
+            "Probe",
+            Some("stationforge"),
+        ),
+        (
+            "Parts/AG_2025_03_Dwarves_King_Thror.stl",
+            "King Thror (Dwarves)",
+            Some("artisan_guild"),
+        ),
+    ];
+    for (i, (path, _, _)) in cases.iter().enumerate() {
+        let (parent, raw) = path.rsplit_once('/').unwrap();
+        f.file(&format!("{parent}/Batch {i}/{raw}"), path.as_bytes());
+    }
+    scan(&f);
+    for (path, display, creator) in cases {
+        let (_, raw) = path.rsplit_once('/').unwrap();
+        assert_eq!(title(&f, raw), display, "{path}");
+        let tags = tags(&f, raw);
+        assert_eq!(
+            tags.iter()
+                .find(|(facet, _)| facet == "creator")
+                .map(|(_, slug)| slug.as_str()),
+            creator,
+            "{path}"
+        );
+        if creator.is_none() {
+            assert!(
+                tags.contains(&("print_tech".into(), "unknown".into())),
+                "{path}: {tags:?}"
+            );
+            assert!(
+                !tags.iter().any(|(facet, _)| facet == "theme"),
+                "{path}: {tags:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn backfill_corrects_legacy_creator_priors_even_when_title_does_not_change() {
+    let f = Fixture::new();
+    f.file("AG/Adapter.stl", b"mesh");
+    scan(&f);
+    f.db.with_writer(|c| {
+        c.execute_batch(
+            "UPDATE models SET taxonomy_version=1;
+            INSERT OR REPLACE INTO model_tags(model_id,tag_id,origin,confidence)
+            SELECT m.id,t.id,'auto',0.6 FROM models m CROSS JOIN tags t
+            WHERE t.slug IN ('artisan_guild','resin','fantasy');",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        run_pending_taxonomy(
+            &f.db,
+            f.source,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut Events::default()
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(title(&f, "Adapter.stl"), "Adapter");
+    assert_eq!(
+        tags(&f, "Adapter.stl"),
+        expected(&[("print_tech", "unknown")])
+    );
+}
+
+#[test]
 fn placeholder_archive_is_classified_without_opening_it_or_using_its_entries() {
     let f = Fixture::new();
     let raw = "AG_2025_03_Dwarves_King_Thror_32mm_Presupported_v2.zip";
@@ -449,7 +548,7 @@ fn pass_one_leaves_models_pending_and_pass_two_sets_the_current_version() {
     };
     assert_eq!(version(), 0);
     scan(&f);
-    assert_eq!(version(), 1);
+    assert_eq!(version(), TAXONOMY_RULES_VERSION);
 }
 
 #[test]
@@ -594,7 +693,10 @@ fn sqlite_backfill_batches_offline_models_preserves_overrides_and_resumes_after_
     }
 
     let f = Fixture::new();
-    f.file("Resina/AG_Dwarves_King_Thror_32mm.stl", b"mesh");
+    f.file(
+        "Resina/Artisan Guild/AG_Dwarves_King_Thror_32mm.stl",
+        b"mesh",
+    );
     scan(&f);
     fs::remove_dir_all(&f.root).unwrap();
     let (id, fingerprint) = f.db.with_writer(|c| {
@@ -607,7 +709,7 @@ fn sqlite_backfill_batches_offline_models_preserves_overrides_and_resumes_after_
             WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<251)
             INSERT INTO models(source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,primary_ext,has_cloud_placeholder,taxonomy_version,updated_at)
                 SELECT m.source_id,m.folder_id,'zip_archive',s.root_uri || '/legacy' || n.i || '.zip','legacy','legacy' || n.i || '.zip','zip',1,
-                    CASE WHEN n.i=251 THEN 2 ELSE 0 END,0 FROM n CROSS JOIN models m JOIN sources s ON s.id=m.source_id LIMIT 251;")?;
+                    CASE WHEN n.i=251 THEN 99 ELSE 0 END,0 FROM n CROSS JOIN models m JOIN sources s ON s.id=m.source_id LIMIT 251;")?;
         Ok(identity)
     }).unwrap();
     assert!(f.db.sources_with_pending_graphics().unwrap().is_empty());
@@ -652,7 +754,7 @@ fn sqlite_backfill_batches_offline_models_preserves_overrides_and_resumes_after_
     f.db.with_reader(|c| {
         assert_eq!(c.query_row("SELECT fingerprint FROM models WHERE id=?1", [id], |r| r.get::<_, String>(0))?, fingerprint);
         assert_eq!(c.query_row("SELECT count(*) FROM files WHERE model_id=?1", [id], |r| r.get::<_, i64>(0))?, 1);
-        assert_eq!(c.query_row("SELECT count(*) FROM models WHERE taxonomy_version=2 AND display_title='legacy'", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(c.query_row("SELECT count(*) FROM models WHERE taxonomy_version=99 AND display_title='legacy'", [], |r| r.get::<_, i64>(0))?, 1);
         assert_eq!(c.query_row("SELECT count(*) FROM model_tags WHERE model_id=?1 AND ((origin='user_override' AND confidence=1.0 AND evidence_json='kept addition') OR (is_excluded=1 AND evidence_json='kept exclusion'))", [id], |r| r.get::<_, i64>(0))?, 2);
         let indexed: String = c.query_row("SELECT tags_it_en FROM models_fts WHERE rowid=?1", [id], |r| r.get(0))?;
         assert!(indexed.contains("32mm"));

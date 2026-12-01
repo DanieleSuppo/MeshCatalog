@@ -9,6 +9,7 @@ use meshcatalog_core::{
     scanner::attr_guard::{
         MockMetadataInspector, OsMetadataInspector, RawWin32AttrFlags, FILE_ATTRIBUTE_OFFLINE,
     },
+    taxonomy::TAXONOMY_RULES_VERSION,
     thumbs::{initialize_cache, renderer::MockThumbnailRenderer},
 };
 use rusqlite::{params, Connection};
@@ -63,7 +64,7 @@ struct Model<'a> {
 fn model(c: &Connection, source: i64, m: Model<'_>) -> rusqlite::Result<()> {
     let uri = format!("fixture://{source}/{}", m.id);
     c.execute("INSERT INTO models(id,source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,hero_thumb_id,updated_at,taxonomy_version)
-        VALUES(?1,?2,?3,'single_file',?4,?5,?5,?6,0,1)",params![m.id,source,m.folder,uri,m.title,m.thumb])?;
+        VALUES(?1,?2,?3,'single_file',?4,?5,?5,?6,0,?7)",params![m.id,source,m.folder,uri,m.title,m.thumb,TAXONOMY_RULES_VERSION])?;
     c.execute("INSERT INTO files(id,model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id,triangle_count,bbox_x_mm,bbox_y_mm,bbox_z_mm)
         VALUES(?1,?1,?2,?3,?4,?5,?5,'stl',?6,0,?7,?8,1,1,1)",params![m.id,source,m.folder,uri,m.filename,m.storage,m.thumb,m.triangles])?;
     Ok(())
@@ -163,6 +164,59 @@ fn hero_priority_is_deterministic_and_adapts_as_candidates_disappear() {
             }
             f.db.with_writer(|c| {
                 c.execute("DELETE FROM models WHERE id=?1", [hero])?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn orphan_release_poster_competes_by_rank_without_entering_model_scrub() {
+    let f = Fixture::new();
+    f.db.with_writer(|c| {
+        for (id, parent, path) in [(1, None, "Release"), (2, Some(1), "Release/Alpha"),
+            (3, Some(1), "Release/Zeta"), (4, Some(3), "Release/Zeta/Deep")] {
+            folder(c, f.source, id, parent, path, true)?;
+        }
+        for (id, folder, title, preview) in [(11,2,"Zulu",11), (12,4,"alpha",12),
+            (13,4,"Alpha",13), (14,2,"Omega",14), (15,2,"Repeat",14)] {
+            thumb(c, id, "wgpu_render", "render")?;
+            model(c, f.source, Model {id,folder,title,filename:"body.stl",thumb:Some(preview),
+                triangles:Some(4_000),storage:"local_resident"})?;
+        }
+        for (id, folder, name) in [(90, 1, "Full_Release.jpg"), (91, 4, "Full_Release.jpg")] {
+            thumb(c, id, "creator_image", name)?;
+            c.execute("INSERT INTO files(id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id)
+                VALUES(?1,?2,?3,'fixture://poster/' || ?1,?4,?4,'jpg','local_resident',1,?1)", params![id,f.source,folder,name])?;
+        }
+        Ok(())
+    }).unwrap();
+    for (hero, mosaic) in [
+        (90, vec![12, 14, 13]),
+        (91, vec![12, 14, 13]),
+        (12, vec![14, 13, 11]),
+    ] {
+        refresh(&f);
+        let card = &cards(&f, None)["Release"];
+        assert_eq!(card.hero_thumbnail.as_ref().unwrap().id, hero);
+        assert_eq!(
+            card.mosaic_thumbnails
+                .iter()
+                .map(|t| t.id)
+                .collect::<Vec<_>>(),
+            mosaic
+        );
+        assert_eq!(
+            card.scrub_items
+                .iter()
+                .map(|s| s.model_id)
+                .collect::<Vec<_>>(),
+            [12, 14, 15, 13, 11]
+        );
+        if hero >= 90 {
+            f.db.with_writer(|c| {
+                c.execute("DELETE FROM files WHERE id=?1", [hero])?;
                 Ok(())
             })
             .unwrap();

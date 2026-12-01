@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-use super::{alias_prefix, dictionary, without_releases, words, TAXONOMY_RULES_VERSION};
+use super::{creator_path, dictionary, without_releases, words, TAXONOMY_RULES_VERSION};
 
 const MIN_CONFIDENCE: f64 = 0.55;
 
@@ -162,26 +162,6 @@ fn support(tokens: &[&str]) -> (bool, bool) {
     (positive, unsupported)
 }
 
-fn creator(name: &str, leaf: bool) -> Option<(&'static str, &'static super::TagRule)> {
-    dictionary()
-        .tags(Creator)
-        .iter()
-        .flat_map(|tag| tag.aliases.iter().map(move |a| (a, tag)))
-        .filter(|(alias, _)| {
-            alias_prefix(name, alias).is_some_and(|end| {
-                name[end..]
-                    .trim_matches(|c: char| !c.is_alphanumeric())
-                    .is_empty()
-                    || (leaf
-                        && (alias.len() > 3
-                            || name[..end].trim().chars().all(|c| !c.is_ascii_lowercase())
-                            || name[end..].starts_with('_')))
-            })
-        })
-        .max_by_key(|(alias, _)| alias.len())
-        .map(|(alias, tag)| (alias.as_str(), tag))
-}
-
 fn semantic(scores: &mut Scores, tokens: &[&str], signal: Signal, weight: f64, context: &str) {
     for &facet in if signal == Signal::Title {
         &[Theme][..]
@@ -218,32 +198,17 @@ fn semantic(scores: &mut Scores, tokens: &[&str], signal: Signal, weight: f64, c
 
 pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
     let weights = &dictionary().weights;
-    let display_title = contextual_display_title(
+    let path = creator_path(
+        input.source_name,
         input.folder_path,
         input.raw_name,
         input.folder_pack,
-        technical,
     );
+    let display_title =
+        contextual_display_title(input.raw_name, input.folder_pack, &path, technical);
     let mut scores = Scores::new();
-    let name = stem(input.raw_name);
-    let folder_segments: Vec<_> = std::iter::once(input.source_name)
-        .chain(input.folder_path.split('/'))
-        .filter(|s| !s.is_empty())
-        .collect();
-    // Some packs are represented by their own folder, not its parent. Do not count it twice.
-    let mut segments = folder_segments.as_slice();
-    if input.folder_pack
-        && segments
-            .last()
-            .is_some_and(|&segment| segment == input.raw_name)
-    {
-        segments = &segments[..segments.len() - 1];
-    }
     let minimum_ancestor = weights.path_ancestor - weights.leaf_proximity_bonus;
-    for (depth, segment) in std::iter::once(name)
-        .chain(segments.iter().rev().copied())
-        .enumerate()
-    {
+    for (depth, (segment, creator)) in path.into_iter().rev().enumerate() {
         let weight = match depth {
             0 => weights.path_leaf + weights.leaf_proximity_bonus,
             1 => weights.path_intermediate + weights.leaf_proximity_bonus,
@@ -299,7 +264,7 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
                 segment,
             );
         }
-        if let Some((alias, rule)) = creator(&cleaned, depth == 0) {
+        if let Some(super::CreatorMatch { alias, rule, .. }) = creator {
             record(
                 &mut scores,
                 Creator,
@@ -453,15 +418,7 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
         ));
     }
     if !ranked.iter().any(|(_, tag)| tag.facet == PrintTech) {
-        ranked.push((
-            MIN_CONFIDENCE,
-            ClassifiedTag {
-                facet: PrintTech,
-                slug: "unknown",
-                confidence: MIN_CONFIDENCE,
-                evidence: Signal::Fallback.evidence("resin / fdm".into(), MIN_CONFIDENCE),
-            },
-        ));
+        ranked.push((MIN_CONFIDENCE, unknown_print_tech()));
     }
     ranked.sort_by(|(a, x), (b, y)| {
         x.facet
@@ -480,6 +437,15 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
     ClassificationOutput {
         display_title,
         tags,
+    }
+}
+
+pub(crate) fn unknown_print_tech() -> ClassifiedTag {
+    ClassifiedTag {
+        facet: PrintTech,
+        slug: "unknown",
+        confidence: MIN_CONFIDENCE,
+        evidence: Signal::Fallback.evidence("resin / fdm".into(), MIN_CONFIDENCE),
     }
 }
 

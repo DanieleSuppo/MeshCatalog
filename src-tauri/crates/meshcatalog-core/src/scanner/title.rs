@@ -2,9 +2,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
-use crate::{
-    contracts::FacetKey,
-    taxonomy::{alias_prefix, dictionary, leading_release, without_releases, words},
+use crate::taxonomy::{
+    alias_prefix, dictionary, leading_release, without_releases, words, CreatorMatch,
 };
 
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -42,47 +41,41 @@ pub(crate) fn is_bare_pose_title(title: &str) -> bool {
 }
 
 pub(crate) fn contextual_display_title(
-    folder_rel_path: &str,
     raw_name: &str,
     folder_pack: bool,
+    path: &[(&str, Option<CreatorMatch>)],
     is_technical_dir: impl Fn(&str) -> bool,
 ) -> String {
-    let clean = display_title(raw_name, folder_pack);
-    if !folder_rel_path.is_empty() && is_bare_pose_title(&clean) {
-        if let Some(seg) = folder_rel_path
-            .rsplit('/')
-            .find(|seg| !seg.is_empty() && !is_technical_dir(seg) && !is_bare_pose_title(seg))
+    let ((_, creator), ancestors) = path.split_last().expect("model name in creator path");
+    let clean = display_title(raw_name, folder_pack, creator.as_ref());
+    if is_bare_pose_title(&clean) {
+        if let Some((seg, creator)) = ancestors
+            .iter()
+            .skip(1)
+            .rev()
+            .find(|(seg, _)| !is_technical_dir(seg) && !is_bare_pose_title(seg))
         {
-            let parent = display_title(seg, true);
+            let parent = display_title(seg, true, creator.as_ref());
             return format!("{parent} - {clean}");
         }
     }
     clean
 }
 
-pub(crate) fn display_title(raw: &str, folder_pack: bool) -> String {
+fn display_title(raw: &str, folder_pack: bool, creator: Option<&CreatorMatch>) -> String {
     let mut title = stem(raw);
-    let mut recognized_prefix = false;
-    let mut studio_removed = false;
     let separator = |c: char| c.is_whitespace() || matches!(c, '_' | '.' | '-');
+    let mut recognized_prefix = false;
+    if let Some(creator) = creator {
+        let remainder = &title[creator.end..];
+        if !remainder.trim_matches(separator).is_empty() {
+            title = remainder;
+            recognized_prefix = true;
+        }
+    }
     loop {
         title = title.trim_start_matches(separator);
-        let studio = (!studio_removed)
-            .then(|| {
-                dictionary()
-                    .tags(FacetKey::Creator)
-                    .iter()
-                    .flat_map(|tag| &tag.aliases)
-                    .filter_map(|alias| alias_prefix(title, alias))
-                    .filter(|&end| title[end..].chars().next().is_some_and(separator))
-                    .max()
-            })
-            .flatten();
-        if let Some(end) = studio {
-            title = &title[end..];
-            studio_removed = true;
-            recognized_prefix = true;
-        } else if let Some(prefix) = PREFIX.find(title) {
+        if let Some(prefix) = PREFIX.find(title) {
             recognized_prefix |= !title.starts_with('[');
             title = &title[prefix.end()..];
         } else if let Some(end) = leading_release(title) {
