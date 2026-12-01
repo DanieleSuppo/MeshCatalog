@@ -1,6 +1,6 @@
 import { useId, useState, type KeyboardEvent, type PointerEvent } from 'react';
 import type { FolderCardDto } from '../types/catalog';
-import { CloudBadge, formatNumber, Icon, modelCountLabel } from './CatalogLabels';
+import { formatNumber, Icon, modelCountLabel } from './CatalogLabels';
 import { ThumbnailPreview } from './ThumbnailPreview';
 
 const origins = { local: 'SSD', cloud: 'Cloud', mixed: 'Misto' };
@@ -62,7 +62,7 @@ export function FolderCard({ folder, onOpen }: { folder: FolderCardDto; onOpen: 
         {folder.resinModelCount > 0 && <span className="folder-badge" data-tech="resin">Resina {formatNumber(folder.resinModelCount)}</span>}
         {folder.fdmModelCount > 0 && <span className="folder-badge" data-tech="fdm">FDM {formatNumber(folder.fdmModelCount)}</span>}
       </span>
-      <span className="card-foot"><span>{formatNumber(folder.nestedFolderCount)} {folder.nestedFolderCount === 1 ? 'sottocartella' : 'sottocartelle'}</span>{(folder.hasCloudPlaceholder || folder.originKind !== 'local') && <CloudBadge placeholder={folder.hasCloudPlaceholder} />}</span>
+      <span className="card-foot"><span>{formatNumber(folder.nestedFolderCount)} {folder.nestedFolderCount === 1 ? 'sottocartella' : 'sottocartelle'}</span>{folder.hasCloudPlaceholder && <span className="cloud-badge" title="Contiene file disponibili solo online">Online-Only</span>}</span>
     </span>
   </button>;
 }

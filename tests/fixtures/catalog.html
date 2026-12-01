@@ -10,7 +10,12 @@
     <script type="module">
       import { mockIPC } from '@tauri-apps/api/mocks';
       import { catalogFixture } from './catalog.mjs';
-      mockIPC(catalogFixture, { shouldMockEvents: true });
+      const layout = new URLSearchParams(location.search).has('layout');
+      mockIPC(layout ? (await import('./layout.mjs')).layoutFixture : catalogFixture, { shouldMockEvents: true });
+      if (layout) {
+        // Local stand-in for Tauri's cache protocol; never request a user file.
+        window.__TAURI_INTERNALS__.convertFileSrc = () => 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22%3E%3Ccircle cx=%2250%22 cy=%2250%22 r=%2230%22 fill=%22%23949ea7%22/%3E%3C/svg%3E';
+      }
       await import('/src/main.tsx');
     </script>
   </body>

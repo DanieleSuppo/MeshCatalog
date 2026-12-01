@@ -96,8 +96,11 @@ test('browse, search, inspect and switch views during a scan, without opening us
   await until(() => queries().some(q => q.offset > 0), 'Scroll fetches later SQLite pages');
   await until(() => $('main').textContent.includes('Pagina temporaneamente non disponibile'), 'Page failure can be retried');
   button($('main'), 'Riprova').click();
-  await until(() => /Astrolabio [2-9]\d\d/.test($('main').textContent), 'Deep window renders real later records');
   const deep = queries().at(-1);
+  await until(() => [...scroll.querySelectorAll('.card-title')].some(el => {
+    const index = Number(el.textContent.match(/^Astrolabio (\d+)$/)?.[1]);
+    return index >= deep.offset && index < deep.offset + deep.limit;
+  }), 'Deep window renders records from the retried page');
   const deepQueries = () => queries().filter(q => q.offset === deep.offset && q.text === deep.text).length;
   const beforeBoundary = deepQueries();
   // Approach the next page with the previous page still visible in the overscan window.

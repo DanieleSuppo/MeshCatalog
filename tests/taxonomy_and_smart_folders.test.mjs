@@ -13,10 +13,10 @@ const tags = [
   ['print_tech', 'resin', 'Resina'], ['print_tech', 'fdm', 'FDM'],
   ['category', 'miniature', 'Miniatura'], ['theme', 'fantasy', 'Fantasy'],
   ['support_state', 'presupported', 'Pre-supportato'], ['scale', '32mm', '32mm'],
-  ['creator', 'artisan_guild', 'Artisan Guild'],
+  ['creator', 'artisan_guild', 'Artisan Guild'], ['print_tech', 'unknown', 'Sconosciuta'],
 ].map(([facet, slug, labelIt], id) => ({ facet, slug, labelIt, labelEn: labelIt, id: id + 1 }));
 
-let dom, server, App, FolderCard, CatalogGrid, createRoot, root, queries;
+let dom, server, App, FolderCard, ModelOrFileCard, CatalogGrid, createRoot, root, queries;
 const $ = (s) => document.querySelector(s);
 const findButton = (parent, text) => [...parent.querySelectorAll('button')].find(el => el.textContent.includes(text));
 function checkbox(name) {
@@ -42,6 +42,7 @@ before(async () => {
   ({ App } = await server.ssrLoadModule('/src/App.tsx'));
   ({ FolderCard } = await server.ssrLoadModule('/src/components/FolderCard.tsx'));
   ({ CatalogGrid } = await server.ssrLoadModule('/src/components/CatalogGrid.tsx'));
+  ({ ModelOrFileCard } = await server.ssrLoadModule('/src/components/ModelOrFileCard.tsx'));
   const style = document.createElement('style');
   style.textContent = await readFile(new URL('../src/styles/theme.css', import.meta.url), 'utf8');
   document.head.append(style);
@@ -224,13 +225,30 @@ test('US3: each badge describes the recursive counts and the actual origin', asy
   }
 });
 
-test('US3: cloud origin and local placeholders have distinct badges', async () => {
-  for (const [originKind, hasCloudPlaceholder, badge] of [
-    ['local', false, null], ['cloud', false, 'Cloud'],
-    ['mixed', false, 'Cloud'], ['mixed', true, 'Cloud / Online-Only'],
-  ]) {
-    await render(FolderCard, { folder: { ...folder, originKind, hasCloudPlaceholder } });
-    assert.equal($('.cloud-badge')?.textContent ?? null, badge);
+test('US3: folder origin appears once; Online-Only means actual placeholders', async () => {
+  for (const [originKind, label] of [['local', 'SSD'], ['cloud', 'Cloud'], ['mixed', 'Misto']]) {
+    for (const hasCloudPlaceholder of [false, true]) {
+      await render(FolderCard, { folder: { ...folder, originKind, hasCloudPlaceholder } });
+      assert.equal($('.folder-badge[data-origin]').textContent, label);
+      assert.equal($('.card-foot .cloud-badge')?.textContent ?? null, hasCloudPlaceholder ? 'Online-Only' : null);
+    }
+  }
+});
+
+test('model cards summarize known technology, support and scale in stable order without edit controls', async () => {
+  const model = catalogFixture('get_model_detail', { modelId: 20 });
+  const active = [tags[2], tags[6], tags[5], tags[4], tags[0], tags[3],
+    { ...tags[5], slug: '75mm', labelIt: '75mm' }].map(tag => ({ ...tag, confidence: 0.8 }));
+  for (const values of [active, [...active].reverse()]) {
+    await render(ModelOrFileCard, { item: { ...model, tags: values }, selected: false });
+    assert.deepEqual([...document.querySelectorAll('.item-card .semantic-chip')].map(el => el.textContent), ['Resina', 'Pre-supportato', '32mm']);
+    assert.equal($('.item-card :is(button, input, select, [tabindex], canvas)'), null);
+  }
+  await render(ModelOrFileCard, { item: { ...model, tags: [tags.at(-1), tags[4]] } });
+  assert.deepEqual([...document.querySelectorAll('.semantic-chip')].map(el => el.textContent), ['Pre-supportato']);
+  for (const file of catalogFixture('search_catalog', { query: { folderId: 12, viewMode: 'files', limit: 2, offset: 0 } }).items) {
+    await render(ModelOrFileCard, { item: file });
+    assert.equal($('.item-card .semantic-chip'), null);
   }
 });
 

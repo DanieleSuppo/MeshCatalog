@@ -36,7 +36,8 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
   const itemHeader = folderRows ? folderRows + 1 : 0;
   const firstItemRow = itemHeader + 1;
   const rowCount = itemHeader + (count ? 1 + Math.ceil(count / columns) : 0);
-  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 284 : 260;
+  const itemRowHeight = query.viewMode === 'models' ? 300 : 260;
+  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 284 : itemRowHeight;
   const rows = useVirtualizer({ count: rowCount, getScrollElement: () => viewport.current, estimateSize: rowHeight, overscan: 2 });
   // Reset scroll only when the navigation or search criteria change.
   // Refresh (revision/firstPage) and pagination (offset pages) must keep the position.
@@ -48,7 +49,7 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
     rows.scrollToIndex(0, { align: 'start' });
   }, [criteriaKey, rows]);
   // Some row indices change kind (heading / folder / item) when the width or inventory changes.
-  useEffect(() => rows.measure(), [rows, columns, itemHeader]);
+  useEffect(() => rows.measure(), [rows, columns, itemHeader, itemRowHeight]);
   const visible = rows.getVirtualItems();
   const first = Math.max(0, (visible[0]?.index ?? 0) - firstItemRow) * columns;
   const last = Math.min(count - 1, ((visible.at(-1)?.index ?? 0) - firstItemRow + 1) * columns - 1);
