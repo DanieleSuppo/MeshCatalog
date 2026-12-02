@@ -5,10 +5,13 @@ use std::{
 };
 
 use rusqlite::{OptionalExtension, Row};
+use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
 use super::{writer::source_relative, Database};
 use crate::{
+    archive::remote_zip::{RemoteZip, RemoteZipError, MIN_BUDGET_ARCHIVE},
+    dropbox::{account::DropboxConnector, RemoteRangeReader},
     error::IpcError,
     scanner::attr_guard::{
         check_resident_metadata, open_resident_with_status, CheckedReadError, EntryMetadata,
@@ -27,6 +30,8 @@ pub(crate) struct CatalogAsset {
     pub has_thumbnail: bool,
     pub model_uncovered: bool,
     pub size: u64,
+    pub dropbox_rev: Option<String>,
+    remote_hash: Option<String>,
     pub local_path: String,
     local_size: u64,
     local_mtime: Option<i64>,
@@ -41,18 +46,26 @@ const ASSET_COLUMNS: &str = "f.id,f.model_id,f.source_id,f.rel_path,f.filename,f
     f.storage_state,f.size_bytes,coalesce(p.uri,f.uri),coalesce(p.size_bytes,f.size_bytes),
     CASE WHEN p.id IS NULL THEN f.mtime_unix ELSE p.mtime_unix END,f.zip_entry_offset,
     s.root_uri,p.storage_state,f.thumb_id IS NOT NULL,(f.model_id IS NULL OR m.hero_thumb_id IS NULL),
-    f.mtime_unix,f.parent_archive_id,f.zip_entry_csize,f.zip_entry_method";
+    f.mtime_unix,f.parent_archive_id,f.zip_entry_csize,f.zip_entry_method,coalesce(p.dropbox_rev,f.dropbox_rev),
+    CASE WHEN p.id IS NULL THEN f.content_hash ELSE p.content_hash END";
 const ASSET_TABLES: &str = "files f JOIN sources s ON s.id=f.source_id
     LEFT JOIN files p ON p.id=f.parent_archive_id AND p.source_id=f.source_id
     LEFT JOIN models m ON m.id=f.model_id";
+const DROPBOX_GEOMETRY: &str = "s.kind='dropbox' AND s.cursor_token IS NOT NULL AND m.id IS NOT NULL AND m.hero_thumb_id IS NULL
+    AND f.geometry_state='pending' AND (f.storage_state='dropbox_remote'
+      OR (f.storage_state='zip_entry' AND p.storage_state='dropbox_remote'))
+    AND NOT EXISTS (SELECT 1 FROM files x WHERE x.model_id=m.id AND
+      (x.preview_state='pending' OR (x.storage_state='dropbox_remote' AND x.ext IN ('zip','3mf') AND x.index_pass=1)
+      OR x.geometry_state IN ('done','skipped_triangles','skipped_no_adapter','failed')))";
 const RESIDENT_ASSET: &str = "f.storage_state IN ('local_resident','zip_entry')
     AND (f.storage_state='local_resident' OR p.storage_state='local_resident')";
 
 pub(super) fn effective_storage<'a>(storage: &'a str, parent_storage: Option<&str>) -> &'a str {
-    if storage == "zip_entry" && parent_storage != Some("local_resident") {
-        "cloud_placeholder"
-    } else {
-        storage
+    match (storage, parent_storage) {
+        ("zip_entry", Some("dropbox_remote")) => "dropbox_remote",
+        ("zip_entry", Some("local_resident")) => "zip_entry",
+        ("zip_entry", _) => "cloud_placeholder",
+        _ => storage,
     }
 }
 
@@ -74,6 +87,8 @@ fn map_asset(row: &Row<'_>) -> rusqlite::Result<CatalogAsset> {
         has_thumbnail: row.get(14)?,
         model_uncovered: row.get(15)?,
         size: unsigned(row.get::<_, i64>(7)?)?,
+        dropbox_rev: row.get(20)?,
+        remote_hash: row.get(21)?,
         local_path,
         local_size: unsigned(row.get::<_, i64>(9)?)?,
         local_mtime: row.get(10)?,
@@ -105,6 +120,70 @@ impl Database {
         self.pending_assets(source, "geometry_state")
     }
 
+    pub fn sources_with_pending_cloud_render(&self) -> Result<Vec<i64>, IpcError> {
+        self.with_reader(|conn| {
+            let sql = format!("SELECT DISTINCT s.id FROM {ASSET_TABLES} WHERE s.status!='unavailable' AND {DROPBOX_GEOMETRY} ORDER BY s.id");
+            let mut query = conn.prepare_cached(&sql)?;
+            let rows = query.query_map([], |row| row.get(0))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub(crate) fn pending_dropbox_geometry(
+        &self,
+        source: i64,
+    ) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.with_reader(|conn| {
+            let sql = format!("SELECT {ASSET_COLUMNS} FROM {ASSET_TABLES} WHERE s.id=?1 AND s.status!='unavailable' AND {DROPBOX_GEOMETRY} ORDER BY m.id,f.size_bytes DESC,f.id");
+            let mut query = conn.prepare_cached(&sql)?;
+            let rows = query.query_map([source], map_asset)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
+    pub(crate) fn pending_dropbox_archives(
+        &self,
+        source: i64,
+    ) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.pending_dropbox_assets(
+            source,
+            "f.ext IN ('zip','3mf') AND (f.index_pass=1 OR f.preview_state='pending')",
+        )
+    }
+
+    pub(crate) fn pending_dropbox_previews(
+        &self,
+        source: i64,
+    ) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.pending_dropbox_assets(
+            source,
+            "f.ext IN ('lys','lyt') AND f.preview_state='pending'",
+        )
+    }
+
+    pub(crate) fn pending_dropbox_thumbnails(
+        &self,
+        source: i64,
+    ) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.pending_dropbox_assets(
+            source,
+            "f.ext IN ('jpg','jpeg','png','webp') AND f.preview_state='pending'",
+        )
+    }
+
+    fn pending_dropbox_assets(
+        &self,
+        source: i64,
+        eligible: &str,
+    ) -> Result<Vec<CatalogAsset>, IpcError> {
+        self.with_reader(|conn| {
+            let sql = format!("SELECT {ASSET_COLUMNS} FROM {ASSET_TABLES} WHERE f.source_id=?1 AND s.kind='dropbox' AND f.storage_state='dropbox_remote' AND {eligible} ORDER BY f.id");
+            let mut stmt = conn.prepare_cached(&sql)?;
+            let rows = stmt.query_map([source], map_asset)?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        })
+    }
+
     fn pending_assets(
         &self,
         source: i64,
@@ -134,6 +213,133 @@ impl Database {
 }
 
 impl CatalogAsset {
+    pub(crate) fn remote_stamp(&self) -> Result<Option<String>, IpcError> {
+        let identity = serde_json::to_vec(&(
+            "dropbox",
+            self.id,
+            self.source_id,
+            self.size,
+            &self.ext,
+            &self.remote_hash,
+            &self.dropbox_rev,
+            self.local_size,
+            &self.local_path,
+            &self.rel_path,
+            self.archive_parent,
+            self.archive_offset,
+            self.archive_csize,
+            self.archive_method,
+        ))
+        .map_err(|_| IpcError::InternalError)?;
+        Ok(Some(blake3::hash(&identity).to_hex().to_string()))
+    }
+
+    pub(crate) fn remote_reader(
+        &self,
+        db: &Database,
+        connector: &DropboxConnector,
+        cancel: &CancellationToken,
+    ) -> Result<Box<dyn RemoteRangeReader>, IpcError> {
+        let (root, account, _) = db.dropbox_scan_state(self.source_id)?;
+        if self.local_path.is_empty() || self.dropbox_rev.as_deref().is_none_or(str::is_empty) {
+            return Err(IpcError::CorruptMeshOrAsset);
+        }
+        let path = format!("{}/{}", root.trim_end_matches('/'), self.local_path);
+        let client = connector.client();
+        let link = connector
+            .tokens
+            .account_request(&account, client, cancel, None, |access| {
+                client.get_temporary_link(access, &path)
+            })?;
+        if link.size != self.local_size
+            || Some(link.revision.as_str()) != self.dropbox_rev.as_deref()
+        {
+            return Err(IpcError::CorruptMeshOrAsset);
+        }
+        client.open_range(link.url, link.size, cancel)
+    }
+
+    pub(crate) fn remote_container_size(&self) -> u64 {
+        self.local_size
+    }
+
+    pub(crate) fn charge_archive_bytes(&self, db: &Database, bytes: u64) -> Result<bool, IpcError> {
+        if self.local_size < MIN_BUDGET_ARCHIVE {
+            return Ok(true);
+        }
+        let revision = self
+            .dropbox_rev
+            .as_deref()
+            .ok_or(IpcError::CorruptMeshOrAsset)?;
+        reserve_archive_bytes(
+            db,
+            self.source_id,
+            revision,
+            self.remote_hash.as_deref().unwrap_or(""),
+            self.local_size,
+            bytes,
+        )
+    }
+
+    pub(crate) fn extract_remote(
+        &self,
+        zip: &mut RemoteZip<'_>,
+    ) -> Result<Vec<u8>, RemoteZipError> {
+        let offset = self.archive_offset.ok_or(IpcError::CorruptMeshOrAsset)?;
+        let csize = self
+            .archive_csize
+            .and_then(|n| u64::try_from(n).ok())
+            .ok_or(IpcError::CorruptMeshOrAsset)?;
+        let method = self
+            .archive_method
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or(IpcError::CorruptMeshOrAsset)?;
+        let bytes = zip.extract_at(offset, csize, method, self.size, None)?;
+        if bytes.len() as u64 != self.size {
+            return Err(IpcError::CorruptMeshOrAsset.into());
+        }
+        Ok(bytes)
+    }
+
+    pub(crate) fn is_archive_entry(&self) -> bool {
+        self.archive_parent.is_some()
+    }
+
+    pub(crate) fn read_remote(
+        &self,
+        db: &Database,
+        connector: &DropboxConnector,
+        cancel: &CancellationToken,
+        limit: u64,
+    ) -> Result<Vec<u8>, IpcError> {
+        if self.size > limit {
+            return Err(IpcError::MeshTooLargeBlocked);
+        }
+        if self.is_archive_entry() {
+            let reader = self.remote_reader(db, connector, cancel)?;
+            return self
+                .extract_remote(&mut RemoteZip::for_viewer(&*reader, u64::MAX))
+                .map_err(remote_zip_error);
+        }
+        let (_, account, _) = db.dropbox_scan_state(self.source_id)?;
+        let revision = self
+            .dropbox_rev
+            .as_deref()
+            .filter(|rev| !rev.is_empty())
+            .ok_or(IpcError::CorruptMeshOrAsset)?;
+        let selector = format!("rev:{revision}");
+        let client = connector.client();
+        let bytes = connector
+            .tokens
+            .account_request(&account, client, cancel, None, |access| {
+                client.download(access, &selector, self.size, cancel)
+            })?;
+        if bytes.len() as u64 != self.size {
+            return Err(IpcError::CorruptMeshOrAsset);
+        }
+        Ok(bytes)
+    }
+
     fn container_path(&self, root: &Path) -> Result<std::path::PathBuf, IpcError> {
         if !matches!(self.storage.as_str(), "local_resident" | "zip_entry") {
             return Err(IpcError::CloudPlaceholderBlocked);
@@ -242,6 +448,35 @@ impl CatalogAsset {
     }
 }
 
+pub(crate) fn remote_zip_error(error: RemoteZipError) -> IpcError {
+    match error {
+        RemoteZipError::Asset(error) => error,
+        RemoteZipError::BudgetExceeded | RemoteZipError::DirectoryTooLarge => {
+            IpcError::MeshTooLargeBlocked
+        }
+        RemoteZipError::BudgetAlreadyReserved => IpcError::InternalError,
+    }
+}
+
+fn reserve_archive_bytes(
+    db: &Database,
+    source: i64,
+    revision: &str,
+    hash: &str,
+    size: u64,
+    bytes: u64,
+) -> Result<bool, IpcError> {
+    // Autocommit the worst-case charge before I/O, including interrupted requests.
+    let size = i64::try_from(size).map_err(|_| IpcError::CorruptMeshOrAsset)?;
+    let bytes = i64::try_from(bytes).map_err(|_| IpcError::CorruptMeshOrAsset)?;
+    db.with_writer(|conn| Ok(conn.execute(
+        "UPDATE remote_archive_attempts SET spent_bytes=spent_bytes+?5
+        WHERE account_id=(SELECT account_id FROM sources WHERE id=?1 AND kind='dropbox')
+          AND revision=?2 AND content_hash=?3 AND size_bytes=?4 AND ?5 <= (size_bytes-1)/50-spent_bytes",
+        rusqlite::params![source, revision, hash, size, bytes],
+    )? == 1))
+}
+
 pub(crate) fn read_bounded(
     reader: impl Read,
     expected: u64,
@@ -259,4 +494,71 @@ pub(crate) fn read_bounded(
         return Err(IpcError::CorruptMeshOrAsset);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod archive_budget_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_reservations_fail_closed_after_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.db");
+        let db = Database::open(&path).unwrap();
+        let source = db.add_dropbox_source("account", "/Remote", None).unwrap();
+        db.with_writer(|conn| {
+            conn.execute_batch("DROP TABLE remote_archive_attempts")?;
+            conn.execute_batch(include_str!(
+                "../../migrations/009_remote_archive_budget.sql"
+            ))?;
+            conn.execute(
+                "INSERT INTO remote_archive_attempts VALUES ('account','legacy','hash',500000000)",
+                [],
+            )?;
+            conn.pragma_update(None, "user_version", 9)?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+        let reopened = Database::open(&path).unwrap();
+        assert!(
+            !reserve_archive_bytes(&reopened, source, "legacy", "hash", 500_000_000, 1).unwrap()
+        );
+    }
+
+    #[test]
+    fn archive_debits_are_atomic_across_connections_and_survive_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("catalog.db");
+        let db = Database::open(&path).unwrap();
+        let source = db.add_dropbox_source("account", "/Remote", None).unwrap();
+        db.with_writer(|conn| {
+            conn.execute("INSERT INTO remote_archive_attempts (account_id,revision,content_hash,size_bytes) VALUES ('account','rev','hash',500000000)", [])?;
+            Ok(())
+        }).unwrap();
+        let other = Database::open(&path).unwrap();
+        let spent = std::thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                reserve_archive_bytes(&db, source, "rev", "hash", 500_000_000, 6_000_000).unwrap()
+            });
+            let second = scope.spawn(|| {
+                reserve_archive_bytes(&other, source, "rev", "hash", 500_000_000, 6_000_000)
+                    .unwrap()
+            });
+            (first.join().unwrap(), second.join().unwrap())
+        });
+        assert_ne!(spent.0, spent.1);
+        drop(db);
+        drop(other);
+        let reopened = Database::open(&path).unwrap();
+        assert!(
+            !reserve_archive_bytes(&reopened, source, "rev", "hash", 500_000_000, 4_000_000)
+                .unwrap()
+        );
+        assert!(
+            reserve_archive_bytes(&reopened, source, "rev", "hash", 500_000_000, 3_999_999)
+                .unwrap()
+        );
+        assert!(!reserve_archive_bytes(&reopened, source, "rev", "hash", 500_000_000, 1).unwrap());
+    }
 }

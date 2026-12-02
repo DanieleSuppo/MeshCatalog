@@ -10,7 +10,7 @@ use crate::{
     archive::zip_reader::ZipEntry,
     contracts::{IndexerBatchUpdatedEvent, TagOverrideAction},
     error::IpcError,
-    hasher::fingerprint,
+    hasher::{dropbox_fingerprint, fingerprint},
     scanner::{
         attr_guard::unix_seconds,
         grouping::{absorbable_candidate, is_image, parent_path, technical, Grouping},
@@ -29,6 +29,12 @@ use super::{
 use crate::thumbs::{
     extractors::{ignored_name, Preview},
     CachedImage,
+};
+
+mod dropbox;
+pub(crate) use dropbox::{
+    finish_remote_archive, prepare_remote_archive, write_dropbox_delta, write_remote_entry_preview,
+    write_remote_zip_entries, ArchiveAttempt,
 };
 
 pub(super) fn sync_taxonomy_tags(connection: &mut Connection) -> rusqlite::Result<()> {
@@ -60,37 +66,81 @@ pub(crate) fn write_previews(
         let tx = conn.transaction()?;
         let mut models = BTreeSet::new();
         for (asset, preview) in batch {
-            let (state, thumb, rank, refs) = match preview {
-                Ok(Preview::Thumbnail { image, origin, rank }) => ("extracted", Some(persist_thumb(&tx, image, origin)?), *rank, None),
-                Ok(Preview::References(refs)) => ("extracted", None, 0, Some(refs)),
-                Ok(Preview::Skipped) => ("skipped", None, 0, None),
-                Ok(Preview::NotApplicable) => ("not_applicable", None, 0, None),
-                Err(_) => ("failed", None, 0, None),
-            };
-            let changed = tx.prepare_cached("UPDATE files SET preview_state=?2, thumb_id=?3, preview_rank=?4 WHERE id=?1 AND preview_state='pending'")?
-                .execute(params![asset.id, state, thumb, rank])?;
-            if changed != 0 && matches!(preview, Ok(Preview::Thumbnail { origin: "3mf_plate", .. })) {
-                tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?
-                    .execute([asset.model_id])?;
-            }
-            if asset.ext == "lyt" {
-                tx.prepare_cached("DELETE FROM file_references WHERE file_id=?1")?.execute([asset.id])?;
-                for (ord, path) in refs.into_iter().flatten().enumerate() {
-                    let kind = match path.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase()).as_deref() {
-                        Some("obj") => "lyt_obj", Some("3mf") => "lyt_3mf", _ => "lyt_stl",
-                    };
-                    tx.prepare_cached("INSERT INTO file_references(file_id,ord,ref_path,ref_kind) VALUES(?1,?2,?3,?4)")?
-                        .execute(params![asset.id, ord as i64, path, kind])?;
-                }
-            }
+            write_preview(&tx, asset.id, asset.model_id, &asset.ext, preview)?;
             models.extend(asset.model_id);
         }
         for model in &models {
             refresh_hero(&tx, *model)?;
         }
         tx.commit()?;
-        Ok(IndexerBatchUpdatedEvent { source_id, updated_model_ids: models.into_iter().collect(), updated_folder_ids: Vec::new() })
+        Ok(IndexerBatchUpdatedEvent {
+            source_id,
+            updated_model_ids: models.into_iter().collect(),
+            updated_folder_ids: Vec::new(),
+        })
     })
+}
+
+fn write_preview(
+    tx: &Transaction<'_>,
+    id: i64,
+    model: Option<i64>,
+    ext: &str,
+    preview: &Result<Preview, IpcError>,
+) -> Result<(), IpcError> {
+    let (state, thumb, rank, refs) = match preview {
+        Ok(Preview::Thumbnail {
+            image,
+            origin,
+            rank,
+        }) => (
+            "extracted",
+            Some(persist_thumb(tx, image, origin)?),
+            *rank,
+            None,
+        ),
+        Ok(Preview::References(refs)) => ("extracted", None, 0, Some(refs)),
+        Ok(Preview::Skipped) => ("skipped", None, 0, None),
+        Ok(Preview::NotApplicable) => ("not_applicable", None, 0, None),
+        Err(_) => ("failed", None, 0, None),
+    };
+    let changed = tx.prepare_cached("UPDATE files SET preview_state=?2, thumb_id=?3, preview_rank=?4, index_pass=CASE WHEN storage_state='dropbox_remote' THEN max(index_pass,2) ELSE index_pass END WHERE id=?1 AND preview_state='pending'")?
+        .execute(params![id, state, thumb, rank])?;
+    if changed == 0 {
+        return Ok(());
+    }
+    if matches!(
+        preview,
+        Ok(Preview::Thumbnail {
+            origin: "3mf_plate",
+            ..
+        })
+    ) {
+        tx.prepare_cached(
+            "UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0",
+        )?
+        .execute([model])?;
+    }
+    if ext == "lyt" {
+        tx.prepare_cached("DELETE FROM file_references WHERE file_id=?1")?
+            .execute([id])?;
+        for (ord, path) in refs.into_iter().flatten().enumerate() {
+            let kind = match path
+                .rsplit_once('.')
+                .map(|(_, ext)| ext.to_ascii_lowercase())
+                .as_deref()
+            {
+                Some("obj") => "lyt_obj",
+                Some("3mf") => "lyt_3mf",
+                _ => "lyt_stl",
+            };
+            tx.prepare_cached(
+                "INSERT INTO file_references(file_id,ord,ref_path,ref_kind) VALUES(?1,?2,?3,?4)",
+            )?
+            .execute(params![id, ord as i64, path, kind])?;
+        }
+    }
+    Ok(())
 }
 
 fn persist_thumb(tx: &Transaction<'_>, image: &CachedImage, origin: &str) -> Result<i64, IpcError> {
@@ -111,15 +161,30 @@ fn persist_thumb(tx: &Transaction<'_>, image: &CachedImage, origin: &str) -> Res
 }
 
 fn refresh_hero(tx: &Transaction<'_>, model_id: i64) -> rusqlite::Result<()> {
-    tx.prepare_cached("UPDATE models SET hero_thumb_id=coalesce((
-        SELECT t.id FROM files f JOIN thumbnails t ON t.id=f.thumb_id WHERE f.model_id=?1
-        ORDER BY CASE t.origin WHEN 'creator_image' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
+    let mut stmt = tx.prepare_cached("SELECT t.id,t.origin,f.filename FROM files f JOIN thumbnails t ON t.id=f.thumb_id WHERE f.model_id=?1
+        ORDER BY CASE t.origin WHEN 'creator_image' THEN 1 WHEN 'dropbox_thumb' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
             CASE WHEN t.origin='wgpu_render' THEN f.triangle_count>=2000 ELSE 0 END DESC,
             CASE WHEN t.origin='wgpu_render' THEN 1.0*f.triangle_count*f.triangle_count*
                 (f.bbox_x_mm*f.bbox_x_mm + f.bbox_y_mm*f.bbox_y_mm + f.bbox_z_mm*f.bbox_z_mm)
-                ELSE f.preview_rank END DESC,f.rel_path,f.id LIMIT 1
-    ), CASE WHEN EXISTS(SELECT 1 FROM files f WHERE f.model_id=?1 AND f.preview_state='pending') THEN hero_thumb_id END)
-    WHERE id=?1")?.execute([model_id])?;
+                ELSE f.preview_rank END DESC,f.rel_path,f.id")?;
+    let mut rows = stmt.query([model_id])?;
+    let mut hero = None;
+    while let Some(row) = rows.next()? {
+        if matches!(row.get_ref(1)?.as_str()?, "creator_image" | "dropbox_thumb")
+            && ignored_name(row.get_ref(2)?.as_str()?)
+        {
+            continue;
+        }
+        hero = Some(row.get::<_, i64>(0)?);
+        break;
+    }
+    tx.prepare_cached(
+        "UPDATE models SET hero_thumb_id=coalesce(?2, CASE WHEN
+        EXISTS(SELECT 1 FROM files f WHERE f.model_id=?1 AND f.preview_state='pending') AND
+        NOT EXISTS(SELECT 1 FROM files f WHERE f.model_id=?1 AND f.thumb_id=hero_thumb_id)
+        THEN hero_thumb_id END) WHERE id=?1",
+    )?
+    .execute(params![model_id, hero])?;
     Ok(())
 }
 
@@ -264,65 +329,99 @@ pub(crate) fn write_groups(
 ) -> Result<IndexerBatchUpdatedEvent, IpcError> {
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
-        let (root, source_name) = source(&tx, source_id)?;
-        let mut model_ids = BTreeSet::new();
-        for model in &grouping.models {
-            let folder = folder_id(&tx, source_id, model.folder)?;
-            let uri = local_uri(&root, model.path);
-            let name = if model.path.is_empty() { &source_name } else { model.name };
-            let primary = model.members[0];
-            let id = upsert_model(&tx, (source_id, &source_name), folder, model.folder, model.kind, &uri, name, primary.ext,
-                                  model.members.iter().any(|f| f.cloud))?;
-            for member in &model.members {
-                let member_uri = local_uri(&root, member.path);
-                let rel = if model.kind == "folder_pack" {
-                    relative_to(model.path, member.path)
-                } else { member.name };
-                let file_id: i64 = tx.prepare_cached(
+        let updated_model_ids = write_groups_in(&tx, source_id, grouping, entries, history)?;
+        let updated_folder_ids = refresh_folders(&tx, source_id)?;
+        tx.commit()?;
+        Ok(IndexerBatchUpdatedEvent {
+            source_id,
+            updated_model_ids,
+            updated_folder_ids,
+        })
+    })
+}
+
+fn write_groups_in(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    grouping: &Grouping<'_>,
+    entries: &[InventoryEntry],
+    history: &ModelHistory,
+) -> Result<Vec<i64>, IpcError> {
+    let (root, source_name) = source(tx, source_id)?;
+    let mut model_ids = BTreeSet::new();
+    for model in &grouping.models {
+        let folder = folder_id(tx, source_id, model.folder)?;
+        let uri = local_uri(&root, model.path);
+        let name = if model.path.is_empty() {
+            &source_name
+        } else {
+            model.name
+        };
+        let primary = model.members[0];
+        let id = upsert_model(
+            tx,
+            (source_id, &source_name),
+            folder,
+            model.folder,
+            model.kind,
+            &uri,
+            name,
+            primary.ext,
+            model.members.iter().any(|f| f.cloud),
+        )?;
+        for member in &model.members {
+            let member_uri = local_uri(&root, member.path);
+            let rel = if model.kind == "folder_pack" {
+                relative_to(model.path, member.path)
+            } else {
+                member.name
+            };
+            let file_id: i64 = tx.prepare_cached(
                     "UPDATE files SET model_id=?2, folder_id=?3, rel_path=?4 WHERE uri=?1 RETURNING id",
                 )?.query_row(params![member_uri, id, folder, rel], |r| r.get(0))?;
-                sync_file_fts(&tx, file_id, Some(id), member.name, member.path, member.ext)?;
-                if member.path == primary.path {
-                    tx.prepare_cached("UPDATE models SET primary_file_id=?2 WHERE id=?1")?.execute(params![id, file_id])?;
-                }
+            sync_file_fts(tx, file_id, Some(id), member.name, member.path, member.ext)?;
+            if member.path == primary.path {
+                tx.prepare_cached("UPDATE models SET primary_file_id=?2 WHERE id=?1")?
+                    .execute(params![id, file_id])?;
             }
-            model_ids.insert(id);
         }
-        for member in &grouping.orphans {
-            let folder = folder_id(&tx, source_id, parent_path(member.path))?;
-            let uri = local_uri(&root, member.path);
-            let file_id: i64 = tx.prepare_cached(
+        model_ids.insert(id);
+    }
+    for member in &grouping.orphans {
+        let folder = folder_id(tx, source_id, parent_path(member.path))?;
+        let uri = local_uri(&root, member.path);
+        let file_id: i64 = tx.prepare_cached(
                 "UPDATE files SET model_id=NULL, folder_id=?2, rel_path=?3 WHERE uri=?1 RETURNING id",
             )?.query_row(params![uri, folder, member.name], |r| r.get(0))?;
-            sync_file_fts(&tx, file_id, None, member.name, member.path, member.ext)?;
-        }
-        for &id in &model_ids {
-            sync_model(&tx, &root, id)?;
-        }
-        // Models emptied by regrouping need not survive until move reconciliation unless historical.
-        let empty = tx.prepare_cached(
+        sync_file_fts(tx, file_id, None, member.name, member.path, member.ext)?;
+    }
+    for &id in &model_ids {
+        sync_model(tx, &root, id)?;
+    }
+    // Models emptied by regrouping need not survive until move reconciliation unless historical.
+    let empty = tx.prepare_cached(
             "SELECT id,canonical_uri FROM models m WHERE source_id=?1 AND container_kind='single_file'
              AND NOT EXISTS (SELECT 1 FROM files WHERE model_id=m.id)",
         )?.query_map([source_id], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
           .collect::<Result<Vec<_>, _>>()?;
-        for (id, uri) in empty {
-            if !history.contains_key(source_relative(&root, &uri)?) {
-                delete_model(&tx, id)?;
-            }
+    for (id, uri) in empty {
+        if !history.contains_key(source_relative(&root, &uri)?) {
+            delete_model(tx, id)?;
         }
-        let mut visibility = tx.prepare_cached(
-            "UPDATE folders SET is_visible=?3 WHERE source_id=?1 AND rel_path=?2 AND is_visible<>?3",
-        )?;
-        for entry in entries {
-            if let InventoryEntry::Directory { rel_path, .. } = entry {
-                visibility.execute(params![source_id, rel_path, !grouping.folded.contains(rel_path.as_str())])?;
-            }
+    }
+    let mut visibility = tx.prepare_cached(
+        "UPDATE folders SET is_visible=?3 WHERE source_id=?1 AND rel_path=?2 AND is_visible<>?3",
+    )?;
+    for entry in entries {
+        if let InventoryEntry::Directory { rel_path, .. } = entry {
+            visibility.execute(params![
+                source_id,
+                rel_path,
+                !grouping.folded.contains(rel_path.as_str())
+            ])?;
         }
-        drop(visibility);
-        let folder_ids = refresh_folders(&tx, source_id)?;
-        tx.commit()?;
-        Ok(IndexerBatchUpdatedEvent { source_id, updated_model_ids: model_ids.into_iter().collect(), updated_folder_ids: folder_ids })
-    })
+    }
+    Ok(model_ids.into_iter().collect())
 }
 
 pub(crate) struct FileAnalysis<'a> {
@@ -432,19 +531,28 @@ pub(crate) struct HistoricalModel {
 pub(crate) type ModelHistory = BTreeMap<String, HistoricalModel>;
 
 pub(crate) fn scan_history(db: &Database, source_id: i64) -> Result<ModelHistory, IpcError> {
-    db.with_reader(|conn| {
-        let sql = "SELECT root_uri FROM sources WHERE id=?1";
-        let root: String = conn.query_row(sql, [source_id], |r| r.get(0))?;
-        let mut stmt = conn.prepare("SELECT canonical_uri,fingerprint,container_kind='folder_pack',has_cloud_placeholder FROM models WHERE source_id=?1")?;
-        let mut rows = stmt.query([source_id])?;
-        let mut history = ModelHistory::new();
-        while let Some(row) = rows.next()? {
-            let uri: String = row.get(0)?;
-            let path = source_relative(&root, &uri)?;
-            history.insert(path.to_owned(), HistoricalModel { fingerprint: row.get(1)?, pack: row.get(2)?, cloud: row.get(3)? });
-        }
-        Ok(history)
-    })
+    db.with_reader(|conn| scan_history_in(conn, source_id))
+}
+
+fn scan_history_in(conn: &Connection, source_id: i64) -> Result<ModelHistory, IpcError> {
+    let sql = "SELECT root_uri FROM sources WHERE id=?1";
+    let root: String = conn.query_row(sql, [source_id], |r| r.get(0))?;
+    let mut stmt = conn.prepare("SELECT canonical_uri,fingerprint,container_kind='folder_pack',has_cloud_placeholder FROM models WHERE source_id=?1")?;
+    let mut rows = stmt.query([source_id])?;
+    let mut history = ModelHistory::new();
+    while let Some(row) = rows.next()? {
+        let uri: String = row.get(0)?;
+        let path = source_relative(&root, &uri)?;
+        history.insert(
+            path.to_owned(),
+            HistoricalModel {
+                fingerprint: row.get(1)?,
+                pack: row.get(2)?,
+                cloud: row.get(3)?,
+            },
+        );
+    }
+    Ok(history)
 }
 
 pub(crate) fn legacy_root_children(
@@ -489,200 +597,238 @@ pub(crate) fn finish_scan(
 ) -> Result<IndexerBatchUpdatedEvent, IpcError> {
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
-        let (root, _) = source(&tx, source_id)?;
-        let mut live_files = BTreeSet::new();
-        let mut live_folders = BTreeSet::new();
-        for entry in entries {
-            match entry {
-                InventoryEntry::File { rel_path, .. } => {
-                    live_files.insert(rel_path.as_str());
+        let event = finish_scan_in(&tx, source_id, entries, grouping, history, coverage)?;
+        tx.commit()?;
+        Ok(event)
+    })
+}
+
+fn finish_scan_in(
+    tx: &Transaction<'_>,
+    source_id: i64,
+    entries: &[InventoryEntry],
+    grouping: &Grouping<'_>,
+    history: &ModelHistory,
+    coverage: &WalkCoverage,
+) -> Result<IndexerBatchUpdatedEvent, IpcError> {
+    let (root, _) = source(tx, source_id)?;
+    let remote = root.starts_with("dropbox://");
+    let model_fingerprint = |kind: &str, hashes: Vec<(String, i64)>| {
+        if remote {
+            dropbox_fingerprint(
+                kind,
+                hashes.into_iter().map(|(hash, size)| (Some(hash), size)),
+            )
+        } else {
+            fingerprint(kind, hashes)
+        }
+    };
+    let mut live_files = BTreeSet::new();
+    let mut live_folders = BTreeSet::new();
+    for entry in entries {
+        match entry {
+            InventoryEntry::File { rel_path, .. } => {
+                live_files.insert(rel_path.as_str());
+            }
+            InventoryEntry::Directory { rel_path, .. } => {
+                live_folders.insert(rel_path.as_str());
+            }
+            _ => {}
+        }
+    }
+    let mut files = read_scan_files(tx, source_id)?;
+    let live_models: BTreeSet<_> = grouping.models.iter().map(|model| model.path).collect();
+    let mut missing = BTreeMap::<_, Vec<_>>::new();
+    let mut new = BTreeMap::<String, Vec<i64>>::new();
+    let mut active = BTreeSet::new();
+    let mut resync = BTreeSet::new();
+    let mut acquired_fingerprints = BTreeSet::new();
+    let mut prune_files = Vec::new();
+    let mut obsolete = BTreeSet::new();
+    let mut model_rows =
+        tx.prepare("SELECT id,canonical_uri,container_kind FROM models WHERE source_id=?1")?;
+    let mut rows = model_rows.query([source_id])?;
+    while let Some(row) = rows.next()? {
+        let id: i64 = row.get(0)?;
+        let uri: String = row.get(1)?;
+        let path = source_relative(&root, &uri)?;
+        let kind: String = row.get(2)?;
+        let pack = kind == "folder_pack";
+        let members = files.entry(Some(id)).or_default();
+        let mut unobserved =
+            coverage.protects_history(path) || (pack && grouping.incomplete_pack(path));
+        let mut has_live_file = false;
+        let mut stale = Vec::new();
+        let mut hashes = Vec::new();
+        let mut historical_hashes = Vec::new();
+        let mut analyzed = true;
+        let mut cloud = false;
+        for file in members {
+            let path = source_relative(&root, &file.uri)?;
+            if live_files.contains(path) {
+                has_live_file = true;
+                cloud |= file.cloud;
+                if let Some(hash) = file.hash.take() {
+                    hashes.push((hash, file.size));
+                } else if !file.cloud {
+                    analyzed = false;
                 }
-                InventoryEntry::Directory { rel_path, .. } => {
-                    live_folders.insert(rel_path.as_str());
+            } else if coverage.protects_history(path) {
+                unobserved = true;
+            } else {
+                stale.push(file.id);
+                if let Some(hash) = file.hash.take() {
+                    historical_hashes.push((hash, file.size));
                 }
-                _ => {}
             }
         }
-        let mut files = read_scan_files(&tx, source_id)?;
-        let live_models: BTreeSet<_> = grouping.models.iter().map(|model| model.path).collect();
-        let mut missing = BTreeMap::<_, Vec<_>>::new();
-        let mut new = BTreeMap::<String, Vec<i64>>::new();
-        let mut active = BTreeSet::new();
-        let mut resync = BTreeSet::new();
-        let mut acquired_fingerprints = BTreeSet::new();
-        let mut prune_files = Vec::new();
-        let mut obsolete = BTreeSet::new();
-        let mut model_rows =
-            tx.prepare("SELECT id,canonical_uri,container_kind FROM models WHERE source_id=?1")?;
-        let mut rows = model_rows.query([source_id])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let uri: String = row.get(1)?;
-            let path = source_relative(&root, &uri)?;
-            let kind: String = row.get(2)?;
-            let pack = kind == "folder_pack";
-            let members = files.entry(Some(id)).or_default();
-            let mut unobserved =
-                coverage.protects_history(path) || (pack && grouping.incomplete_pack(path));
-            let mut has_live_file = false;
-            let mut stale = Vec::new();
-            let mut hashes = Vec::new();
-            let mut historical_hashes = Vec::new();
-            let mut analyzed = true;
-            let mut cloud = false;
-            for file in members {
-                let path = source_relative(&root, &file.uri)?;
-                if live_files.contains(path) {
-                    has_live_file = true;
-                    cloud |= file.cloud;
-                    if let Some(hash) = file.hash.take() {
-                        hashes.push((hash, file.size));
-                    } else if !file.cloud {
-                        analyzed = false;
-                    }
-                } else if coverage.protects_history(path) {
-                    unobserved = true;
+        if !coverage.incomplete && !stale.is_empty() {
+            prune_files.extend_from_slice(&stale);
+            resync.insert(id);
+        }
+        if live_models.contains(path) {
+            active.insert(id);
+            if !unobserved && (remote || analyzed) && (stale.is_empty() || !coverage.incomplete) {
+                // A resident subset cannot identify the contents of a mixed pack.
+                let hash = if cloud || !analyzed {
+                    None
                 } else {
-                    stale.push(file.id);
-                    if let Some(hash) = file.hash.take() {
-                        historical_hashes.push((hash, file.size));
-                    }
-                }
-            }
-            if !coverage.incomplete && !stale.is_empty() {
-                prune_files.extend_from_slice(&stale);
-                resync.insert(id);
-            }
-            if live_models.contains(path) {
-                active.insert(id);
-                if !unobserved && analyzed && (stale.is_empty() || !coverage.incomplete) {
-                    // A resident subset cannot identify the contents of a mixed pack.
-                    let hash = if cloud {
-                        None
-                    } else {
-                        fingerprint(&kind, hashes)
-                    };
-                    let changed = tx.prepare_cached(
+                    model_fingerprint(&kind, hashes)
+                };
+                let changed = tx
+                    .prepare_cached(
                         "UPDATE models SET fingerprint=?2 WHERE id=?1 AND fingerprint IS NOT ?2",
                     )?
                     .execute(params![id, hash])?;
-                    if changed != 0 && hash.is_some() {
-                        acquired_fingerprints.insert(id);
+                if changed != 0 && hash.is_some() {
+                    acquired_fingerprints.insert(id);
+                }
+                if !history.contains_key(path) {
+                    if let Some(hash) = hash {
+                        new.entry(hash).or_default().push(id);
                     }
-                    if !history.contains_key(path) {
-                        if let Some(hash) = hash {
-                            new.entry(hash).or_default().push(id);
+                }
+            }
+        } else if !unobserved {
+            let stale_empty = stale.is_empty();
+            if let Some(previous) = history.get(path) {
+                // A path still observed on disk may simply have been regrouped.
+                if !previous.cloud
+                    && !has_live_file
+                    && !live_files.contains(path)
+                    && !live_folders.contains(path)
+                {
+                    if let Some(hash) = &previous.fingerprint {
+                        // A retained fingerprint is not proof if member analysis failed
+                        // or regrouping changed the old set in an earlier partial run.
+                        if stale.len() == historical_hashes.len()
+                            && model_fingerprint(&kind, historical_hashes).as_ref() == Some(hash)
+                        {
+                            missing.entry(hash.as_str()).or_default().push((id, stale));
                         }
                     }
                 }
-            } else if !unobserved {
-                let stale_empty = stale.is_empty();
-                if let Some(previous) = history.get(path) {
-                    // A path still observed on disk may simply have been regrouped.
-                    if !previous.cloud
-                        && !has_live_file
-                        && !live_files.contains(path)
-                        && !live_folders.contains(path)
-                    {
-                        if let Some(hash) = &previous.fingerprint {
-                            // A retained fingerprint is not proof if member analysis failed
-                            // or regrouping changed the old set in an earlier partial run.
-                            if stale.len() == historical_hashes.len()
-                                && fingerprint(&kind, historical_hashes).as_ref() == Some(hash)
-                            {
-                                missing.entry(hash.as_str()).or_default().push((id, stale));
-                            }
-                        }
-                    }
-                    if !has_live_file && (!coverage.incomplete || stale_empty) {
-                        obsolete.insert(id);
-                    }
-                } else if !has_live_file && (!coverage.incomplete || stale_empty) {
-                    // Empty Pass 1 provisional model, not a historical deletion.
+                if !has_live_file && (!coverage.incomplete || stale_empty) {
                     obsolete.insert(id);
                 }
+            } else if !has_live_file && (!coverage.incomplete || stale_empty) {
+                // Empty Pass 1 provisional model, not a historical deletion.
+                obsolete.insert(id);
             }
         }
-        drop(rows);
-        drop(model_rows);
-        // General pruning requires a complete walk; protected paths are never pruned.
-        if !coverage.incomplete {
-            for file in files.get(&None).into_iter().flatten() {
-                let path = source_relative(&root, &file.uri)?;
-                if !live_files.contains(path) && !coverage.protects_history(path) {
-                    prune_files.push(file.id);
-                }
-            }
-            delete_disk_files(&tx, &prune_files)?;
-        }
-        let mut restore_candidates = BTreeSet::new();
-        for (hash, destinations) in new {
-            let ([destination], originals) = (
-                destinations.as_slice(),
-                missing.get(hash.as_str()).map(Vec::as_slice),
-            ) else {
-                continue;
-            };
-            if let Some([(original, stale)]) = originals {
-                // Only the confirmed move's old rows are removed on a partial walk.
-                if coverage.incomplete {
-                    delete_disk_files(&tx, stale)?;
-                }
-                reconcile_move(&tx, *original, *destination)?;
-                obsolete.remove(original);
-                active.remove(destination);
-                active.insert(*original);
-                acquired_fingerprints.remove(destination);
-                acquired_fingerprints.insert(*original);
-                resync.insert(*original);
-            } else if originals.is_none() {
-                // A matched move keeps its own assignments. Replay the shared ledger
-                // only when rebuilding a model without a known live or moving identity.
-                restore_candidates.insert(*destination);
+    }
+    drop(rows);
+    drop(model_rows);
+    // General pruning requires a complete walk; protected paths are never pruned.
+    if !coverage.incomplete {
+        for file in files.get(&None).into_iter().flatten() {
+            let path = source_relative(&root, &file.uri)?;
+            if !live_files.contains(path) && !coverage.protects_history(path) {
+                prune_files.push(file.id);
             }
         }
-        for id in obsolete {
-            delete_model(&tx, id)?;
+        if !remote {
+            delete_disk_files(tx, &prune_files)?;
         }
-        for id in acquired_fingerprints {
-            export_fingerprint_overrides(&tx, id, None)?;
-            let restored =
-                restore_candidates.contains(&id) && restore_fingerprint_overrides(&tx, id)?;
-            if restored || resync.contains(&id) {
-                sync_unknown_fallback(&tx, id)?;
-                resync.insert(id);
+    }
+    let mut preserved_files = BTreeSet::new();
+    let mut restore_candidates = BTreeSet::new();
+    for (hash, destinations) in new {
+        let ([destination], originals) = (
+            destinations.as_slice(),
+            missing.get(hash.as_str()).map(Vec::as_slice),
+        ) else {
+            continue;
+        };
+        if let Some([(original, stale)]) = originals {
+            // Only the confirmed move's old rows are removed on a partial walk.
+            if coverage.incomplete {
+                delete_disk_files(tx, stale)?;
             }
+            if remote {
+                preserved_files.extend(dropbox::relocate_remote_members(
+                    tx,
+                    &root,
+                    *original,
+                    *destination,
+                )?);
+            }
+            reconcile_move(tx, *original, *destination)?;
+            obsolete.remove(original);
+            active.remove(destination);
+            active.insert(*original);
+            acquired_fingerprints.remove(destination);
+            acquired_fingerprints.insert(*original);
+            resync.insert(*original);
+        } else if originals.is_none() {
+            // A matched move keeps its own assignments. Replay the shared ledger
+            // only when rebuilding a model without a known live or moving identity.
+            restore_candidates.insert(*destination);
         }
-        let folders = tx
-            .prepare("SELECT id,rel_path FROM folders WHERE source_id=?1 ORDER BY rel_path DESC")?
-            .query_map([source_id], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (id, path) in folders {
-            if !coverage.protects_history(&path)
-                && (grouping.folded.contains(path.as_str())
-                    || (!coverage.incomplete && !live_folders.contains(path.as_str())))
-            {
-                tx.prepare_cached(
-                    "DELETE FROM folders WHERE id=?1
+    }
+    if remote && !coverage.incomplete {
+        prune_files.retain(|id| !preserved_files.contains(id));
+        delete_disk_files(tx, &prune_files)?;
+    }
+    for id in obsolete {
+        delete_model(tx, id)?;
+    }
+    for id in acquired_fingerprints {
+        export_fingerprint_overrides(tx, id, None)?;
+        let restored = restore_candidates.contains(&id) && restore_fingerprint_overrides(tx, id)?;
+        if restored || resync.contains(&id) {
+            sync_unknown_fallback(tx, id)?;
+            resync.insert(id);
+        }
+    }
+    let folders = tx
+        .prepare("SELECT id,rel_path FROM folders WHERE source_id=?1 ORDER BY rel_path DESC")?
+        .query_map([source_id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, path) in folders {
+        if !coverage.protects_history(&path)
+            && (grouping.folded.contains(path.as_str())
+                || (!coverage.incomplete && !live_folders.contains(path.as_str())))
+        {
+            tx.prepare_cached(
+                "DELETE FROM folders WHERE id=?1
                      AND NOT EXISTS (SELECT 1 FROM files WHERE folder_id=?1)
                      AND NOT EXISTS (SELECT 1 FROM models WHERE folder_id=?1)
                      AND NOT EXISTS (SELECT 1 FROM folders WHERE parent_id=?1)",
-                )?
-                .execute([id])?;
-            }
+            )?
+            .execute([id])?;
         }
-        for &id in resync.intersection(&active) {
-            sync_model(&tx, &root, id)?;
-        }
-        let folders = refresh_folders(&tx, source_id)?;
-        tx.commit()?;
-        Ok(IndexerBatchUpdatedEvent {
-            source_id,
-            updated_folder_ids: folders,
-            updated_model_ids: active.into_iter().collect(),
-        })
+    }
+    for &id in resync.intersection(&active) {
+        sync_model(tx, &root, id)?;
+    }
+    let folders = refresh_folders(tx, source_id)?;
+    Ok(IndexerBatchUpdatedEvent {
+        source_id,
+        updated_folder_ids: folders,
+        updated_model_ids: active.into_iter().collect(),
     })
 }
 
@@ -1107,14 +1253,15 @@ fn export_fingerprint_overrides(
     model: i64,
     tag: Option<i64>,
 ) -> rusqlite::Result<()> {
+    // Scope Dropbox ledger keys by account and root (row IDs may be reused).
     // Legacy edits without timestamps may seed an empty slot but cannot replace
     // a verified intent. A restored row never counts as a new user edit.
     tx.prepare_cached(
         "WITH edits AS (
-           SELECT m.fingerprint,mt.tag_id,mt.is_excluded,
+           SELECT CASE WHEN s.kind='dropbox' THEN m.fingerprint || ':' || json_array(s.account_id,lower(s.root_uri)) ELSE m.fingerprint END AS fingerprint,mt.tag_id,mt.is_excluded,
              CASE WHEN json_valid(mt.evidence_json) THEN json_extract(mt.evidence_json,'$.editedAt') END AS edited_at,
              CASE WHEN json_valid(mt.evidence_json) THEN json_extract(mt.evidence_json,'$.restored') END AS restored
-           FROM models m JOIN model_tags mt ON mt.model_id=m.id
+           FROM models m JOIN sources s ON s.id=m.source_id JOIN model_tags mt ON mt.model_id=m.id
            WHERE m.id=?1 AND m.fingerprint IS NOT NULL AND NOT m.has_cloud_placeholder
              AND mt.origin='user_override' AND (?2 IS NULL OR mt.tag_id=?2)
          )
@@ -1129,11 +1276,12 @@ fn export_fingerprint_overrides(
 
 fn restore_fingerprint_overrides(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<bool> {
     let mut stmt = tx.prepare_cached(
-        "SELECT fo.tag_id,t.slug,fo.is_excluded FROM models m
-         JOIN fingerprint_overrides fo ON fo.fingerprint=m.fingerprint JOIN tags t ON t.id=fo.tag_id
+        "SELECT fo.tag_id,t.slug,fo.is_excluded FROM models m JOIN sources s ON s.id=m.source_id
+         JOIN fingerprint_overrides fo ON fo.fingerprint=CASE WHEN s.kind='dropbox' THEN m.fingerprint || ':' || json_array(s.account_id,lower(s.root_uri)) ELSE m.fingerprint END
+         JOIN tags t ON t.id=fo.tag_id
          WHERE m.id=?1 AND NOT m.has_cloud_placeholder AND NOT EXISTS (
            SELECT 1 FROM models copy WHERE copy.fingerprint=m.fingerprint AND copy.id<>m.id
-             AND NOT copy.has_cloud_placeholder
+             AND (s.kind<>'dropbox' OR copy.source_id=m.source_id) AND NOT copy.has_cloud_placeholder
          ) AND NOT EXISTS (
            SELECT 1 FROM model_tags mt WHERE mt.model_id=m.id AND mt.tag_id=fo.tag_id
              AND (mt.origin='user_override' OR mt.is_excluded=1)
@@ -1250,8 +1398,8 @@ fn apply_taxonomy(
             "SELECT f.rel_path, f.filename, f.ext, coalesce(t.origin='3mf_plate',0)
              FROM files f LEFT JOIN thumbnails t ON t.id=f.thumb_id
              LEFT JOIN files p ON p.id=f.parent_archive_id
-             WHERE f.model_id=?1 AND (f.storage_state='local_resident'
-                  OR (f.storage_state='zip_entry' AND p.storage_state='local_resident')) ORDER BY f.rel_path,f.id",
+             WHERE f.model_id=?1 AND (f.storage_state IN ('local_resident','dropbox_remote')
+                  OR (f.storage_state='zip_entry' AND p.storage_state IN ('local_resident','dropbox_remote'))) ORDER BY f.rel_path,f.id",
         )?;
         let rows = stmt.query_map([id], |r| {
             Ok(TaxonomyFile {
@@ -1491,7 +1639,7 @@ fn load_folder_previews(
         FROM files f JOIN thumbnails t ON t.id=f.thumb_id
         WHERE f.source_id=?1 AND f.model_id IS NULL AND f.folder_id IS NOT NULL AND t.frame_count IN (1,4)
     ) SELECT folder_id, model_id, display_title, thumb_id, origin, filename FROM candidates
-    ORDER BY CASE origin WHEN 'creator_image' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
+    ORDER BY CASE origin WHEN 'creator_image' THEN 1 WHEN 'dropbox_thumb' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
         CASE WHEN origin='wgpu_render' THEN coalesce(triangle_count>=2000,0) ELSE 0 END DESC,
         CASE WHEN origin='wgpu_render' THEN 1.0*triangle_count*triangle_count*
             coalesce(bbox_x_mm*bbox_x_mm + bbox_y_mm*bbox_y_mm + bbox_z_mm*bbox_z_mm,1) END DESC,
@@ -1499,7 +1647,7 @@ fn load_folder_previews(
     let mut rows = stmt.query([source])?;
     let mut rank = 0;
     while let Some(row) = rows.next()? {
-        if row.get_ref(4)?.as_str()? == "creator_image"
+        if matches!(row.get_ref(4)?.as_str()?, "creator_image" | "dropbox_thumb")
             && row.get_ref(5)?.as_str_or_null()?.is_some_and(ignored_name)
         {
             continue;

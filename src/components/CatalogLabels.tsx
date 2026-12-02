@@ -29,7 +29,10 @@ export function Icon({ name }: { name: keyof typeof paths }) {
   return <svg aria-hidden="true" focusable="false" className="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d={paths[name]} /></svg>;
 }
 export const CloudBadge = ({ placeholder }: { placeholder: boolean }) =>
-  <span className="cloud-badge">{placeholder ? storage.cloud_placeholder : 'Cloud'}</span>;
+  <span className="cloud-badge origin-badge" data-origin={placeholder ? 'online-only' : 'cloud'}>{placeholder ? storage.cloud_placeholder : 'Cloud'}</span>;
+
+const megabytes = new Intl.NumberFormat('it-IT', { maximumFractionDigits: 6 });
+export const formatMegabytes = (bytes: number) => `${megabytes.format(bytes / 1_000_000)} MB`;
 
 export const cloudFileNotice = (state: StorageState) => state === 'dropbox_remote'
   ? 'File remoto Dropbox: nessun download avviato.'

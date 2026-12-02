@@ -17,6 +17,11 @@ export function userMessage(error: unknown): string {
       CONFIRMATION_REQUIRED: 'Conferma richiesta per caricare un file pesante.',
       MESH_TOO_LARGE_BLOCKED: 'Il file supera il limite del visualizzatore.',
       CORRUPT_MESH_OR_ASSET: 'Il file è cambiato, è corrotto o non può essere letto.',
+      DROPBOX_AUTH_REQUIRED: 'Riautorizza Dropbox per accedere ai file remoti.',
+      DROPBOX_AUTH_FAILED: 'Autorizzazione Dropbox non riuscita. Controlla l’account e riprova.',
+      DROPBOX_RATE_LIMITED: 'Troppe richieste a Dropbox. Attendi e riprova.',
+      DROPBOX_NETWORK_ERROR: 'Dropbox non raggiungibile. Controlla la connessione e riprova.',
+      REMOTE_RANGE_UNSUPPORTED: 'Dropbox non consente la lettura parziale di questo file. L’archivio non è stato scaricato.',
     };
     if ('code' in error && messages[error.code as IpcError['code']]) return messages[error.code as IpcError['code']]!;
     if (error instanceof TypeError) return 'Catalogo non raggiungibile. Apri MeshCatalog nell’app desktop e riprova.';

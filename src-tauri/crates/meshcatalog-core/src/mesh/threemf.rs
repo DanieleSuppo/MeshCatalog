@@ -4,12 +4,20 @@ use quick_xml::{
     events::{BytesStart, Event},
     Reader,
 };
+use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
-use super::{multiply, transform, Matrix, MeshBuilder, MeshError, MeshResult, Vertex, IDENTITY};
-use crate::db::assets::read_bounded;
+use super::{
+    multiply, transform, Matrix, MeshBuilder, MeshError, MeshResult, NormalizedMesh, Vertex,
+    IDENTITY,
+};
+use crate::{
+    archive::remote_zip::{RemoteZip, RemoteZipError},
+    db::assets::read_bounded,
+    error::IpcError,
+};
 
-const ROOT: &str = "3D/3dmodel.model";
+pub(super) const ROOT: &str = "3D/3dmodel.model";
 const MAX_XML_BYTES: u64 = 524_288_000;
 
 #[derive(Default)]
@@ -52,28 +60,109 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
         }
         return Err(MeshError::Corrupt);
     }
-    let mut paths: Vec<_> = zip
+    let paths = zip
         .file_names()
-        .filter(|name| {
-            *name == ROOT || (name.starts_with("3D/Objects/") && name.ends_with(".model"))
-        })
+        .filter(|name| model_path(name))
         .map(str::to_owned)
         .collect();
+    parse_parts(paths, mesh, |path, remaining| {
+        let entry = zip.by_name(path).map_err(|_| MeshError::Corrupt)?;
+        if !entry.is_file() || entry.enclosed_name().is_none() {
+            return Err(MeshError::Corrupt);
+        }
+        let size = entry.size();
+        read_bounded(entry, size, remaining).map_err(|_| MeshError::Corrupt)
+    })
+}
+
+#[derive(thiserror::Error, Debug)]
+pub(crate) enum RemoteMeshError {
+    #[error(transparent)]
+    Archive(RemoteZipError),
+    #[error(transparent)]
+    Ipc(#[from] IpcError),
+    #[error(transparent)]
+    Mesh(#[from] MeshError),
+}
+
+impl From<RemoteZipError> for RemoteMeshError {
+    fn from(error: RemoteZipError) -> Self {
+        match error {
+            RemoteZipError::Asset(error) => Self::Ipc(error),
+            other => Self::Archive(other),
+        }
+    }
+}
+
+pub(crate) fn parse_remote_three_mf(
+    zip: &mut RemoteZip<'_>,
+    limit: u64,
+    cancel: &CancellationToken,
+) -> Result<NormalizedMesh, RemoteMeshError> {
+    let entries = zip.inspect()?;
+    let mut parts = BTreeMap::new();
+    for entry in &entries {
+        if model_path(&entry.path) && parts.insert(entry.path.clone(), entry).is_some() {
+            return Err(MeshError::Corrupt.into());
+        }
+    }
+    if !parts.contains_key(ROOT) {
+        let sliced = !entries
+            .iter()
+            .any(|entry| entry.path.eq_ignore_ascii_case(ROOT))
+            && entries.iter().any(|entry| {
+                entry
+                    .path
+                    .rsplit_once('.')
+                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gcode"))
+            });
+        return Err(if sliced {
+            MeshError::Unsupported
+        } else {
+            MeshError::Corrupt
+        }
+        .into());
+    }
+    let mut mesh = MeshBuilder {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        limit,
+    };
+    parse_parts(
+        parts.keys().cloned().collect(),
+        &mut mesh,
+        |path, remaining| {
+            if cancel.is_cancelled() {
+                return Err(IpcError::InternalError.into());
+            }
+            zip.extract(parts[path], remaining)
+                .map_err(RemoteMeshError::from)
+        },
+    )?;
+    Ok(mesh.finish()?)
+}
+
+fn model_path(name: &str) -> bool {
+    name == ROOT || (name.starts_with("3D/Objects/") && name.ends_with(".model"))
+}
+
+pub(super) fn parse_parts<E: From<MeshError>>(
+    mut paths: Vec<String>,
+    mesh: &mut MeshBuilder,
+    mut read: impl FnMut(&str, u64) -> Result<Vec<u8>, E>,
+) -> Result<(), E> {
     paths.sort_unstable();
     if paths.len() > 1024 {
-        return Err(MeshError::Corrupt);
+        return Err(MeshError::Corrupt.into());
     }
     let mut parts = BTreeMap::new();
     let mut remaining = MAX_XML_BYTES;
     let mut triangles = 0;
     for path in paths {
-        let entry = zip.by_name(&path).map_err(|_| MeshError::Corrupt)?;
-        if !entry.is_file() || entry.enclosed_name().is_none() {
-            return Err(MeshError::Corrupt);
-        }
-        let size = entry.size();
-        let data = read_bounded(entry, size, remaining).map_err(|_| MeshError::Corrupt)?;
-        remaining -= size;
+        let data = read(&path, remaining)?;
+        remaining = remaining
+            .checked_sub(data.len() as u64)
+            .ok_or(MeshError::Corrupt)?;
         parts.insert(path, parse_part(&data, &mut triangles, mesh.limit)?);
     }
     let root = parts.get(ROOT).ok_or(MeshError::Corrupt)?;

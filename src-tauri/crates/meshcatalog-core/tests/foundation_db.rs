@@ -71,7 +71,7 @@ fn database_reopens_without_losing_data_and_readers_cannot_write() {
     let db = Database::open(&path).unwrap();
     db.with_writer(|writer| {
         assert_eq!(writer.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
-        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 7)] {
+        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 10)] {
             assert_eq!(writer.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?, value);
         }
         assert_no_unresolved_table(writer)?;
@@ -380,7 +380,7 @@ fn upgrades_v6_without_rewriting_live_or_fingerprint_overrides() {
     drop(v6);
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 7);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 10);
         assert_no_unresolved_table(c)?;
         for (sql, expected) in [
             ("SELECT count(*) FROM model_tags WHERE model_id=11 AND tag_id=42 AND origin='user_override' AND is_excluded=1 AND evidence_json='{}'", 1),
@@ -390,6 +390,159 @@ fn upgrades_v6_without_rewriting_live_or_fingerprint_overrides() {
         }
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn search_and_model_detail_emit_source_kind_from_catalog() {
+    use meshcatalog_core::contracts::{SearchItemDto, SearchQuery};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open(&dir.path().join("catalog.db")).unwrap();
+    db.with_writer(|c| {
+        c.execute_batch("INSERT INTO sources(id,kind,name,root_uri,created_at) VALUES
+            (1,'local_dir','Local','local://test',0),(2,'dropbox','Dropbox','dropbox://root',0);
+            INSERT INTO models(id,source_id,container_kind,canonical_uri,display_title,raw_name,updated_at) VALUES
+            (1,1,'single_file','local://test/local.stl','Local','local.stl',0),
+            (2,2,'single_file','dropbox:///remote.stl','Remote','remote.stl',0);
+            INSERT INTO models_fts(rowid,model_id,title) VALUES (1,1,'Local Part'),(2,2,'Remote Part');")?;
+        Ok(())
+    }).unwrap();
+    let query: SearchQuery = serde_json::from_value(serde_json::json!({
+        "text": "part", "viewMode": "models", "sourceFilter": "all", "folderId": null,
+        "facets": {}, "limit": 20, "offset": 0
+    }))
+    .unwrap();
+    let page = db.search_catalog(&query).unwrap();
+    assert_eq!(page.items.len(), 2);
+    for item in page.items {
+        let SearchItemDto::Model(card) = item else {
+            panic!("expected model")
+        };
+        let kind = if card.id == 1 { "local_dir" } else { "dropbox" };
+        let detail = db.get_model_detail(card.id).unwrap();
+        assert_eq!(serde_json::to_value(card).unwrap()["sourceKind"], kind);
+        assert_eq!(serde_json::to_value(detail).unwrap()["sourceKind"], kind);
+    }
+}
+
+#[test]
+fn upgrades_v7_additively_and_preserves_catalog_and_constraints() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let v7 = Connection::open(&path).unwrap();
+    for migration in [
+        include_str!("../migrations/001_initial_schema.sql"),
+        include_str!("../migrations/002_allow_unassociated_images.sql"),
+        include_str!("../migrations/003_folder_visibility.sql"),
+        include_str!("../migrations/004_m2_thumbnails_and_geometry.sql"),
+        include_str!("../migrations/005_m2_zup_and_sliced_3mf.sql"),
+        include_str!("../migrations/006_m3_taxonomy_and_smart_folders.sql"),
+        include_str!("../migrations/007_unresolved_model_overrides.sql"),
+    ] {
+        v7.execute_batch(migration).unwrap();
+    }
+    v7.execute_batch("PRAGMA user_version=7;
+        INSERT INTO sources(id,kind,name,root_uri,created_at) VALUES (3,'local_dir','Test','local://test',0);
+        INSERT INTO thumbnails VALUES (42,'lys:key','thumb.webp','lys_preview',1,256,256,0);
+        INSERT INTO folders(id,source_id,rel_path,name,hero_thumb_id) VALUES (7,3,'','Test',42);
+        INSERT INTO models(id,source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,fingerprint,hero_thumb_id,updated_at)
+            VALUES (11,3,7,'folder_pack','local://test/pack','Archive','pack','fingerprint',42,0);
+        INSERT INTO files(id,model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id)
+            VALUES (21,11,3,7,'local://test/part.stl','part.stl','part.stl','stl','local_resident',60,42);
+        INSERT INTO tags(id,facet,slug,label_it,label_en) VALUES (43,'theme','fantasy','Fantasy','Fantasy');
+        INSERT INTO fingerprint_overrides(fingerprint,tag_id,is_excluded,updated_at) VALUES ('fingerprint',43,1,123);").unwrap();
+    drop(v7);
+
+    for _ in 0..2 {
+        let db = Database::open(&path).unwrap();
+        db.with_reader(|c| {
+            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 10);
+            assert_no_unresolved_table(c)?;
+            for sql in [
+                "SELECT count(*) FROM sources WHERE id=3 AND account_id IS NULL",
+                "SELECT count(*) FROM folders WHERE id=7 AND source_id=3 AND hero_thumb_id=42",
+                "SELECT count(*) FROM models WHERE id=11 AND folder_id=7 AND hero_thumb_id=42 AND fingerprint='fingerprint'",
+                "SELECT count(*) FROM files WHERE id=21 AND model_id=11 AND thumb_id=42 AND dropbox_rev IS NULL AND geometry_state='pending'",
+                "SELECT count(*) FROM thumbnails WHERE id=42 AND rel_webp_path='thumb.webp'",
+                "SELECT count(*) FROM fingerprint_overrides WHERE fingerprint='fingerprint' AND tag_id=43 AND is_excluded AND updated_at=123",
+            ] {
+                assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, 1, "{sql}");
+            }
+            for (index, table, columns, predicate) in [
+                ("idx_files_dropbox_pass2_pending", "files", "source_id,preview_state", Some("WHERE storage_state IN ('dropbox_remote', 'zip_entry') AND preview_state = 'pending'")),
+                ("idx_files_dropbox_pass3_pending", "files", "source_id,geometry_state", Some("WHERE storage_state IN ('dropbox_remote', 'zip_entry') AND geometry_state = 'pending'")),
+                ("idx_sources_kind", "sources", "kind", None),
+            ] {
+                let actual: String = c.query_row("SELECT group_concat(name) FROM (SELECT name FROM pragma_index_info(?1) ORDER BY seqno)", [index], |r| r.get(0))?;
+                assert_eq!(actual, columns);
+                let ddl: String = c.query_row("SELECT sql FROM sqlite_schema WHERE name=?1 AND tbl_name=?2", [index, table], |r| r.get(0))?;
+                if let Some(predicate) = predicate { assert!(ddl.contains(predicate), "{ddl}"); }
+                else { assert!(!ddl.contains("WHERE"), "{ddl}"); }
+            }
+            Ok(())
+        }).unwrap();
+        db.with_writer(|c| {
+            let tx = c.transaction()?;
+            assert!(tx.execute("UPDATE thumbnails SET rel_webp_path='new.webp' WHERE id=42", []).unwrap_err().to_string().contains("records are immutable"));
+            let new_id: i64 = tx.query_row("INSERT INTO thumbnails(cache_key,rel_webp_path,origin,frame_count,width,height,created_at) VALUES ('test:key','test.webp','lys_preview',1,256,256,0) RETURNING id", [], |r| r.get(0))?;
+            tx.execute("DELETE FROM thumbnails WHERE id=?1", [new_id])?;
+            assert!(tx.execute("INSERT INTO thumbnails VALUES (?1,'test:key','test.webp','lys_preview',1,256,256,0)", [new_id]).unwrap_err().to_string().contains("IDs cannot be reused"));
+            assert!(tx.execute("UPDATE files SET geometry_state='invalid' WHERE id=21", []).is_err());
+            tx.execute("INSERT INTO sources(kind,name,root_uri,created_at,account_id) VALUES ('dropbox','Dropbox','dropbox://root',0,'dbid:test')", [])?;
+            tx.execute("INSERT INTO models(source_id,container_kind,canonical_uri,display_title,raw_name,updated_at) VALUES (last_insert_rowid(),'single_file','dropbox:///part.stl','Part','part.stl',0)", [])?;
+            tx.execute("INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,geometry_state,dropbox_rev,size_bytes) SELECT id,source_id,canonical_uri,'part.stl','part.stl','stl','dropbox_remote','pending','rev-1',60 FROM models WHERE id=last_insert_rowid()", [])?;
+            tx.rollback()?;
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn upgrades_v8_with_a_persistent_archive_revision_ledger() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let db = Database::open(&path).unwrap();
+    db.with_writer(|conn| {
+        conn.execute_batch(
+            "DROP TABLE remote_archive_attempts; PRAGMA user_version=8;
+            INSERT INTO sources(id,kind,name,root_uri,account_id,cursor_token,created_at)
+            VALUES(1,'dropbox','Cloud','dropbox://root','account','cursor',0);",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    db.with_writer(|conn| {
+        assert_eq!(
+            conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
+            10
+        );
+        assert_eq!(
+            conn.query_row("SELECT cursor_token FROM sources WHERE id=1", [], |r| {
+                r.get::<_, String>(0)
+            })?,
+            "cursor"
+        );
+        let reserve = "INSERT INTO remote_archive_attempts (account_id,revision,content_hash,size_bytes) VALUES('account','rev','hash',500000000)";
+        conn.execute(reserve, [])?;
+        assert!(conn
+            .execute(reserve, [])
+            .is_err());
+        Ok(())
+    })
+    .unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert_eq!(
+        db.with_reader(|conn| Ok(conn.query_row(
+            "SELECT count(*) FROM remote_archive_attempts",
+            [],
+            |r| r.get::<_, i64>(0)
+        )?))
+        .unwrap(),
+        1
+    );
 }
 
 #[test]
@@ -421,7 +574,7 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
 
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 7);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 10);
         assert_no_unresolved_table(c)?;
         for sql in [
             "SELECT count(*) FROM sources WHERE id=3 AND root_uri='local://test'",

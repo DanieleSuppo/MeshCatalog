@@ -835,10 +835,10 @@ fn assert_no_unresolved_table(c: &Connection) -> Result<(), IpcError> {
     Ok(())
 }
 
-fn legacy_rows(c: &Connection) -> rusqlite::Result<Vec<String>> {
+fn legacy_rows(c: &Connection, expected_version: i64) -> rusqlite::Result<Vec<String>> {
     assert_eq!(
         c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-        7
+        expected_version
     );
     let mut stmt = c.prepare(
         "SELECT sql FROM sqlite_schema WHERE name='unresolved_model_overrides'
@@ -883,11 +883,11 @@ fn legacy_v7_schema_and_rows_survive_reopen_rescan_and_source_removal() {
             [format!("local://{root}/Fantasy/Placeholder.stl")],
         )
         .unwrap();
-        expected = legacy_rows(&c).unwrap();
+        expected = legacy_rows(&c, 7).unwrap();
         assert_eq!(expected.len(), 3); // DDL plus a historical exclusion and addition.
     });
     check_removal_and_rescan(f, |c| {
-        assert_eq!(legacy_rows(c)?, expected);
+        assert_eq!(legacy_rows(c, 10)?, expected);
         Ok(())
     });
 }

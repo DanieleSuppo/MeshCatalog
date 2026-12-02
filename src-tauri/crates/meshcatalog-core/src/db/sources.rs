@@ -17,6 +17,17 @@ use crate::{
 
 use super::Database;
 
+pub(super) fn source_kind_from_row(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+) -> rusqlite::Result<SourceKind> {
+    match row.get_ref(index)?.as_str()? {
+        "local_dir" => Ok(SourceKind::LocalDir),
+        "dropbox" => Ok(SourceKind::Dropbox),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
 impl Database {
     pub fn list_sources(&self) -> Result<Vec<SourceDto>, IpcError> {
         self.with_reader(|conn| {
@@ -27,11 +38,6 @@ impl Database {
                  FROM sources s ORDER BY s.id",
             )?;
             let rows = statement.query_map([], |row| {
-                let kind = match row.get_ref(1)?.as_str()? {
-                    "local_dir" => SourceKind::LocalDir,
-                    "dropbox" => SourceKind::Dropbox,
-                    _ => return Err(rusqlite::Error::InvalidQuery),
-                };
                 let status = match row.get_ref(4)?.as_str()? {
                     "idle" => SourceStatus::Idle,
                     "scanning" => SourceStatus::Scanning,
@@ -42,12 +48,17 @@ impl Database {
                 let root_uri: String = row.get(3)?;
                 Ok(SourceDto {
                     id: row.get(0)?,
-                    kind,
+                    kind: source_kind_from_row(row, 1)?,
                     name: row.get(2)?,
-                    root_display_path: root_uri
-                        .strip_prefix("local://")
-                        .unwrap_or(&root_uri)
-                        .to_owned(),
+                    root_display_path: if root_uri == "dropbox://root" {
+                        "Dropbox".to_owned()
+                    } else {
+                        root_uri
+                            .strip_prefix("dropbox://")
+                            .or_else(|| root_uri.strip_prefix("local://"))
+                            .unwrap_or(&root_uri)
+                            .to_owned()
+                    },
                     root_uri,
                     status,
                     last_error: row.get(5)?,
@@ -106,16 +117,107 @@ impl Database {
         })
     }
 
-    pub fn remove_source(&self, id: i64) -> Result<(), IpcError> {
+    pub fn add_dropbox_source(
+        &self,
+        account: &str,
+        path: &str,
+        name: Option<&str>,
+    ) -> Result<i64, IpcError> {
+        if account.is_empty() {
+            return Err(IpcError::DropboxAuthRequired);
+        }
+        let path = normalize_dropbox_path(path)?;
+        let root = if path.is_empty() {
+            "dropbox://root".to_owned()
+        } else {
+            format!("dropbox://{path}")
+        };
+        let name = name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| {
+                if path.is_empty() {
+                    "Dropbox"
+                } else {
+                    path.rsplit('/').next().unwrap_or(&path)
+                }
+            });
+        let key = path.to_lowercase();
         self.with_writer(|conn| {
-            let tx = conn.transaction()?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut stmt =
+                    tx.prepare("SELECT root_uri, account_id FROM sources WHERE kind='dropbox'")?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let existing_account: Option<String> = row.get(1)?;
+                    if existing_account.as_deref() != Some(account) {
+                        return Err(IpcError::DropboxAuthFailed);
+                    }
+                    let root: String = row.get(0)?;
+                    let other = dropbox_root_path(&root)?.to_lowercase();
+                    if dropbox_under(&key, &other) || dropbox_under(&other, &key) {
+                        return Err(IpcError::SourceOverlap);
+                    }
+                }
+            }
+            let id = tx.query_row(
+                "INSERT INTO sources(kind,name,root_uri,account_id,created_at)
+                VALUES ('dropbox',?1,?2,?3,?4) RETURNING id",
+                params![name, root, account, unix_seconds(SystemTime::now())],
+                |r| r.get(0),
+            )?;
+            tx.commit()?;
+            Ok(id)
+        })
+    }
+
+    pub fn dropbox_account_id(&self) -> Result<Option<String>, IpcError> {
+        self.with_reader(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT account_id FROM sources WHERE kind='dropbox' LIMIT 1",
+                    [],
+                    |r| r.get::<_, Option<String>>(0),
+                )
+                .optional()?
+                .flatten())
+        })
+    }
+
+    pub fn set_dropbox_sources_status(&self, reauthorized: bool) -> Result<(), IpcError> {
+        self.with_writer(|conn| {
+            if reauthorized {
+                conn.execute("UPDATE sources SET status='idle',last_error=NULL WHERE kind='dropbox' AND status='unavailable'", [])?;
+            } else {
+                conn.execute("UPDATE sources SET status='unavailable',last_error=?1 WHERE kind='dropbox'", [IpcError::DropboxAuthRequired.to_string()])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn dropbox_scan_state(
+        &self,
+        source_id: i64,
+    ) -> Result<(String, String, Option<String>), IpcError> {
+        self.with_reader(|conn| {
+            let (root, account, cursor): (String, Option<String>, Option<String>) = conn.query_row(
+                "SELECT root_uri,account_id,cursor_token FROM sources WHERE id=?1 AND kind='dropbox'", [source_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ).optional()?.ok_or(IpcError::SourceNotFound)?;
+            Ok((dropbox_root_path(&root)?.to_owned(), account.ok_or(IpcError::DropboxAuthRequired)?, cursor))
+        })
+    }
+
+    pub fn remove_source(&self, id: i64) -> Result<bool, IpcError> {
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let dropbox = tx.query_row("SELECT kind='dropbox' FROM sources WHERE id=?1", [id], |r| r.get::<_, bool>(0)).optional()?.ok_or(IpcError::SourceNotFound)?;
             tx.execute("DELETE FROM files_fts WHERE file_id IN (SELECT id FROM files WHERE source_id = ?1)", [id])?;
             tx.execute("DELETE FROM models_fts WHERE model_id IN (SELECT id FROM models WHERE source_id = ?1)", [id])?;
-            if tx.execute("DELETE FROM sources WHERE id = ?1", [id])? == 0 {
-                return Err(IpcError::SourceNotFound);
-            }
+            tx.execute("DELETE FROM sources WHERE id = ?1", [id])?;
+            let last = dropbox && tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM sources WHERE kind='dropbox')", [], |r| r.get::<_, bool>(0))?;
             tx.commit()?;
-            Ok(())
+            Ok(last)
         })
     }
 
@@ -167,6 +269,38 @@ impl Database {
             Ok(())
         })
     }
+}
+
+pub(crate) fn normalize_dropbox_path(path: &str) -> Result<String, IpcError> {
+    let mut normalized = String::new();
+    for segment in path
+        .trim()
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+    {
+        if matches!(segment, "." | "..") || segment.chars().any(char::is_control) {
+            return Err(IpcError::InvalidPath);
+        }
+        normalized.push('/');
+        normalized.push_str(segment);
+    }
+    Ok(normalized)
+}
+
+pub(crate) fn dropbox_under(path: &str, root: &str) -> bool {
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|suffix| suffix.starts_with('/'))
+}
+
+fn dropbox_root_path(uri: &str) -> Result<&str, IpcError> {
+    if uri == "dropbox://root" {
+        return Ok("");
+    }
+    uri.strip_prefix("dropbox://")
+        .filter(|p| p.starts_with('/'))
+        .ok_or(IpcError::InvalidPath)
 }
 
 fn display_path(canonical: &Path) -> Result<String, IpcError> {

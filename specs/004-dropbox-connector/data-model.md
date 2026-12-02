@@ -3,7 +3,7 @@
 **Branch**: `004-dropbox-connector` | **Date**: 2026-12-02  
 **Spec**: [spec.md](./spec.md) | **M3 Baseline**: [specs/003-taxonomy-smart-folders/data-model.md](../003-taxonomy-smart-folders/data-model.md) | **Master DDL**: [docs/02-ARCHITECTURE.md](../../docs/02-ARCHITECTURE.md)
 
-Il modello dati di M4 estende in modo strettamente **additivo e retrocompatibile** lo schema SQLite consolidato (`001`..`007`, `user_version = 7` $\rightarrow$ `8` tramite `008_m4_dropbox_connector.sql`), completa la copertura delle colonne Dropbox già previste dal DDL master (`sources.kind = 'dropbox'`, `sources.cursor_token`, `files.storage_state = 'dropbox_remote'`, `files.zip_entry_*`, `thumbnails.origin = 'dropbox_thumb'`), e introduce la persistenza cifrata DPAPI della sessione OAuth e il file preferenze `config.json` esclusivamente sotto `%LOCALAPPDATA%\MeshCatalog`.
+Il modello dati di M4 estende in modo strettamente **additivo e retrocompatibile** lo schema SQLite consolidato (`001`..`007`, `user_version = 7` $\rightarrow$ `10` tramite `008_m4_dropbox_connector.sql`, `009_remote_archive_budget.sql` e `010_shared_archive_budget.sql`), completa la copertura delle colonne Dropbox già previste dal DDL master (`sources.kind = 'dropbox'`, `sources.cursor_token`, `files.storage_state = 'dropbox_remote'`, `files.zip_entry_*`, `thumbnails.origin = 'dropbox_thumb'`), e introduce la persistenza cifrata DPAPI della sessione OAuth e il file preferenze `config.json` esclusivamente sotto `%LOCALAPPDATA%\MeshCatalog`.
 
 ---
 
@@ -11,7 +11,7 @@ Il modello dati di M4 estende in modo strettamente **additivo e retrocompatibile
 
 ```text
 %LOCALAPPDATA%\MeshCatalog\
-├── catalog.db                  # SQLite WAL + FTS5 (user_version = 8)
+├── catalog.db                  # SQLite WAL + FTS5 (user_version = 10)
 ├── config.json                 # Preferenze utente non sensibili (renderCloudStlInRam: false)
 ├── dropbox-session.dpapi       # Sessione OAuth PKCE condivisa cifrata via Windows DPAPI (o SecretStore mock nei test)
 └── cache\thumbs\<ab>\<hash>.webp
@@ -114,12 +114,14 @@ CREATE INDEX idx_sources_kind ON sources(kind);
 
 ---
 
+`remote_archive_attempts` apre il registro prima del primo Range automatico sugli archivi da almeno `500 MB`, con chiave `(account_id, revision, content_hash, size_bytes)`. La migrazione `010` aggiunge `spent_bytes`: un aggiornamento atomico addebita la dimensione richiesta prima di ogni Range delle Passate 2 e 3, solo se rientra nel residuo. Errori, interruzioni e riavvii non rimborsano i byte addebitati; le riserve legacy senza contatore iniziano esaurite. Il registro non contiene URL o credenziali e sopravvive alla rimozione dall'inventario. Il padre avanza a `index_pass = 2` anche con esito parziale; in Passata 3 il tetto impedisce il render senza perdere inventario e copertine esistenti.
+
 ### 3.3 `models.fingerprint` & Isolamento Intra-Sorgente `fingerprint_overrides`
 
 - **Formula Impronta Dropbox:**
   - `single_file` o `zip_archive` su sorgente `dropbox`: `Some(format!("dropbox:{content_hash}"))` (dove `content_hash` è l'hash nativo Dropbox a 64 hex del file o archivio `.zip`, disponibile già in Passata 1 senza download).
   - `folder_pack` su sorgente `dropbox`: ordinati i membri `(content_hash, size_bytes)` per `(hash, size)`, calcola l'hash `BLAKE3` binario concatenato (come `hasher::fingerprint` locale) e lo prefissa con `"dropbox:"` $\rightarrow$ `Some(format!("dropbox:{}", blake3_hex))`. Se un membro del pack remoto fosse privo di `content_hash`, l'impronta resta `None`.
-- **Invariante di Isolamento (Clarify Q2 Opzione A):**
+- **Invariante di Isolamento (Clarify Q2 Opzione A):** Le chiavi del registro `fingerprint_overrides` per Dropbox includono anche account e radice normalizzata. `models.fingerprint` mantiene la forma `dropbox:<hex>`.
   - Tutte le sorgenti `local_dir` usano impronte `BLAKE3` non prefissate (`<64 hex>`).
   - Tutte le sorgenti `dropbox` usano impronte prefissate `"dropbox:<64 hex>"`.
   - Di conseguenza `fingerprint_overrides` e `reconcile_move` operano con semantica identica a M3 (incluso aggancio differito se un utente modifica tag prima della Passata 2 / raggruppamento) garantendo **zero collisioni e zero travasi impliciti** tra cartelle locali *Online-Only* e connettore diretto Dropbox.
@@ -172,7 +174,7 @@ CREATE INDEX idx_sources_kind ON sources(kind);
 
 ```text
 [Account Non Collegato]
-   │ connect_dropbox_oauth() (PKCE S256 + 127.0.0.1:0)
+   │ connect_dropbox_oauth() (PKCE S256 + http://localhost:53682/callback)
    ▼
 [Account Collegato (DropboxSession in DPAPI)] ──► browse_dropbox_folders(parent) ──► add_dropbox_source(path)
    │                                                                                        │

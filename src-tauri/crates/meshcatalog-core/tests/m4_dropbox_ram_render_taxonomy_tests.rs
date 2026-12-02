@@ -1,0 +1,683 @@
+#[path = "common/dropbox.rs"]
+mod mock;
+
+use std::{
+    io::{Cursor, Write},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+};
+
+use image::{DynamicImage, ImageFormat};
+use meshcatalog_core::{
+    contracts::*,
+    db::Database,
+    dropbox::{account::DropboxConnector, secret_store::InMemorySecretStore, *},
+    error::IpcError,
+    hasher::dropbox_fingerprint,
+    pipeline::{
+        run_dropbox_pass1, run_dropbox_pass2, run_dropbox_pass3, GraphicsPasses, PauseGate,
+        PipelineSink,
+    },
+    thumbs::{initialize_cache, renderer::MockThumbnailRenderer},
+};
+use mock::{Call, MockDropboxClient};
+use rusqlite::params;
+use tokio_util::sync::CancellationToken;
+use zip::{write::SimpleFileOptions, ZipWriter};
+
+#[derive(Default)]
+struct Sink(Vec<String>);
+impl PipelineSink for Sink {
+    fn error(&mut self, err: IndexerErrorEvent) {
+        self.0.push(err.message);
+    }
+    fn progress(&mut self, _: IndexerProgressEvent) {}
+    fn batch_updated(&mut self, _: IndexerBatchUpdatedEvent) {}
+}
+
+struct Range(Vec<u8>);
+impl RemoteRangeReader for Range {
+    fn content_len(&self) -> u64 {
+        self.0.len() as u64
+    }
+    fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, IpcError> {
+        Ok(self.0[start as usize..=end as usize].to_vec())
+    }
+}
+
+struct Fixture {
+    _dir: tempfile::TempDir,
+    db: Database,
+    cache: std::path::PathBuf,
+    source: i64,
+    client: Arc<MockDropboxClient>,
+    connector: DropboxConnector,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let db = Database::open(&root.join("catalog.db")).unwrap();
+        let cache = initialize_cache(&root).unwrap();
+        let client = Arc::new(MockDropboxClient::default());
+        let connector =
+            DropboxConnector::new(client.clone(), Arc::new(InMemorySecretStore::default()));
+        connector
+            .save_authorization(
+                &db,
+                &DropboxSession {
+                    account_id: "account".into(),
+                    account_email: "account@example.test".into(),
+                    access_token: "access".into(),
+                    refresh_token: "refresh".into(),
+                    expires_at_unix: u64::MAX,
+                },
+            )
+            .unwrap();
+        let source = connector.add_source(&db, "/Remote", None).unwrap();
+        Self {
+            _dir: dir,
+            db,
+            cache,
+            source,
+            client,
+            connector,
+        }
+    }
+
+    fn inventory(&self, source: i64, entries: Vec<DropboxEntry>) {
+        self.client
+            .pages
+            .lock()
+            .unwrap()
+            .push_back(Ok(DropboxListPage {
+                entries,
+                cursor: "cursor".into(),
+                has_more: false,
+            }));
+        run_dropbox_pass1(
+            &self.db,
+            source,
+            &self.connector,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut Sink::default(),
+        )
+        .unwrap();
+    }
+
+    fn metadata(&self) {
+        let mut sink = Sink::default();
+        run_dropbox_pass2(
+            &self.db,
+            self.source,
+            &self.connector,
+            &self.cache,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut sink,
+        )
+        .unwrap();
+        assert!(sink.0.is_empty(), "{:?}", sink.0);
+    }
+
+    fn zip(&self, path: &str, members: &[(&str, &[u8])], hash: &str) -> DropboxEntry {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in members {
+            zip.start_file(*name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        let range = Range(zip.finish().unwrap().into_inner());
+        let size = range.content_len();
+        self.client
+            .ranges
+            .lock()
+            .unwrap()
+            .insert(path.into(), Box::new(range));
+        file(path, size, Some(hash))
+    }
+
+    fn model(&self, name: &str) -> (i64, Option<String>, Option<i64>) {
+        self.db.with_reader(|conn| Ok(conn.query_row("SELECT id,fingerprint,hero_thumb_id FROM models WHERE source_id=?1 AND raw_name=?2", params![self.source, name], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?)).unwrap()
+    }
+
+    fn tags(&self, model: i64, origin: &str) -> Vec<(String, String, bool)> {
+        self.db.with_reader(|conn| {
+            let mut query = conn.prepare("SELECT t.facet,t.slug,mt.is_excluded FROM model_tags mt JOIN tags t ON mt.tag_id=t.id WHERE mt.model_id=?1 AND mt.origin=?2 ORDER BY t.facet,t.slug")?;
+            let rows = query.query_map(params![model, origin], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<Result<_, _>>()?)
+        }).unwrap()
+    }
+}
+
+fn path(display: &str) -> DropboxPath {
+    DropboxPath {
+        name: display.rsplit('/').next().unwrap().into(),
+        path_display: display.into(),
+        path_normalized: display.to_lowercase(),
+    }
+}
+
+fn file(display: &str, size_bytes: u64, hash: Option<&str>) -> DropboxEntry {
+    DropboxEntry::File {
+        path: path(display),
+        size_bytes,
+        content_hash: hash.map(str::to_owned),
+        rev: "r1".into(),
+        modified_at_unix: None,
+    }
+}
+
+const STL: &[u8] = b"solid test\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid test\n";
+
+fn render_cloud(f: &Fixture, enabled: &AtomicBool, sink: &mut impl PipelineSink) {
+    run_dropbox_pass3(
+        &f.db,
+        f.source,
+        &f.connector,
+        &CancellationToken::new(),
+        sink,
+        GraphicsPasses {
+            cache: &f.cache,
+            gate: &PauseGate::default(),
+            renderer: &MockThumbnailRenderer,
+        },
+        enabled,
+    )
+    .unwrap();
+}
+
+#[test]
+fn opt_in_renders_one_uncovered_mesh_per_model_and_persists_only_sprites() {
+    let f = Fixture::new();
+    let zip_path = "/Remote/Pack.zip";
+    // The service piece is larger; size ordering alone must not select it.
+    let pieces: &[(&str, &[u8])] = &[("main.stl", STL), ("service.stl", &[0; 512])];
+    let zip = f.zip(zip_path, pieces, "zip");
+    let loose = file(
+        "/Remote/Uncovered/Figure.stl",
+        STL.len() as u64,
+        Some("figure"),
+    );
+    let oversized = file("/Remote/Oversized/Large.stl", 104_857_601, Some("large"));
+    let photo_path = "/Remote/Covered/cover.png";
+    let mut png = Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(96, 96)
+        .write_to(&mut png, ImageFormat::Png)
+        .unwrap();
+    let cover = png.into_inner();
+    let creator = f.zip(
+        "/Remote/Creator.zip",
+        &[("cover.png", &cover), ("creator_part.stl", STL)],
+        "creator",
+    );
+    let plate = f.zip(
+        "/Remote/Plate.3mf",
+        &[("Metadata/plate_1.png", &cover)],
+        "plate",
+    );
+    let lychee = f.zip(
+        "/Remote/Lychee/scene.lys",
+        &[("preview.png", &cover)],
+        "lychee",
+    );
+    f.client
+        .previews
+        .lock()
+        .unwrap()
+        .insert(photo_path.into(), cover);
+    f.inventory(
+        f.source,
+        vec![
+            zip,
+            loose,
+            oversized,
+            creator,
+            plate,
+            lychee,
+            file(
+                "/Remote/Lychee/lychee_part.stl",
+                STL.len() as u64,
+                Some("lychee-mesh"),
+            ),
+            file(
+                "/Remote/Covered/body.stl",
+                STL.len() as u64,
+                Some("photo-mesh"),
+            ),
+            file(photo_path, 200, Some("photo")),
+        ],
+    );
+    f.metadata();
+    f.client.calls.lock().unwrap().clear();
+    let enabled = AtomicBool::default();
+    render_cloud(&f, &enabled, &mut Sink::default());
+    assert!(f.client.calls.lock().unwrap().is_empty());
+    // Pass 3 opens a new reader of the exact archived revision, not the original ZIP.
+    let _ = f.zip(zip_path, pieces, "zip");
+    f.client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), STL.to_vec());
+    enabled.store(true, Ordering::SeqCst);
+    render_cloud(&f, &enabled, &mut Sink::default());
+    render_cloud(&f, &enabled, &mut Sink::default());
+    let calls = f.client.calls.lock().unwrap();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|c| matches!(c, Call::Download(_)))
+            .count(),
+        1
+    );
+    assert_eq!(
+        calls.iter().filter(|c| matches!(c, Call::Link(_))).count(),
+        1
+    );
+    f.db.with_reader(|conn| {
+        let file_state = |name| conn.query_row("SELECT geometry_state FROM files WHERE filename=?1", [name], |r| r.get::<_, String>(0));
+        for (name, state) in [("main.stl", "done"), ("service.stl", "pending"), ("Large.stl", "skipped_size"), ("body.stl", "pending"), ("creator_part.stl", "pending"), ("Plate.3mf", "pending"), ("lychee_part.stl", "pending"), ("Figure.stl", "done")] {
+            assert_eq!(file_state(name)?, state);
+        }
+        assert_eq!(conn.query_row("SELECT count(*) FROM files f JOIN thumbnails t ON t.id=f.thumb_id WHERE f.triangle_count=1 AND t.origin='wgpu_render' AND t.frame_count=4", [], |r| r.get::<_, i64>(0))?, 2);
+        Ok(())
+    }).unwrap();
+    assert!(f.model("Pack.zip").2.is_some());
+    for e in std::fs::read_dir(f._dir.path()).unwrap() {
+        let path = e.unwrap().path();
+        assert_ne!(path.extension().and_then(|ext| ext.to_str()), Some("stl"));
+    }
+}
+
+#[test]
+fn triangle_limit_does_not_download_a_second_part_on_resume() {
+    let f = Fixture::new();
+    let mut ply = b"ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 3000001\nproperty list uchar int vertex_indices\nend_header\n".to_vec();
+    ply.resize(3_000_001, 0);
+    f.inventory(
+        f.source,
+        vec![
+            file("/Remote/Figure/body.ply", ply.len() as u64, Some("body")),
+            file("/Remote/Figure/stand.stl", STL.len() as u64, Some("stand")),
+        ],
+    );
+    f.metadata();
+    f.client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), ply);
+    let enabled = AtomicBool::new(true);
+    let mut sink = Sink::default();
+    render_cloud(&f, &enabled, &mut sink);
+    render_cloud(&f, &enabled, &mut sink);
+    assert_eq!(sink.0.len(), 1);
+    assert_eq!(
+        f.client
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, Call::Download(_)))
+            .count(),
+        1
+    );
+    let (state, thumb): (String, Option<i64>) =
+        f.db.with_reader(|c| {
+            Ok(c.query_row(
+                "SELECT geometry_state,thumb_id FROM files WHERE filename='body.ply'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?)
+        })
+        .unwrap();
+    assert_eq!((state.as_str(), thumb), ("skipped_triangles", None));
+}
+
+#[test]
+fn stopping_from_progress_prevents_the_next_request_and_reenable_resumes() {
+    struct StopAfterFirst<'a>(&'a AtomicBool);
+    impl PipelineSink for StopAfterFirst<'_> {
+        fn progress(&mut self, p: IndexerProgressEvent) {
+            assert_eq!(p.pass, IndexerPass::Geometry);
+            if p.processed == 1 {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        fn batch_updated(&mut self, _: IndexerBatchUpdatedEvent) {}
+        fn error(&mut self, err: IndexerErrorEvent) {
+            panic!("{}", err.message);
+        }
+    }
+    let f = Fixture::new();
+    f.inventory(
+        f.source,
+        vec![
+            file("/Remote/A/One.stl", STL.len() as u64, Some("one")),
+            file("/Remote/B/Two.stl", STL.len() as u64, Some("two")),
+        ],
+    );
+    f.metadata();
+    f.client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), STL.to_vec());
+    let enabled = AtomicBool::new(true);
+    let downloads = || {
+        f.client
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| matches!(c, Call::Download(_)))
+            .count()
+    };
+    render_cloud(&f, &enabled, &mut StopAfterFirst(&enabled));
+    assert_eq!(downloads(), 1);
+    enabled.store(true, Ordering::SeqCst);
+    render_cloud(&f, &enabled, &mut Sink::default());
+    assert_eq!(downloads(), 2);
+}
+
+#[test]
+fn fingerprint_is_deterministic_namespaced_and_requires_all_members() {
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    for kind in ["zip_archive", "single_file"] {
+        assert_eq!(
+            dropbox_fingerprint(kind, [(Some(a.clone()), 1)]),
+            Some(format!("dropbox:{a}"))
+        );
+    }
+    let left =
+        dropbox_fingerprint("folder_pack", [(Some(a.clone()), 1), (Some(b.clone()), 2)]).unwrap();
+    let right = dropbox_fingerprint("folder_pack", [(Some(b), 2), (Some(a.clone()), 1)]).unwrap();
+    assert_eq!(left, right);
+    assert!(left.starts_with("dropbox:") && left.len() == 72);
+    assert_eq!(
+        dropbox_fingerprint("folder_pack", [(Some(a), 1), (None, 2)]),
+        None
+    );
+}
+
+#[test]
+fn range_zip_move_preserves_file_ids_previews_references_and_both_tag_edits() {
+    let f = Fixture::new();
+    let hash = "a".repeat(64);
+    let mut image = Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(96, 96)
+        .write_to(&mut image, ImageFormat::Png)
+        .unwrap();
+    let before = "/Remote/Resina/Artisan_Guild/King_Thror_32mm_Presupported.zip";
+    let initial = f.zip(
+        before,
+        &[
+            ("presupported/figure.lys", b"{}"),
+            ("unsupported/body.stl", b"mesh"),
+            ("scene.lyt", br#"["body.stl"]"#),
+            ("cover.png", image.get_ref()),
+        ],
+        &hash,
+    );
+    let DropboxEntry::File { size_bytes, .. } = &initial else {
+        unreachable!()
+    };
+    let size_bytes = *size_bytes;
+    f.inventory(f.source, vec![initial]);
+    f.metadata();
+    let (model, fingerprint, thumb) = f.model("King_Thror_32mm_Presupported.zip");
+    assert_eq!(
+        fingerprint.as_deref(),
+        Some(format!("dropbox:{hash}").as_str())
+    );
+    assert!(thumb.is_some());
+    let tags = f.tags(model, "auto");
+    for (facet, slug) in [
+        ("print_tech", "resin"),
+        ("support_state", "mixed"),
+        ("scale", "32mm"),
+        ("creator", "artisan_guild"),
+    ] {
+        assert!(
+            tags.iter()
+                .any(|(f, s, excluded)| f == facet && s == slug && !excluded),
+            "{tags:?}"
+        );
+    }
+    f.db.override_model_tag(model, "print_tech", "resin", TagOverrideAction::Exclude)
+        .unwrap();
+    f.db.override_model_tag(model, "category", "miniature", TagOverrideAction::Add)
+        .unwrap();
+    let overrides = f.tags(model, "user_override");
+    let ids = || {
+        f.db.with_reader(|conn| {
+            let mut query = conn.prepare("SELECT id FROM files WHERE model_id=?1 ORDER BY id")?;
+            let rows = query.query_map([model], |r| r.get::<_, i64>(0))?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+    };
+    let original_ids = ids();
+    f.client.calls.lock().unwrap().clear();
+    f.inventory(
+        f.source,
+        vec![
+            DropboxEntry::Deleted(path(before)),
+            file("/Remote/Alt/Renamed.zip", size_bytes, Some(&hash)),
+        ],
+    );
+    f.metadata();
+    assert_eq!(f.model("Renamed.zip"), (model, fingerprint, thumb));
+    assert_eq!(ids(), original_ids);
+    assert_eq!(f.tags(model, "user_override"), overrides);
+    f.db.with_reader(|conn| {
+        let refs: i64 = conn.query_row("SELECT count(*) FROM file_references r JOIN files f ON f.id=r.file_id WHERE f.model_id=?1", [model], |r| r.get(0))?;
+        assert_eq!(refs, 1);
+        let updated_uris: i64 = conn.query_row("SELECT count(*) FROM files WHERE model_id=?1 AND uri LIKE '%/Alt/Renamed.zip#%'", [model], |r| r.get(0))?;
+        assert_eq!(updated_uris, 4);
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        *f.client.calls.lock().unwrap(),
+        [Call::Continue("cursor".into())]
+    );
+}
+
+#[test]
+fn folder_pack_move_reuses_the_loose_dropbox_thumbnail() {
+    let f = Fixture::new();
+    let mut image = Cursor::new(Vec::new());
+    DynamicImage::new_rgb8(96, 80)
+        .write_to(&mut image, ImageFormat::Png)
+        .unwrap();
+    let photo = image.into_inner();
+    let body_hash = "1".repeat(64);
+    let cover_hash = "2".repeat(64);
+    let entries = |folder: &str| {
+        [
+            file(&format!("/Remote/{folder}/body.stl"), 4, Some(&body_hash)),
+            file(
+                &format!("/Remote/{folder}/cover.png"),
+                photo.len() as u64,
+                Some(&cover_hash),
+            ),
+        ]
+    };
+    f.client
+        .previews
+        .lock()
+        .unwrap()
+        .insert("/Remote/Old/cover.png".into(), photo.clone());
+    f.inventory(f.source, entries("Old").into());
+    f.metadata();
+    let original = f.model("Old");
+    assert!(original.2.is_some());
+    assert_eq!(
+        original.1,
+        dropbox_fingerprint(
+            "folder_pack",
+            [
+                (Some(body_hash.clone()), 4),
+                (Some(cover_hash.clone()), photo.len() as i64)
+            ]
+        )
+    );
+    f.client.calls.lock().unwrap().clear();
+    let mut delta = vec![DropboxEntry::Deleted(path("/Remote/Old"))];
+    delta.extend(entries("Moved"));
+    f.inventory(f.source, delta);
+    f.metadata();
+    assert_eq!(f.model("Moved"), original);
+    assert_eq!(
+        *f.client.calls.lock().unwrap(),
+        [Call::Continue("cursor".into())]
+    );
+}
+
+#[test]
+fn indexed_dropbox_corpus_has_at_least_ninety_percent_accuracy_on_main_facets() {
+    let f = Fixture::new();
+    let corpus: &[(&str, &[&str], [&str; 3])] = &[
+        (
+            "Artisan_Guild/Elven_Ranger_32mm.zip",
+            &["Torso.stl", "cape.stl"],
+            ["resin", "miniature", "fantasy"],
+        ),
+        (
+            "Archvillain_Games/The_Ferryman.zip",
+            &["presupported/figure.lys", "pedestal.stl"],
+            ["resin", "bust_statue", "horror"],
+        ),
+        (
+            "StationForge/Orbital_Yard.zip",
+            &["Mech.stl", "project.lyt"],
+            ["resin", "creature_vehicle", "scifi"],
+        ),
+        (
+            "Resina/Grimdark/Ash_Company.zip",
+            &["Squad.stl", "Torso.stl"],
+            ["resin", "miniature", "grimdark"],
+        ),
+        (
+            "FDm/Cyberpunk/Skyline.zip",
+            &["Roof.stl", "Wall.stl"],
+            ["fdm", "scenery", "cyberpunk_modern"],
+        ),
+        (
+            "MakerWorld/Medieval_Stone_Bridge.zip",
+            &["plate.gcode", "tiles.stl"],
+            ["fdm", "scenery", "historical"],
+        ),
+        (
+            "Workshop/Hardware_Drawer.zip",
+            &["Gridfinity_Tray.stl", "Gridfinity_Insert.gcode"],
+            ["fdm", "functional", "everyday_tech"],
+        ),
+        (
+            "Loot_Studios/Zombie_Graveyard.zip",
+            &["ruin.stl", "fence.stl"],
+            ["resin", "scenery", "horror"],
+        ),
+        (
+            "Resin/Manga/Sailor_Chibi.zip",
+            &["plinth.stl", "bust.stl"],
+            ["resin", "bust_statue", "anime_pop"],
+        ),
+        (
+            "Resina/Fantasy/Tournament_Bases.zip",
+            &["basetta.stl", "topper.stl"],
+            ["resin", "base_bit", "fantasy"],
+        ),
+    ];
+    let inventory = corpus
+        .iter()
+        .map(|(name, members, _)| {
+            let entries = members
+                .iter()
+                .map(|name| (*name, b"{}".as_slice()))
+                .collect::<Vec<_>>();
+            f.zip(
+                &format!("/Remote/{name}"),
+                &entries,
+                &blake3::hash(name.as_bytes()).to_hex(),
+            )
+        })
+        .collect();
+    f.inventory(f.source, inventory);
+    f.metadata();
+    let correct = corpus
+        .iter()
+        .filter(|(name, _, want)| {
+            let (id, _, _) = f.model(name.rsplit('/').next().unwrap());
+            let tags = f.tags(id, "auto");
+            let actual: std::collections::BTreeSet<_> = tags
+                .iter()
+                .filter(|(facet, _, excluded)| {
+                    !excluded && matches!(facet.as_str(), "print_tech" | "category" | "theme")
+                })
+                .map(|(facet, slug, _)| (facet.as_str(), slug.as_str()))
+                .collect();
+            let expected = ["print_tech", "category", "theme"]
+                .into_iter()
+                .zip(*want)
+                .collect();
+            actual == expected
+        })
+        .count();
+    assert!(
+        correct * 100 >= 90 * corpus.len(),
+        "{correct}/{} correctly classified",
+        corpus.len()
+    );
+}
+
+#[test]
+fn deferred_edit_binds_to_the_cloud_fingerprint_without_crossing_roots() {
+    let f = Fixture::new();
+    let hash = "b".repeat(64);
+    let location = "/Remote/Loose.stl";
+    f.inventory(f.source, vec![file(location, 32, None)]);
+    let (model, fp, _) = f.model("Loose.stl");
+    assert_eq!(fp, None);
+    f.db.override_model_tag(model, "category", "miniature", TagOverrideAction::Add)
+        .unwrap();
+    f.inventory(f.source, vec![file(location, 32, Some(&hash))]);
+    assert_eq!(f.model("Loose.stl").1, Some(format!("dropbox:{hash}")));
+    let other = f.connector.add_source(&f.db, "/Other", None).unwrap();
+    let local = f._dir.path().join("LocalUserFiles");
+    std::fs::create_dir(&local).unwrap();
+    let local = f.db.add_local_source(&local, None).unwrap();
+    let local_model = f.db.with_writer(|conn| {
+        let root: String = conn.query_row("SELECT root_uri FROM sources WHERE id=?1", [local], |r| r.get(0))?;
+        let uri = format!("{root}/Copy.stl");
+        let id = conn.query_row("INSERT INTO models(source_id,container_kind,canonical_uri,display_title,raw_name,has_cloud_placeholder,updated_at) VALUES(?1,'single_file',?2,'Copy','Copy.stl',1,0) RETURNING id", params![local,uri], |r| r.get::<_, i64>(0))?;
+        conn.execute("INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,content_hash) VALUES(?1,?2,?3,'Copy.stl','Copy.stl','stl','cloud_placeholder',32,?4)", params![id,local,uri,hash])?;
+        Ok(id)
+    }).unwrap();
+    f.inventory(f.source, vec![DropboxEntry::Deleted(path(location))]);
+    f.inventory(other, vec![file("/Other/Copy.stl", 32, Some(&hash))]);
+    f.inventory(
+        f.source,
+        vec![file("/Remote/Restored.stl", 32, Some(&hash))],
+    );
+    let other_id =
+        f.db.with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT id FROM models WHERE source_id=?1", [other], |row| {
+                    row.get::<_, i64>(0)
+                })?,
+            )
+        })
+        .unwrap();
+    assert!(f.tags(other_id, "user_override").is_empty());
+    assert!(f.tags(local_model, "user_override").is_empty());
+    assert_eq!(
+        f.tags(f.model("Restored.stl").0, "user_override"),
+        [("category".into(), "miniature".into(), false)]
+    );
+}

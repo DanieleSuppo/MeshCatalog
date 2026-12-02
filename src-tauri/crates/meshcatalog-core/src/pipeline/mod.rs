@@ -1,10 +1,12 @@
 //! Background indexing passes.
 
+mod dropbox;
 mod graphics;
+pub use dropbox::{run_dropbox_pass1, run_dropbox_pass2, DROPBOX_INVENTORY_LABEL};
 use graphics::FlowControl;
 pub use graphics::{
-    run_graphics_scan, run_pending_passes, run_pending_taxonomy, GraphicsPasses, PauseGate,
-    TAXONOMY_LABEL,
+    run_dropbox_pass3, run_graphics_scan, run_pending_passes, run_pending_taxonomy, GraphicsPasses,
+    PauseGate, DROPBOX_GEOMETRY_LABEL, TAXONOMY_LABEL,
 };
 use graphics::{run_taxonomy, TWO_PASS_TAXONOMY_LABEL};
 

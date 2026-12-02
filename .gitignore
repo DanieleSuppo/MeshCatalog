@@ -38,6 +38,8 @@ thumbnails/
 !.env.example
 *.p12
 *.pfx
+/dropbox-session.dpapi
+/config.json
 MeshCatalog-Public-Readiness-Audit-PRIVATE.md
 
 # OS & IDE noise

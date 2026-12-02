@@ -7,8 +7,11 @@ edition = "2021"
 rusqlite = { version = "0.40", features = ["bundled"] }
 blake3 = "1"
 zip = { version = "8", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+crc32fast = "1"
 base64 = "0.23"
 tempfile = "3"
+tokio = { version = "1", features = ["rt-multi-thread"] }
 tokio-util = "0.7"
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +25,14 @@ gltf = { version = "1.4", default-features = false, features = ["utils"] }
 wgpu = { version = "29", default-features = false, features = ["std", "dx12", "vulkan", "wgsl"] }
 bytemuck = "1"
 pollster = "0.4"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "blocking"] }
+sha2 = "0.10"
+url = "2.5"
+getrandom = "0.4"
+constant_time_eq = "0.4"
+zeroize = "1"
+time = { version = "0.3", features = ["parsing"] }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+socket2 = "0.6"
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem", "Win32_Security_Cryptography", "Win32_Foundation", "Win32_Networking_WinSock"] }

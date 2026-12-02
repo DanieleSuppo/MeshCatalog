@@ -1,20 +1,28 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+    },
     time::Instant,
 };
 
 use meshcatalog_core::{
+    config::{ConfigStore, IndexerSettings},
     contracts::{
+        DropboxAccountStatusDto, DropboxConnectResultDto, DropboxRemoteFolderDto,
         IndexerBatchUpdatedEvent, IndexerCompletedEvent, IndexerErrorEvent, IndexerPass,
-        IndexerProgressEvent, ScanStatusDto,
+        IndexerProgressEvent, IndexerSettingsDto, ScanStatusDto, SourceKind,
     },
     db::Database,
+    dropbox::{account::DropboxConnector, oauth},
     error::IpcError,
     pipeline::{
-        run_graphics_scan, run_pending_passes, run_pending_taxonomy, GraphicsPasses, Pass1Stats,
-        PauseGate, PipelineSink, GRAPHICS_INVENTORY_LABEL, TAXONOMY_LABEL,
+        run_dropbox_pass1, run_dropbox_pass2, run_dropbox_pass3, run_graphics_scan,
+        run_pending_passes, run_pending_taxonomy, GraphicsPasses, Pass1Stats, PauseGate,
+        PipelineSink, DROPBOX_GEOMETRY_LABEL, DROPBOX_INVENTORY_LABEL, GRAPHICS_INVENTORY_LABEL,
+        TAXONOMY_LABEL,
     },
     scanner::attr_guard::OsMetadataInspector,
     thumbs::renderer::MeshThumbnailRenderer,
@@ -30,6 +38,10 @@ struct Service {
     db: Arc<Database>,
     cache: PathBuf,
     renderer: Arc<dyn MeshThumbnailRenderer>,
+    dropbox: Option<DropboxConnector>,
+    config: ConfigStore,
+    cloud_render_enabled: AtomicBool,
+    oauth: Mutex<Option<CancellationToken>>,
     // Serialize source selection and removal without blocking progress/status readers on the DB.
     source_gate: Mutex<()>,
     state: Mutex<ScanState>,
@@ -46,6 +58,7 @@ struct ActiveSource {
     token: Arc<CancellationToken>,
     gate: Arc<PauseGate>,
     work: SourceWork,
+    cloud_render_requested: bool,
     running: bool,
     progress: Option<IndexerProgressEvent>,
 }
@@ -53,13 +66,16 @@ struct ActiveSource {
 #[derive(Clone, Copy)]
 enum SourceWork {
     Inventory,
+    Dropbox,
+    DropboxRender,
     Startup { taxonomy: bool, graphics: bool },
 }
 
 impl SourceWork {
     fn pass(self) -> IndexerPass {
         match self {
-            Self::Inventory => IndexerPass::Inventory,
+            Self::Inventory | Self::Dropbox => IndexerPass::Inventory,
+            Self::DropboxRender => IndexerPass::Geometry,
             Self::Startup { .. } => IndexerPass::Metadata,
         }
     }
@@ -67,6 +83,8 @@ impl SourceWork {
     fn label(self) -> &'static str {
         match self {
             Self::Inventory => GRAPHICS_INVENTORY_LABEL,
+            Self::Dropbox => DROPBOX_INVENTORY_LABEL,
+            Self::DropboxRender => DROPBOX_GEOMETRY_LABEL,
             Self::Startup { taxonomy: true, .. } => TAXONOMY_LABEL,
             Self::Startup { .. } => "Passata 2/3 — Ripresa anteprime",
         }
@@ -85,15 +103,69 @@ impl ScannerService {
         db: Arc<Database>,
         cache: PathBuf,
         renderer: Arc<dyn MeshThumbnailRenderer>,
+        dropbox: Option<DropboxConnector>,
+        config: ConfigStore,
     ) -> Self {
+        let cloud_render_enabled = AtomicBool::new(config.load().render_cloud_stl_in_ram);
         Self(Arc::new(Service {
             db,
             cache,
             renderer,
+            dropbox,
+            config,
+            cloud_render_enabled,
+            oauth: Mutex::default(),
             source_gate: Mutex::new(()),
             state: Mutex::default(),
             released: Condvar::new(),
         }))
+    }
+
+    pub(crate) fn settings(&self) -> IndexerSettingsDto {
+        IndexerSettingsDto {
+            render_cloud_stl_in_ram: self.0.cloud_render_enabled.load(Ordering::Acquire),
+        }
+    }
+
+    pub(crate) fn set_cloud_ram_render_enabled(
+        &self,
+        enabled: bool,
+        emit: impl FnMut(ScanEvent) + Send + 'static,
+    ) -> Result<IndexerSettingsDto, IpcError> {
+        let _gate = self.source_gate();
+        let mut state = self.state();
+        let sources = if enabled && self.0.dropbox.is_some() {
+            self.0.db.sources_with_pending_cloud_render()?
+        } else {
+            Vec::new()
+        };
+        self.0
+            .config
+            .save(IndexerSettings {
+                render_cloud_stl_in_ram: enabled,
+            })
+            .map_err(|_| IpcError::InternalError)?;
+        let was_enabled = self.0.cloud_render_enabled.swap(enabled, Ordering::AcqRel);
+        if enabled && !was_enabled {
+            // A scan may already have passed its last toggle check but still own the source.
+            for active in state.active.values_mut() {
+                if matches!(active.work, SourceWork::Dropbox | SourceWork::DropboxRender) {
+                    active.cloud_render_requested = true;
+                }
+            }
+        }
+        drop(state);
+        if enabled {
+            self.schedule(
+                sources
+                    .into_iter()
+                    .map(|id| (id, SourceWork::DropboxRender))
+                    .collect(),
+                None,
+                emit,
+            )?;
+        }
+        Ok(self.settings())
     }
 
     pub(crate) fn add(&self, path: &Path, name: Option<&str>) -> Result<i64, IpcError> {
@@ -101,34 +173,133 @@ impl ScannerService {
         self.0.db.add_local_source(path, name)
     }
 
+    fn dropbox(&self) -> Result<&DropboxConnector, IpcError> {
+        self.dropbox_connector().ok_or(IpcError::DropboxAuthFailed)
+    }
+
+    pub(crate) fn dropbox_connector(&self) -> Option<&DropboxConnector> {
+        self.0.dropbox.as_ref()
+    }
+
+    pub(crate) fn dropbox_status(&self) -> Result<DropboxAccountStatusDto, IpcError> {
+        if let Some(connector) = &self.0.dropbox {
+            connector.status(&self.0.db)
+        } else {
+            let account_id = self.0.db.dropbox_account_id()?;
+            Ok(DropboxAccountStatusDto {
+                connected: false,
+                needs_reauth: account_id.is_some(),
+                account_id,
+                account_email: None,
+            })
+        }
+    }
+
+    pub(crate) fn connect_dropbox(
+        &self,
+        cancel: CancellationToken,
+    ) -> Result<DropboxConnectResultDto, IpcError> {
+        let connector = self.dropbox()?;
+        let client_id = oauth::client_id()?;
+        let reservation = {
+            let _gate = self.source_gate();
+            let mut active = self.0.oauth.lock().map_err(|_| IpcError::InternalError)?;
+            if active.is_some() {
+                return Err(IpcError::DropboxAuthFailed);
+            }
+            *active = Some(cancel.clone());
+            OAuthReservation(&self.0.oauth)
+        };
+        let session = oauth::authorize(connector.client(), &client_id, &cancel, |url| {
+            open::that_detached(url.as_str()).map_err(|_| IpcError::DropboxAuthFailed)
+        })?;
+        let _gate = self.source_gate();
+        if cancel.is_cancelled() {
+            return Err(IpcError::DropboxAuthFailed);
+        }
+        connector.save_authorization(&self.0.db, &session)?;
+        drop(reservation);
+        Ok(DropboxConnectResultDto {
+            account_email: session.account_email,
+        })
+    }
+
+    pub(crate) fn disconnect_dropbox(&self) -> Result<(), IpcError> {
+        let _gate = self.source_gate();
+        self.cancel_oauth();
+        let ids: Vec<_> = self
+            .state()
+            .active
+            .iter()
+            .filter_map(|(&id, source)| {
+                matches!(source.work, SourceWork::Dropbox | SourceWork::DropboxRender).then_some(id)
+            })
+            .collect();
+        for id in &ids {
+            self.cancel(Some(*id));
+        }
+        let state = self
+            .0
+            .released
+            .wait_while(self.state(), |state| {
+                ids.iter().any(|id| state.active.contains_key(id))
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(state);
+        self.dropbox()?.disconnect(&self.0.db)
+    }
+
+    fn cancel_oauth(&self) {
+        if let Some(token) = self
+            .0
+            .oauth
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+        {
+            token.cancel();
+        }
+    }
+
+    pub(crate) fn browse_dropbox(
+        &self,
+        parent: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<DropboxRemoteFolderDto>, IpcError> {
+        self.dropbox()?.browse(parent, cancel)
+    }
+
+    pub(crate) fn add_dropbox(&self, path: &str, name: Option<&str>) -> Result<i64, IpcError> {
+        let _gate = self.source_gate();
+        self.dropbox()?.add_source(&self.0.db, path, name)
+    }
+
     pub(crate) fn start(
         &self,
         source_id: Option<i64>,
         emit: impl FnMut(ScanEvent) + Send + 'static,
     ) -> Result<(), IpcError> {
-        use meshcatalog_core::contracts::SourceKind;
-
         let _gate = self.source_gate();
-        let sources = self
+        let sources: BTreeMap<_, _> = self
             .0
             .db
             .list_sources()?
             .into_iter()
-            .filter(|s| s.kind == SourceKind::LocalDir);
-        let ids: Vec<_> = sources
-            .map(|s| s.id)
-            .filter(|id| source_id.is_none_or(|selected| selected == *id))
+            .filter(|s| source_id.is_none_or(|selected| selected == s.id))
+            .map(|s| {
+                (
+                    s.id,
+                    match s.kind {
+                        SourceKind::LocalDir => SourceWork::Inventory,
+                        SourceKind::Dropbox => SourceWork::Dropbox,
+                    },
+                )
+            })
             .collect();
-        if source_id.is_some() && ids.is_empty() {
+        if source_id.is_some() && sources.is_empty() {
             return Err(IpcError::SourceNotFound);
         }
-        self.schedule(
-            ids.into_iter()
-                .map(|id| (id, SourceWork::Inventory))
-                .collect(),
-            source_id,
-            emit,
-        )
+        self.schedule(sources, source_id, emit)
     }
 
     pub(crate) fn resume_pending_at_startup(
@@ -136,21 +307,39 @@ impl ScannerService {
         emit: impl FnMut(ScanEvent) + Send + 'static,
     ) -> Result<(), IpcError> {
         let _gate = self.source_gate();
+        let local: BTreeSet<_> = self
+            .0
+            .db
+            .list_sources()?
+            .into_iter()
+            .filter(|s| s.kind == SourceKind::LocalDir)
+            .map(|s| s.id)
+            .collect();
         let mut sources = BTreeMap::<i64, (bool, bool)>::new();
         for id in self.0.db.sources_with_pending_taxonomy()? {
-            sources.entry(id).or_default().0 = true;
+            if local.contains(&id) {
+                sources.entry(id).or_default().0 = true;
+            }
         }
         for id in self.0.db.sources_with_pending_graphics()? {
-            sources.entry(id).or_default().1 = true;
+            if local.contains(&id) {
+                sources.entry(id).or_default().1 = true;
+            }
         }
-        self.schedule(
-            sources
-                .into_iter()
-                .map(|(id, (taxonomy, graphics))| (id, SourceWork::Startup { taxonomy, graphics }))
-                .collect(),
-            None,
-            emit,
-        )
+        let mut work: BTreeMap<_, _> = sources
+            .into_iter()
+            .map(|(id, (taxonomy, graphics))| (id, SourceWork::Startup { taxonomy, graphics }))
+            .collect();
+        if self.0.dropbox.is_some() && self.settings().render_cloud_stl_in_ram {
+            work.extend(
+                self.0
+                    .db
+                    .sources_with_pending_cloud_render()?
+                    .into_iter()
+                    .map(|id| (id, SourceWork::DropboxRender)),
+            );
+        }
+        self.schedule(work, None, emit)
     }
 
     fn schedule(
@@ -161,7 +350,8 @@ impl ScannerService {
     ) -> Result<(), IpcError> {
         let mut state = self.state();
         if sources.iter().any(|(id, work)| {
-            matches!(work, SourceWork::Inventory) && state.active.contains_key(id)
+            matches!(work, SourceWork::Inventory | SourceWork::Dropbox)
+                && state.active.contains_key(id)
         }) {
             return Err(IpcError::ScanAlreadyRunning);
         }
@@ -183,6 +373,7 @@ impl ScannerService {
                     token,
                     gate: Arc::new(PauseGate::default()),
                     work,
+                    cloud_render_requested: false,
                     running: false,
                     progress: None,
                 },
@@ -250,7 +441,14 @@ impl ScannerService {
             .wait_while(self.state(), |state| state.active.contains_key(&source_id))
             .unwrap_or_else(PoisonError::into_inner);
         drop(state);
-        self.0.db.remove_source(source_id)
+        if let Some(connector) = &self.0.dropbox {
+            if connector.remove_source(&self.0.db, source_id)? {
+                self.cancel_oauth();
+            }
+        } else {
+            self.0.db.remove_source(source_id)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn status(&self) -> ScanStatusDto {
@@ -288,6 +486,14 @@ impl ScannerService {
 
     fn state(&self) -> MutexGuard<'_, ScanState> {
         self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+struct OAuthReservation<'a>(&'a Mutex<Option<CancellationToken>>);
+
+impl Drop for OAuthReservation<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }
 
@@ -333,6 +539,7 @@ impl Job {
         while let Some((&id, token)) = self.pending.first_key_value() {
             let reservation = self.service.state().reservation(id, token).map(|source| {
                 source.running = true;
+                source.cloud_render_requested = false;
                 (source.work, source.gate.clone())
             });
             let Some((work, gate)) = reservation else {
@@ -375,6 +582,47 @@ impl Job {
                         }
                     })
                 }
+                SourceWork::Dropbox => self.service.dropbox().and_then(|connector| {
+                    let mut stats =
+                        run_dropbox_pass1(&service.db, id, connector, token, &gate, &mut sink)?;
+                    if !stats.cancelled && stats.errors_count == 0 {
+                        run_dropbox_pass2(
+                            &service.db,
+                            id,
+                            connector,
+                            &service.cache,
+                            token,
+                            &gate,
+                            &mut sink,
+                        )?;
+                        run_dropbox_pass3(
+                            &service.db,
+                            id,
+                            connector,
+                            token,
+                            &mut sink,
+                            graphics,
+                            &service.cloud_render_enabled,
+                        )?;
+                        stats.cancelled = token.is_cancelled();
+                    }
+                    Ok(stats)
+                }),
+                SourceWork::DropboxRender => self.service.dropbox().and_then(|connector| {
+                    run_dropbox_pass3(
+                        &service.db,
+                        id,
+                        connector,
+                        token,
+                        &mut sink,
+                        graphics,
+                        &service.cloud_render_enabled,
+                    )?;
+                    Ok(Pass1Stats {
+                        cancelled: token.is_cancelled(),
+                        ..Pass1Stats::default()
+                    })
+                }),
                 SourceWork::Inventory => run_graphics_scan(
                     &service.db,
                     id,
@@ -397,7 +645,19 @@ impl Job {
                     recoverable: false,
                 }),
             }
-            self.service.state().release(id, token);
+            {
+                let mut state = self.service.state();
+                if let Some(active) = state.reservation(id, token) {
+                    if active.cloud_render_requested
+                        && !token.is_cancelled()
+                        && service.cloud_render_enabled.load(Ordering::Acquire)
+                    {
+                        active.work = SourceWork::DropboxRender;
+                        continue;
+                    }
+                }
+                state.release(id, token);
+            }
             self.pending.remove(&id);
             self.service.0.released.notify_all();
         }
@@ -460,7 +720,126 @@ mod tests {
             db.clone(),
             initialize_cache(&root.join("app")).unwrap(),
             Arc::new(MockThumbnailRenderer),
+            None,
+            ConfigStore::new(root),
         )
+    }
+
+    #[test]
+    fn enabling_persists_and_queues_only_pass3_for_an_indexed_dropbox_source() {
+        use meshcatalog_core::dropbox::{
+            reqwest_client::ReqwestDropboxClient, secret_store::InMemorySecretStore,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = Arc::new(Database::open(&root.join("catalog.db")).unwrap());
+        let id = db.add_dropbox_source("dbid:test", "/Remote", None).unwrap();
+        db.with_writer(|c| {
+            c.execute("UPDATE sources SET cursor_token='synced' WHERE id=?1", [id])?;
+            c.execute("INSERT INTO models(id,source_id,canonical_uri,container_kind,display_title,raw_name,updated_at) VALUES (10,?1,'dropbox:///Remote/large.stl','single_file','Large','large.stl',0)", [id])?;
+            c.execute("INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,dropbox_rev,geometry_state,preview_state) VALUES (10,?1,'dropbox:///Remote/large.stl','large.stl','large.stl','stl','dropbox_remote',104857601,'rev','pending','not_applicable')", [id])?;
+            Ok(())
+        }).unwrap();
+        let service = ScannerService::new(
+            db.clone(),
+            initialize_cache(&root).unwrap(),
+            Arc::new(MockThumbnailRenderer),
+            Some(DropboxConnector::new(
+                Arc::new(ReqwestDropboxClient::new(None).unwrap()),
+                Arc::new(InMemorySecretStore::default()),
+            )),
+            ConfigStore::new(&root),
+        );
+        assert!(!service.settings().render_cloud_stl_in_ram);
+        let (tx, rx) = mpsc::channel();
+        assert!(
+            service
+                .set_cloud_ram_render_enabled(true, move |event| tx.send(event).unwrap())
+                .unwrap()
+                .render_cloud_stl_in_ram
+        );
+        let mut saw_geometry = false;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ScanEvent::Progress(event) => {
+                    assert_eq!(event.pass, IndexerPass::Geometry);
+                    saw_geometry = true;
+                }
+                ScanEvent::Error(event) => panic!("{}", event.message),
+                ScanEvent::Completed(_) => break,
+                ScanEvent::BatchUpdated(_) => (),
+            }
+        }
+        assert!(saw_geometry);
+        assert!(ConfigStore::new(&root).load().render_cloud_stl_in_ram);
+        assert!(db.sources_with_pending_cloud_render().unwrap().is_empty());
+        assert!(
+            !service
+                .set_cloud_ram_render_enabled(false, |_| unreachable!())
+                .unwrap()
+                .render_cloud_stl_in_ram
+        );
+        assert!(!ConfigStore::new(&root).load().render_cloud_stl_in_ram);
+    }
+
+    #[test]
+    fn disconnect_cancels_and_releases_dropbox_work_before_marking_unavailable() {
+        use meshcatalog_core::{
+            contracts::SourceStatus,
+            dropbox::{reqwest_client::ReqwestDropboxClient, secret_store::InMemorySecretStore},
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = Arc::new(Database::open(&root.join("catalog.db")).unwrap());
+        let id = db.add_dropbox_source("dbid:test", "/Remote", None).unwrap();
+        let service = ScannerService::new(
+            db.clone(),
+            initialize_cache(&root.join("app")).unwrap(),
+            Arc::new(MockThumbnailRenderer),
+            Some(DropboxConnector::new(
+                Arc::new(ReqwestDropboxClient::new(None).unwrap()),
+                Arc::new(InMemorySecretStore::default()),
+            )),
+            ConfigStore::new(&root),
+        );
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        service
+            .start(Some(id), move |event| match event {
+                ScanEvent::Progress(progress) if progress.processed == 0 => {
+                    entered_tx.send(progress).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                ScanEvent::Completed(event) => {
+                    done_tx.send(event).unwrap();
+                }
+                _ => (),
+            })
+            .unwrap();
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(entered.phase_label, DROPBOX_INVENTORY_LABEL);
+        let token = service.state().active.get(&id).unwrap().token.clone();
+        std::thread::scope(|scope| {
+            let disconnect = scope.spawn(|| service.disconnect_dropbox());
+            let start = Instant::now();
+            while !token.is_cancelled() && start.elapsed() < Duration::from_secs(2) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            release_tx.send(()).unwrap();
+            disconnect.join().unwrap().unwrap();
+        });
+        assert!(
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .cancelled
+        );
+        assert_eq!(
+            db.list_sources().unwrap()[0].status,
+            SourceStatus::Unavailable
+        );
+        assert!(!service.status().is_running);
     }
 
     #[test]

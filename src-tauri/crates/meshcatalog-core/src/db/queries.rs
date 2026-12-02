@@ -19,7 +19,10 @@ use crate::{
     },
 };
 
-use super::{Database, StoredScrubItem, FOLDER_MOSAIC_LIMIT, FOLDER_SCRUB_LIMIT};
+use super::{
+    sources::source_kind_from_row, Database, StoredScrubItem, FOLDER_MOSAIC_LIMIT,
+    FOLDER_SCRUB_LIMIT,
+};
 
 const SOURCE_SCOPE: &str = "(?2 IS NULL OR i.source_id=?2)
     AND (?3 IS NULL OR i.source_id IN (SELECT id FROM sources WHERE kind=?3))";
@@ -29,7 +32,7 @@ const SUBTREE: &str = "WITH RECURSIVE subtree(id,source_id) AS (
 ) ";
 const MODEL_COLUMNS: &str = "i.id,i.source_id,i.folder_id,i.container_kind,i.canonical_uri,i.display_title,
     i.raw_name,i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,s.root_uri,
-    t.id,t.origin,t.frame_count,t.width,t.height";
+    t.id,t.origin,t.frame_count,t.width,t.height,s.kind";
 const FILE_COLUMNS: &str =
     "i.id,i.model_id,i.source_id,i.folder_id,i.parent_archive_id,p.filename,i.uri,
     i.rel_path,i.filename,i.ext,i.storage_state,i.size_bytes,i.mtime_unix,s.root_uri,p.uri,
@@ -140,9 +143,10 @@ impl Database {
             let tx = conn.unchecked_transaction()?;
             let mut detail = tx.query_row(
                 "SELECT i.id,i.source_id,s.name,i.container_kind,i.canonical_uri,i.display_title,i.raw_name,
-                  i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,t.id,t.origin,t.frame_count,t.width,t.height
+                  i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,t.id,t.origin,t.frame_count,t.width,t.height,s.kind
                  FROM models i JOIN sources s ON s.id=i.source_id LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id WHERE i.id=?1", [model_id], |row| Ok(ModelDetailDto {
                     id: row.get(0)?, source_id: row.get(1)?, source_name: row.get(2)?, container_kind: container(row, 3)?,
+                    source_kind: source_kind_from_row(row, 17)?,
                     canonical_uri: row.get(4)?, display_title: row.get(5)?, raw_name: row.get(6)?,
                     primary_ext: row.get(7)?, has_cloud_placeholder: row.get(8)?, file_count: row.get(9)?,
                     total_bytes: row.get(10)?, updated_at: row.get(11)?, hero_thumbnail: thumbnail(row, 12)?, files: Vec::new(), tags: Vec::new(),
@@ -674,6 +678,7 @@ fn model_card(row: &Row<'_>) -> rusqlite::Result<ModelCardDto> {
         id: row.get(0)?,
         source_id: row.get(1)?,
         folder_id: row.get(2)?,
+        source_kind: source_kind_from_row(row, 18)?,
         container_kind: container(row, 3)?,
         canonical_uri: uri,
         display_title: row.get(5)?,

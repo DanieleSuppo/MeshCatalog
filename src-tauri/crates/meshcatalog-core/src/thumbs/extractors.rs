@@ -20,8 +20,8 @@ use crate::{
 };
 
 const MIB: u64 = 1024 * 1024;
-const IMAGE_LIMIT: u64 = 50 * MIB;
-const LYCHEE_LIMIT: u64 = 32 * MIB;
+pub(crate) const IMAGE_LIMIT: u64 = 50 * MIB;
+pub(crate) const LYCHEE_LIMIT: u64 = 32 * MIB;
 
 pub(crate) enum Preview {
     Thumbnail {
@@ -75,7 +75,7 @@ pub(crate) fn extract_preview(
     if asset.storage == "cloud_placeholder" {
         return Ok(Preview::NotApplicable);
     }
-    let (origin, key, bytes, format, mut rank) = match asset.ext.as_str() {
+    let (origin, key, bytes, format, rank) = match asset.ext.as_str() {
         "jpg" | "jpeg" | "png" | "webp" => {
             if ignored_name(&asset.filename) || asset.size > IMAGE_LIMIT {
                 return Ok(Preview::Skipped);
@@ -131,8 +131,89 @@ pub(crate) fn extract_preview(
         _ => return Ok(Preview::NotApplicable),
     };
 
-    if origin == "creator_image" {
-        let (w, h) = image_reader(&bytes, format)
+    cache_preview(db, cache, (origin, key), &bytes, format, rank).map_err(Into::into)
+}
+
+pub(crate) fn remote_thumbnail(
+    db: &Database,
+    cache: &Path,
+    bytes: &[u8],
+) -> Result<Preview, IpcError> {
+    let format = image::guess_format(bytes).map_err(corrupt)?;
+    if !matches!(
+        format,
+        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+    ) {
+        return Err(IpcError::CorruptMeshOrAsset);
+    }
+    cache_preview(
+        db,
+        cache,
+        ("dropbox_thumb", "dropbox_thumb"),
+        bytes,
+        format,
+        0,
+    )
+}
+
+pub(crate) fn remote_preview(
+    db: &Database,
+    cache: &Path,
+    ext: &str,
+    bytes: &[u8],
+    first_plate: bool,
+) -> Result<Preview, IpcError> {
+    let lys;
+    let (keys, bytes, format, rank) = match ext {
+        "3mf" => (
+            ("3mf_plate", "3mf_plate"),
+            bytes,
+            ImageFormat::Png,
+            i64::from(first_plate),
+        ),
+        "lys_png" => (("lys_preview", "lys_preview"), bytes, ImageFormat::Png, 0),
+        "lys" => {
+            let Some(png) = lychee_preview(bytes)? else {
+                return Ok(Preview::NotApplicable);
+            };
+            lys = png;
+            (
+                ("lys_preview", "lys_preview"),
+                lys.as_slice(),
+                ImageFormat::Png,
+                0,
+            )
+        }
+        "lyt" => {
+            let content = lychee_layout(bytes)?;
+            let refs = layout_references(content.as_deref().unwrap_or(bytes));
+            return if refs.is_empty() {
+                Ok(Preview::NotApplicable)
+            } else {
+                Ok(Preview::References(refs))
+            };
+        }
+        "jpg" | "jpeg" | "png" | "webp" => (
+            ("creator_image", "img"),
+            bytes,
+            ImageFormat::from_extension(ext).ok_or(IpcError::CorruptMeshOrAsset)?,
+            0,
+        ),
+        _ => return Ok(Preview::NotApplicable),
+    };
+    cache_preview(db, cache, keys, bytes, format, rank)
+}
+
+fn cache_preview(
+    db: &Database,
+    cache: &Path,
+    (origin, key): (&'static str, &str),
+    bytes: &[u8],
+    format: ImageFormat,
+    mut rank: i64,
+) -> Result<Preview, IpcError> {
+    if matches!(origin, "creator_image" | "dropbox_thumb") {
+        let (w, h) = image_reader(bytes, format)
             .into_dimensions()
             .map_err(corrupt)?;
         if w < 48
@@ -144,11 +225,11 @@ pub(crate) fn extract_preview(
         }
         rank = i64::from(w) * i64::from(h);
     }
-    let key = format!("{key}:{}", blake3::hash(&bytes).to_hex());
+    let key = format!("{key}:{}", blake3::hash(bytes).to_hex());
     let image = match lookup_cached_image(db, cache, &key)? {
         Some(image) => image,
         None => {
-            let decoded = image_reader(&bytes, format).decode().map_err(corrupt)?;
+            let decoded = image_reader(bytes, format).decode().map_err(corrupt)?;
             let thumb = decoded
                 .resize(256, 256, image::imageops::FilterType::Triangle)
                 .into_rgba8();
@@ -201,16 +282,19 @@ pub(crate) fn ignored_name(filename: &str) -> bool {
     })
 }
 
-fn plate(reader: impl Read + Seek) -> Result<Option<(Vec<u8>, bool)>, IpcError> {
+pub(crate) fn plate_number(name: &str) -> Option<u32> {
+    name.strip_prefix("Metadata/plate_")?
+        .strip_suffix(".png")?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn plate(reader: impl Read + Seek) -> Result<Option<(Vec<u8>, bool)>, IpcError> {
     let mut zip = ZipArchive::new(reader).map_err(corrupt)?;
     let name = zip
         .file_names()
         .filter_map(|name| {
-            let num = name
-                .strip_prefix("Metadata/plate_")?
-                .strip_suffix(".png")?
-                .parse::<u32>()
-                .ok()?;
+            let num = plate_number(name)?;
             Some((num != 1, num, name))
         })
         .min()
@@ -226,7 +310,7 @@ fn plate(reader: impl Read + Seek) -> Result<Option<(Vec<u8>, bool)>, IpcError> 
     )))
 }
 
-fn lychee_preview(bytes: &[u8]) -> Result<Option<Vec<u8>>, IpcError> {
+pub(crate) fn lychee_preview(bytes: &[u8]) -> Result<Option<Vec<u8>>, IpcError> {
     if let Ok(mut zip) = ZipArchive::new(Cursor::new(bytes)) {
         let name = zip
             .file_names()

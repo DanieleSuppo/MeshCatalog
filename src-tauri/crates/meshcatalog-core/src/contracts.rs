@@ -17,9 +17,10 @@ pub enum SourceFilter {
     Dropbox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
+    #[default]
     LocalDir,
     Dropbox,
 }
@@ -63,6 +64,35 @@ pub struct SourceDto {
     pub last_scan_at: Option<i64>,
     pub model_count: i64,
     pub file_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropboxConnectResultDto {
+    pub account_email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropboxAccountStatusDto {
+    pub connected: bool,
+    pub account_id: Option<String>,
+    pub account_email: Option<String>,
+    pub needs_reauth: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropboxRemoteFolderDto {
+    pub name: String,
+    pub path_display: String,
+    pub path_normalized: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerSettingsDto {
+    pub render_cloud_stl_in_ram: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +247,8 @@ pub struct GeometryMetricsDto {
 pub struct ModelCardDto {
     pub id: i64,
     pub source_id: i64,
+    #[serde(default)]
+    pub source_kind: SourceKind,
     pub folder_id: Option<i64>,
     pub container_kind: ContainerKind,
     pub canonical_uri: String,
@@ -301,6 +333,8 @@ pub struct FacetCount {
 pub struct ModelDetailDto {
     pub id: i64,
     pub source_id: i64,
+    #[serde(default)]
+    pub source_kind: SourceKind,
     pub source_name: String,
     pub container_kind: ContainerKind,
     pub canonical_uri: String,
