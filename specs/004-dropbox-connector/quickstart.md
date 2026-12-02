@@ -83,6 +83,10 @@ Questa guida definisce i prerequisiti, i comandi eseguibili di verifica automati
 
 **Gate WSL2 della correzione:** Rust 1.100.0, Node 22.23.2. `cargo fmt --all --check`, Clippy core `--locked --all-targets -- -D warnings`, test core `--locked` (**180 passati, 1 ignorato GPU**), `npm test` (**63/63**) e `npm run build` riusciti. Nessun `openssl-sys` nell'albero Cargo core (`normal,build`). Restano i warning non bloccanti Three.js nei test e dimensione chunk in Vite; il viewport resta caricato a richiesta. Recheck indipendente T037 e prova Windows con Dropbox reale T038 ancora aperti.
 
+**Chiusura review T037:** il recheck indipendente su `bab0483` ha verificato la richiesta esplicita di cancellazioni sia all’avvio sia dopo reset del cursore. Il test di regressione ora verifica anche l’ultima `list_folder` emessa dopo reset (suite sync 4/4). Il picker resta non ricorsivo e non richiede voci cancellate.
+
+**Gate automatico Windows su `bab0483`:** clone NTFS isolato, target nativo MSVC. `npm ci` e `cargo check --locked` workspace riusciti. Primo `cargo test --locked`: ricerca `Files "filamento"` in 102,5871 ms contro il limite di 100 ms. Secondo run workspace: 190 passati, 1 ignorato (GPU). Test DPAPI passato con credenziali sintetiche. Smoke Tauri: finestra MeshCatalog e WebView2 attivi, Vite HTTP 200; uscita pulita. Il budget di ricerca non è dimostrato in modo stabile. T038 resta aperto: nessun account reale o cartella Dropbox locale utilizzati; scenari A–E e prestazioni UI reali non verificati.
+
 ## 3. Checklist di Collaudo Nativo Windows 10/11 (`x86_64-pc-windows-msvc`)
 
 Eseguire su Windows nativo dopo `git pull` su directory NTFS locale fuori da Dropbox:

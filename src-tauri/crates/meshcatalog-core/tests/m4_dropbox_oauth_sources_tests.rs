@@ -370,6 +370,10 @@ fn pass1_initial_delta_rollback_reset_and_offline_catalog() {
     assert_eq!(run(&mut sink).unwrap().files_indexed, 1);
     assert_eq!(cursor().as_deref(), Some("reset"));
     assert_eq!(
+        client.calls.lock().unwrap().last(),
+        Some(&Call::List("/Collection".into(), true, true, 2000))
+    );
+    assert_eq!(
         &client.calls.lock().unwrap()[..2],
         &[
             Call::List("/Collection".into(), true, true, 2000),
