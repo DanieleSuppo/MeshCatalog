@@ -1,0 +1,141 @@
+# Tauri IPC Contracts: Connettore Diretto Dropbox "Zero-Explosion" (`004-dropbox-connector`)
+
+**Branch**: `004-dropbox-connector` | **Date**: 2026-12-02  
+**M3 Baseline**: [specs/003-taxonomy-smart-folders/contracts/tauri-ipc.md](../003-taxonomy-smart-folders/contracts/tauri-ipc.md) | **Master Reference**: [docs/04-UI-UX-AND-IPC.md](../../docs/04-UI-UX-AND-IPC.md)
+
+Questo documento estende in modo strettamente **additivo e retrocompatibile** i contratti Tauri IPC di M1–M3 (`Commands`, DTO `serde camelCase` / enum `snake_case`, eventi asincroni ed errori `IpcErrorCode`) per supportare autenticazione desktop Dropbox OAuth PKCE, selettore cartelle remote, gestione sorgenti Dropbox, impostazione `renderCloudStlInRam`, badge origine unificati e caricamento on-demand in RAM con conferma e cancellazione.
+
+---
+
+## 1. Estensioni ai Tipi Condivisi (`TypeScript <-> Rust serde`)
+
+### 1.1 Nuovi Tipi Dropbox & Impostazioni Indicizzatore (M4)
+
+```typescript
+// Struct Rust: #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
+export interface DropboxConnectResultDto {
+  accountEmail: string;
+}
+
+// Struct Rust: #[derive(Debug, Clone, Serialize, Deserialize)] #[serde(rename_all = "camelCase")]
+export interface DropboxAccountStatusDto {
+  connected: boolean;
+  accountId: string | null;
+  accountEmail: string | null;
+  needsReauth: boolean;
+}
+
+// Struct Rust: #[serde(rename_all = "camelCase")]
+export interface DropboxRemoteFolderDto {
+  name: string;
+  pathDisplay: string;       // es. "/Stampa3D/Resina"
+  pathNormalized: string;    // percorso normalizzato per add_dropbox_source / browse_dropbox_folders
+}
+
+// Struct Rust: #[serde(rename_all = "camelCase")]
+export interface IndexerSettingsDto {
+  renderCloudStlInRam: boolean; // default: false
+}
+```
+
+### 1.2 Estensioni Additive ai DTO Esistenti (M1–M3)
+
+Tutti i campi già presenti in `SourceDto`, `FolderCardDto`, `ModelCardDto`, `ModelDetailDto`, `FileCardDto`, `SearchQuery` e `SearchResultPage` restano invariati nei nomi e nei tipi:
+
+```typescript
+// Enum Rust: aggiungere #[derive(Default)] con #[default] LocalDir per retrocompatibilità serde
+export type SourceKind = 'local_dir' | 'dropbox';
+
+export interface ModelCardDto {
+  // ...tutti i campi M1–M3 invariati...
+  sourceKind: SourceKind; // #[serde(default)] -> 'local_dir' | 'dropbox' (per badge Locale vs Cloud vs Online-Only)
+}
+
+export interface ModelDetailDto {
+  // ...tutti i campi M1–M3 invariati...
+  sourceKind: SourceKind; // #[serde(default)] -> 'local_dir' | 'dropbox'
+}
+```
+
+> [!NOTE]
+> - **Aggiornamento test contrattuali esistenti:** `src-tauri/crates/meshcatalog-core/tests/foundation_contracts.rs` (verifiche `assert_wire` su `SearchItemDto::Model` e `ModelDetailDto`) e `tests/fixtures/catalog.mjs` vanno aggiornati per includere `"sourceKind": "local_dir"`, aggiungendo un test di retrocompatibilità deserializzazione senza `sourceKind` (atteso `SourceKind::LocalDir`) e round-trip `"sourceKind": "dropbox"`.
+> - **`FileCardDto.storageState` per voci dentro `.zip` remoti:** con il fix `effective_storage("zip_entry", Some("dropbox_remote")) -> "dropbox_remote"`, ogni voce dentro un archivio `.zip` residente su Dropbox espone `storageState: 'dropbox_remote'` e `parentArchiveId !== null`, mantenendo `storageState: 'cloud_placeholder'` esclusivamente per i segnaposto NTFS locali *Online-Only*.
+> - **Miniature immutabili:** tutte le miniature Dropbox (`dropbox_thumb`, `creator_image`, `3mf_plate`, `lys_preview`, `wgpu_render`) continuano a essere servite unicamente come `ThumbnailDto` tramite `convertFileSrc(String(thumb.id), "mcthumb")` dalla cache locale `%LOCALAPPDATA%\MeshCatalog\cache\thumbs\`.
+
+---
+
+## 2. Comandi Tauri (`#[tauri::command]`)
+
+### 2.1 Nuovi Comandi M4
+
+| Comando | Input | Output | Comportamento / Invarianti |
+| :--- | :--- | :--- | :--- |
+| `get_dropbox_account_status` | *(nessuno)* | `Promise<DropboxAccountStatusDto>` | Legge lo stato locale della sessione Dropbox (`SecretStore` + sorgenti DB) senza effettuare chiamate di rete bloccanti. |
+| `connect_dropbox_oauth` | *(nessuno)* | `Promise<DropboxConnectResultDto>` (`{ accountEmail: string }`) | Avvia flusso OAuth 2.0 PKCE (`S256`) con browser di sistema + listener HTTP `127.0.0.1:0` (timeout `180 s`, verifica `state`). Scambia il codice, salva `DropboxSession` in `SecretStore` (DPAPI sotto `%LOCALAPPDATA%\MeshCatalog`), verifica regola account singolo se già esistono sorgenti Dropbox (`DROPBOX_AUTH_FAILED` se account diverso; se stesso `accountId`, ripristina eventuali sorgenti `unavailable` a `idle`). |
+| `disconnect_dropbox_account` | *(nessuno)* | `Promise<void>` | Cancella eventuali scansioni Dropbox attive, revoca il token via `/2/auth/token/revoke` (best-effort se offline), elimina la sessione da `SecretStore` e imposta eventuali sorgenti Dropbox residue su `unavailable` preservando i dati già indicizzati e in cache. |
+| `browse_dropbox_folders` | `{ parentPath?: string }` | `Promise<DropboxRemoteFolderDto[]>` | Elenca non ricorsivamente (`recursive: false`) le sole sottocartelle immediate di `parentPath` (`""` per la radice spazio Dropbox) tramite `list_folder` + `/continue`, senza scrivere nulla su SQLite né indicizzare file. Richiede sessione valida (`DROPBOX_AUTH_REQUIRED`). |
+| `add_dropbox_source` | `{ remotePath: string, name?: string }` | `Promise<number>` | Registra `"dropbox://root"` (se `remotePath` è `""` o `"/"`) oppure `"dropbox:///<percorso>"` associandola all'`accountId` attivo; impedisce radici duplicate/incluse/sovrapposte (`SOURCE_OVERLAP`). Restituisce `sourceId`. |
+| `get_indexer_settings` | *(nessuno)* | `Promise<IndexerSettingsDto>` | Restituisce le impostazioni correnti da `%LOCALAPPDATA%\MeshCatalog\config.json` (`renderCloudStlInRam: false` di default). |
+| `set_cloud_ram_render_enabled` | `{ enabled: boolean }` | `Promise<IndexerSettingsDto>` | Persiste `renderCloudStlInRam` in `config.json` e aggiorna l'`AtomicBool` attivo. Se `enabled === false`, impedisce l'avvio di nuovi download Passata 3 su Dropbox; se `enabled === true` su sorgenti Dropbox già indicizzate, accoda automaticamente in background Passata 3 per i soli modelli cloud scoperti (`hero_thumb_id IS NULL`). |
+| `cancel_viewer_fetch` | `{ fileId: number }` | `Promise<void>` | Segnala il `CancellationToken` di un trasferimento on-demand `load_mesh_bytes_for_viewer` / `load_image_for_viewer` ancora in corso per `fileId` alla chiusura/cambio di Inspector o QuickLook (`FR-013`). |
+
+### 2.2 Comandi Esistenti Estesi in M4
+
+| Comando | Estensione M4 | Comportamento / Invarianti |
+| :--- | :--- | :--- |
+| `remove_source` | Pulizia sessione sull'ultima sorgente Dropbox | Elimina i record SQLite + FTS5 della sorgente (senza toccare file locali né remoti). Se la sorgente rimossa era `kind === 'dropbox'` e non restano altre sorgenti Dropbox, revoca/elimina automaticamente anche la sessione in `SecretStore` (`FR-001`). |
+| `start_index_scan` | Supporto sorgenti `kind = 'dropbox'` | Avvia Passata 1 (`list_folder` iniziale o `list_folder/continue` incrementale con `cursor_token`), Passata 2 (`HTTP Range` `.zip`/`.3mf`, `get_thumbnail_batch`, `.lys`/`.lyt`, tassonomia, riconciliazione impronte `dropbox:`) e Passata 3 (solo se `renderCloudStlInRam === true`). `sourceId` omesso scansiona in sequenza tutte le sorgenti locali e Dropbox. |
+| `validate_viewer_cache` | Stamp deterministico per `dropbox_remote` | Per `cloud_placeholder`: restituisce sempre `CLOUD_PLACEHOLDER_BLOCKED`. Per `dropbox_remote` (sfuso o `zip_entry` remoto): restituisce uno stamp deterministico calcolato dai metadati SQLite (`id`, `size_bytes`, `content_hash`, `dropbox_rev`, coordinate ZIP) con **0** chiamate di rete. |
+| `load_mesh_bytes_for_viewer` | Conferma obbligatoria `allowRemoteFetch` + estrazione RAM / Range | `cloud_placeholder` $\rightarrow$ sempre `CLOUD_PLACEHOLDER_BLOCKED` (**0 byte**).<br>`dropbox_remote`: verifica prima `is_sliced_3mf_name` (`UNSUPPORTED_VIEWER_FORMAT`) e `> 500 MiB` (`MESH_TOO_LARGE_BLOCKED`) dai soli metadati SQLite (**0 byte** trasferiti); se idoneo e `!allowRemoteFetch` $\rightarrow$ `CONFIRMATION_REQUIRED` con `details = '{"sizeBytes":<n>,"reason":"remote_fetch"}'` (**0 byte** trasferiti); se `allowRemoteFetch === true`, verifica `> 100 MiB` (`CONFIRMATION_REQUIRED` `large_size` se `!confirmLarge`), scarica in RAM volatile (via `Range` se dentro `.zip`) in modo cancellabile via `cancel_viewer_fetch`, verifica `> 3M` triangoli (`high_triangle_count` / `MESH_TOO_LARGE_BLOCKED`), converte in `MSH1` e scarta i byte grezzi (**0 byte** su disco). |
+| `load_image_for_viewer` | Parametro opzionale `allowRemoteFetch?: boolean` | Retrocompatibile (il wrapper TS omette `allowRemoteFetch` dal payload `invoke` quando `false`, mantenendo `{ fileId }`). Per `local_resident` / `zip_entry` locale invariato. Per `cloud_placeholder` $\rightarrow$ `CLOUD_PLACEHOLDER_BLOCKED`. Per `dropbox_remote` (immagine sfusa/in `.zip`, `.lys`, `.3mf` plate): verifica `> 50 MiB` (`MESH_TOO_LARGE_BLOCKED`), poi se `!allowRemoteFetch` $\rightarrow$ `CONFIRMATION_REQUIRED` (`reason: "remote_fetch"`, `sizeBytes`) (**0 byte**); se `allowRemoteFetch === true`, scarica/estrae in RAM volatile in modo cancellabile via `cancel_viewer_fetch` (`Range` se dentro `.zip`/`.3mf`), valida dimensioni `<= 8192×8192` e restituisce i byte senza scriverli su disco. |
+| `search_catalog` / `get_folder_tree` / `get_model_detail` | Filtro `'dropbox'` e `sourceKind` | `SourceFilter = 'all' \| 'local' \| 'dropbox'` già supportato lato SQLite; `ModelCardDto` e `ModelDetailDto` espongono `sourceKind` per distinguere `Locale`, `Cloud` (Dropbox) e `Cloud / Online-Only` (NTFS). |
+
+---
+
+## 3. Estensioni ai Codici Errore Strutturati (`IpcErrorCode`)
+
+Estensione retrocompatibile di `IpcErrorCode` in `src-tauri/crates/meshcatalog-core/src/error.rs` e `src/types/catalog.ts`:
+
+```typescript
+export type IpcErrorCode =
+  // M1–M3 invariati
+  | 'SOURCE_NOT_FOUND'
+  | 'SOURCE_UNAVAILABLE'
+  | 'SOURCE_OVERLAP'
+  | 'INVALID_PATH'
+  | 'SCAN_ALREADY_RUNNING'
+  | 'MODEL_NOT_FOUND'
+  | 'DATABASE_ERROR'
+  | 'INTERNAL_ERROR'
+  | 'FILE_NOT_FOUND'
+  | 'CLOUD_PLACEHOLDER_BLOCKED'
+  | 'UNSUPPORTED_VIEWER_FORMAT'
+  | 'CONFIRMATION_REQUIRED'
+  | 'MESH_TOO_LARGE_BLOCKED'
+  | 'CORRUPT_MESH_OR_ASSET'
+  | 'INVALID_TAG'
+  // Estensione M4
+  | 'DROPBOX_AUTH_REQUIRED'
+  | 'DROPBOX_AUTH_FAILED'
+  | 'DROPBOX_RATE_LIMITED'
+  | 'DROPBOX_NETWORK_ERROR'
+  | 'REMOTE_RANGE_UNSUPPORTED';
+```
+
+**Semantica dei nuovi codici:**
+- **`DROPBOX_AUTH_REQUIRED`:** Nessuna sessione Dropbox attiva oppure refresh token rifiutato/revocato (`invalid_grant`). Il catalogo già sincronizzato rimane consultabile; la UI propone *"Riautorizza Dropbox"*.
+- **`DROPBOX_AUTH_FAILED`:** Flusso OAuth PKCE annullato, scaduto (`180 s`), `state` CSRF non valido, Client ID non configurato o tentativo di collegare un secondo `account_id` diverso mentre sono presenti sorgenti Dropbox.
+- **`DROPBOX_RATE_LIMITED`:** Risposta `429 Too Many Requests` persistente oltre i tentativi con backoff/rispetto `Retry-After`.
+- **`DROPBOX_NETWORK_ERROR`:** Connettività assente o timeout/errore 5xx durante operazione Dropbox; in consultazione offline il catalogo già salvato resta intatto (`SC-006`).
+- **`REMOTE_RANGE_UNSUPPORTED`:** Il link temporaneo o l'endpoint non restituisce `206 Partial Content` per una lettura parziale `.zip`/`.3mf`; usato per registrare avvisi recuperabili senza mai scaricare archivi interi.
+- **`CONFIRMATION_REQUIRED` (`details` JSON):** Accanto a `reason: "large_size" | "high_triangle_count"`, M4 usa `reason: "remote_fetch"` (`{"sizeBytes": <u64>, "reason": "remote_fetch"}`) prima di scaricare qualsiasi asset `dropbox_remote` su richiesta esplicita nell'Inspector/QuickLook.
+
+---
+
+## 4. Eventi Asincroni Backend $\rightarrow$ Frontend (`listen`)
+
+I canali M1–M3 (`indexer://progress`, `indexer://batch_updated`, `indexer://error`, `indexer://completed`) restano invariati nella firma e vengono usati uniformemente anche dalle sorgenti `dropbox`:
+- Passata 1 Dropbox: `phaseLabel = "Passata 1/3 — Sincronizzazione Dropbox"` (`pass = 1`).
+- Passata 2 Dropbox: `phaseLabel = "Passata 2/3 — Analisi archivi cloud e copertine"` (`pass = 2`), seguita da `"Passata 2/3 — Classificazione automatica"`.
+- Passata 3 Dropbox (solo con `renderCloudStlInRam === true`): `phaseLabel = "Passata 3/3 — Rendering RAM modelli cloud"` (`pass = 3`).
+- Errori non bloccanti (rate limit, rete assente, archivio remoto cifrato/corrotto, sessione scaduta): emessi su `indexer://error` con `recoverable: true` e associati a `sourceId` senza interrompere le altre sorgenti né cancellare il catalogo.
