@@ -20,7 +20,6 @@ before(async () => {
     calls.push([command, args]);
     if (command === 'validate_viewer_cache') return guard(args);
     assert.equal(command, 'load_mesh_bytes_for_viewer');
-    assert.equal(args.allowRemoteFetch, false);
     return read(args);
   } } };
   server = await createSsrTestServer();
@@ -61,13 +60,34 @@ test('live guard failures evict hot meshes without reading any bytes; known clou
     assert.notEqual(await load(f), mesh);
     assert.equal(loads(), 1);
   }
-  for (const state of ['cloud_placeholder', 'dropbox_remote']) {
+  for (const state of ['cloud_placeholder']) {
     calls.length = 0;
     await assert.rejects(load(file(1, { storageState: state })), e => e.code === 'CLOUD_PLACEHOLDER_BLOCKED');
     assert.deepEqual(calls, []);
     await load(f);
     assert.equal(loads(), 1);
   }
+});
+
+test('Dropbox requires separate remote and size consents, then reuses a guarded warm mesh', async () => {
+  const f = file(1, { storageState: 'dropbox_remote' });
+  read = ({ allowRemoteFetch, confirmLarge, expectedSizeBytes }) => {
+    if (allowRemoteFetch) assert.equal(expectedSizeBytes, 120000000);
+    if (!allowRemoteFetch || !confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', details: JSON.stringify({
+      sizeBytes: 120000000, reason: allowRemoteFetch ? 'large_size' : 'remote_fetch',
+    }) };
+    return msh1();
+  };
+  const remote = await load(f).catch(e => e);
+  assert.equal(JSON.parse(remote.details).reason, 'remote_fetch');
+  const large = await load(f, remote).catch(e => e);
+  assert.equal(JSON.parse(large.details).reason, 'large_size');
+  const mesh = await load(f, large);
+  assert.deepEqual(calls.filter(([cmd]) => cmd === 'load_mesh_bytes_for_viewer').map(([, args]) => [args.allowRemoteFetch, args.confirmLarge]),
+    [[false, false], [true, false], [true, true]]);
+  assert.equal(await load(f), mesh);
+  guard = () => 'new revision';
+  await assert.rejects(load(f, large), e => JSON.parse(e.details).reason === 'remote_fetch');
 });
 
 test('missing live stamp evicts warm data and only allows fresh guarded reads', async () => {

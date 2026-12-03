@@ -24,6 +24,7 @@ Qualsiasi modifica futura **deve rispettare** questi 4 vincoli strutturali:
    - Prima di enumerare cartelle o aprire file su Windows, verificare attributi e tag reparse con lookup Win32 di soli metadati, inclusi radice e antenati. Vedere [guard Win32](./docs/02-ARCHITECTURE.md#21-scudo-anti-idratazione-su-disco-locale-win32-guard).
    - Con `OFFLINE`, `RECALL_ON_OPEN` o `RECALL_ON_DATA_ACCESS`, non enumerare la cartella e non chiamare `File::open` né API Shell per le thumbnail.
    - I file remoti su Dropbox vengono ispezionati esclusivamente tramite le API Dropbox (`list_folder`, `get_thumbnail_batch`, `HTTP Range` sulla Central Directory degli `.zip`/`.3mf`).
+   - `render_cloud_stl_in_ram` abilita solo la generazione automatica delle miniature in Passata 3. Il viewer Dropbox richiede un consenso separato per ogni trasferimento, mostrando la dimensione in MB indipendentemente dallo stato del toggle.
 3. **Zero-Latency Browsing (Separazione 2D / 3D):**
    - La navigazione nelle griglie, alberi cartelle, ricerche e filtri legge **esclusivamente** SQLite e la cache locale di miniature `.webp`. Budget target per frame di scorrimento: **`< 16 ms`**.
    - **Vietato** istanziare contesti WebGL/Three.js o parsare mesh 3D dentro le card della griglia. Il viewer 3D interattivo viene montato **solo su richiesta** nell'Inspector laterale o nel QuickLook (`Spazio`).

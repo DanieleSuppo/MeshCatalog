@@ -40,6 +40,27 @@ export interface FacetCountDto {
   count: number;
 }
 
+export interface DropboxConnectResultDto {
+  accountEmail: string;
+}
+
+export interface DropboxAccountStatusDto {
+  connected: boolean;
+  accountId: string | null;
+  accountEmail: string | null;
+  needsReauth: boolean;
+}
+
+export interface DropboxRemoteFolderDto {
+  name: string;
+  pathDisplay: string;
+  pathNormalized: string;
+}
+
+export interface IndexerSettingsDto {
+  renderCloudStlInRam: boolean;
+}
+
 export interface SourceDto {
   id: number;
   kind: SourceKind;
@@ -109,6 +130,7 @@ export interface ViewerMeshData extends GeometryMetricsDto {
 export interface ModelCardDto {
   id: number;
   sourceId: number;
+  sourceKind: SourceKind;
   folderId: number | null;
   containerKind: ContainerKind;
   canonicalUri: string;
@@ -166,6 +188,7 @@ export interface SearchResultPage {
 export interface ModelDetailDto {
   id: number;
   sourceId: number;
+  sourceKind: SourceKind;
   sourceName: string;
   containerKind: ContainerKind;
   canonicalUri: string;
@@ -208,7 +231,12 @@ export type IpcErrorCode =
   | 'CONFIRMATION_REQUIRED'
   | 'MESH_TOO_LARGE_BLOCKED'
   | 'CORRUPT_MESH_OR_ASSET'
-  | 'INVALID_TAG';
+  | 'INVALID_TAG'
+  | 'DROPBOX_AUTH_REQUIRED'
+  | 'DROPBOX_AUTH_FAILED'
+  | 'DROPBOX_RATE_LIMITED'
+  | 'DROPBOX_NETWORK_ERROR'
+  | 'REMOTE_RANGE_UNSUPPORTED';
 
 export interface IpcError {
   code: IpcErrorCode;

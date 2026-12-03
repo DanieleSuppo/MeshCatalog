@@ -4,6 +4,22 @@ mod blake3_hasher;
 
 pub(crate) use blake3_hasher::content_hash;
 
+/// Derive a cloud model identity without reading any file contents.
+pub fn dropbox_fingerprint(
+    kind: &str,
+    members: impl IntoIterator<Item = (Option<String>, i64)>,
+) -> Option<String> {
+    let members = members
+        .into_iter()
+        .map(|(hash, size)| {
+            let hash = hash?;
+            (hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| (hash.to_ascii_lowercase(), size))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    fingerprint(kind, members).map(|hash| format!("dropbox:{hash}"))
+}
+
 pub(crate) fn fingerprint(kind: &str, mut members: Vec<(String, i64)>) -> Option<String> {
     if members.is_empty() {
         return None;

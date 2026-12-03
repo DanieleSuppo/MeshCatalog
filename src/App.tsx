@@ -5,6 +5,7 @@ import { useCatalogRead, userMessage } from './api/useCatalogRead';
 import { CatalogGrid, EmptyCatalog } from './components/CatalogGrid';
 import { formatNumber, Icon, modelCountLabel } from './components/CatalogLabels';
 import { SourceSidebar } from './components/SourceSidebar';
+import { DropboxFolderPickerModal } from './components/DropboxFolderPickerModal';
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
 import { isEmbeddedPreview, isImage, isMesh, isOnlineOnly } from './components/ViewerAsset';
@@ -86,6 +87,8 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
 
 export function App() {
   const [revision, setRevision] = useState(0);
+  const [accountRevision, setAccountRevision] = useState(0);
+  const refreshDropboxStatus = useCallback(() => setAccountRevision(v => v + 1), []);
   const [selection, select] = useState<{ modelId: number | null; itemId: number; item: FileCardDto | ModelCardDto; revision: number } | null>(null);
   const [pieceId, selectPiece] = useState<number>();
   const [quickLook, setQuickLook] = useState(false);
@@ -125,8 +128,9 @@ export function App() {
   }, [selectedItem, quickLook]);
   const refresh = useCallback((changedModels?: ReadonlySet<number>) => {
     setRevision(v => v + 1);
+    if (!changedModels) refreshDropboxStatus();
     select(s => s && (!changedModels || (s.modelId !== null && changedModels.has(s.modelId))) ? { ...s, revision: s.revision + 1 } : s);
-  }, []);
+  }, [refreshDropboxStatus]);
   const overrideTag: typeof ipc.override_model_tag = async (id, facet, slug, action) => {
     await ipc.override_model_tag(id, facet, slug, action);
     refresh(new Set([id]));
@@ -156,12 +160,41 @@ export function App() {
   const heading = useRef<HTMLHeadingElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const sources = useCatalogRead(ipc.list_sources, revision);
+  const account = useCatalogRead(ipc.get_dropbox_account_status, accountRevision);
+  const settings = useCatalogRead(ipc.get_indexer_settings, 0);
+  const [cloudRamSaved, setCloudRamSaved] = useState<boolean>();
+  const [cloudRamBusy, setCloudRamBusy] = useState(false);
+  const [cloudRamError, setCloudRamError] = useState<string>();
+  const toggleCloudRam = async (enabled: boolean) => {
+    setCloudRamBusy(true); setCloudRamError(undefined);
+    try { setCloudRamSaved((await ipc.set_cloud_ram_render_enabled(enabled)).renderCloudStlInRam); }
+    catch (error) { setCloudRamError(userMessage(error)); }
+    finally { setCloudRamBusy(false); }
+  };
+  const [dropboxPicker, setDropboxPicker] = useState(false);
+  const [dropboxBusy, setDropboxBusy] = useState(false);
+  const [dropboxError, setDropboxError] = useState<string>();
+  const dropboxAuthRequired = useCallback(() => { setDropboxPicker(false); refreshDropboxStatus(); }, [refreshDropboxStatus]);
+  const updateDropboxAccount = async (connect: boolean) => {
+    setDropboxBusy(true); setDropboxError(undefined);
+    try {
+      if (connect) {
+        await ipc.connect_dropbox_oauth();
+        if (!account.value?.needsReauth) setDropboxPicker(true);
+      } else {
+        await ipc.disconnect_dropbox_account();
+        setDropboxPicker(false);
+      }
+      refresh();
+    } catch (error) { setDropboxError(userMessage(error)); }
+    finally { setDropboxBusy(false); }
+  };
   const taxonomy = useCatalogRead(ipc.list_taxonomy_tags, 0);
   const loadTree = useCallback(() => ipc.get_folder_tree(activeSourceFilter), [activeSourceFilter]);
   const tree = useCatalogRead(loadTree, revision);
   const trail = useMemo(() => pathTo(tree.value ?? [], activeFolderId), [tree.value, activeFolderId]);
   const source = sources.value?.find(s => s.id === activeSourceId);
-  const scope = trail.at(-1)?.name ?? source?.name ?? (activeSourceFilter === 'local' ? 'Sorgenti locali' : 'Tutte le sorgenti');
+  const scope = trail.at(-1)?.name ?? source?.name ?? ({ local: 'Sorgenti locali', dropbox: 'Sorgenti Dropbox', all: 'Tutte le sorgenti' }[activeSourceFilter]);
 
   const navigate = (sourceId: number | null, folderId: number | null) => {
     setSource(sourceId); setFolder(folderId); select(null); setQuickLook(false); setNavOpen(false); heading.current?.focus({ preventScroll: true });
@@ -212,12 +245,18 @@ export function App() {
     <TopCommandBar status={indexer.status} scanError={indexer.scanError} onScanAll={() => void indexer.scan()} onCancelScan={indexer.cancel}
       onPauseScan={indexer.pause} onResumeScan={indexer.resume}
       viewMode={viewMode} onView={mode => { setView(mode); select(null); setQuickLook(false); }} searchText={searchText} onSearch={value => { setSearchText(value); select(null); setQuickLook(false); }}
-      queryTimeMs={page?.queryTimeMs} hasSources={!!sources.value?.length} navOpen={navOpen} onToggleNav={() => setNavOpen(open => !open)} />
+      queryTimeMs={page?.queryTimeMs} hasSources={!!sources.value?.length} navOpen={navOpen} onToggleNav={() => setNavOpen(open => !open)}
+      cloudRamEnabled={cloudRamSaved ?? settings.value?.renderCloudStlInRam} cloudRamBusy={cloudRamBusy || !settings.value}
+      cloudRamError={cloudRamError ?? settings.error} onToggleCloudRam={enabled => void toggleCloudRam(enabled)}
+      onRetryCloudRam={settings.error ? settings.retry : undefined} />
     <SourceSidebar sources={sources.value ?? []} tree={tree.value ?? []} activeFolderId={activeFolderId} activeSourceId={activeSourceId} activePath={trail}
       filter={activeSourceFilter} onFilter={changeFilter} onNavigate={navigate} actionError={actionError || sources.error || tree.error || null}
       busySourceId={busy ?? (indexer.status?.activeSourceId ?? null)} onAddFolder={addFolder} onRemoveSource={removeSource} onScanSource={indexer.scan}
       taxonomyTags={taxonomy.value} facetCounts={page?.facetCounts} activeFacets={activeFacets} onToggleFacet={toggleFacet} onClearFacets={clearFacets}
       taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry}
+      dropboxStatus={account.value} dropboxBusy={dropboxBusy} dropboxError={dropboxError ?? account.error}
+      onConnectDropbox={() => void updateDropboxAccount(true)} onDisconnectDropbox={() => void updateDropboxAccount(false)}
+      onAddDropboxFolder={() => setDropboxPicker(true)}
       loading={!sources.value && !sources.error} onRetry={sources.error || tree.error ? () => refresh() : undefined} />
     <main className="catalog-main">
       <div className="catalog-heading">
@@ -237,9 +276,11 @@ export function App() {
     <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
       detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}
       taxonomyTags={taxonomy.value} taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry} onOverrideTag={overrideTag}
-      onClose={closeInspector} quickLook={quickLook} onQuickLook={() => setQuickLook(true)} />
+      onClose={closeInspector} quickLook={quickLook} onQuickLook={() => setQuickLook(true)} onDropboxAuthRequired={refreshDropboxStatus} />
+    {dropboxPicker && <DropboxFolderPickerModal onClose={() => setDropboxPicker(false)} onAuthRequired={dropboxAuthRequired}
+      onAdded={id => { setDropboxPicker(false); setFilter('dropbox'); navigate(id, null); refresh(); void indexer.scan(id); }} />}
     {quickLook && selectedItem && <QuickLookModal title={detail.value?.displayTitle ?? modelCard?.displayTitle ?? itemFile?.filename ?? 'QuickLook'}
       file={selectedFile} pieces={pieces} preview={detail.value?.heroThumbnail ?? modelCard?.heroThumbnail} error={detail.error}
-      onSelect={selectPiece} onClose={() => setQuickLook(false)} />}
+      onSelect={selectPiece} onClose={() => setQuickLook(false)} onDropboxAuthRequired={refreshDropboxStatus} />}
   </div>;
 }

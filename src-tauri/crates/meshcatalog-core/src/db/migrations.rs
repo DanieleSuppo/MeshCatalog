@@ -10,6 +10,9 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/005_m2_zup_and_sliced_3mf.sql"),
     include_str!("../../migrations/006_m3_taxonomy_and_smart_folders.sql"),
     include_str!("../../migrations/007_unresolved_model_overrides.sql"),
+    include_str!("../../migrations/008_m4_dropbox_connector.sql"),
+    include_str!("../../migrations/009_remote_archive_budget.sql"),
+    include_str!("../../migrations/010_shared_archive_budget.sql"),
 ];
 
 pub(super) fn run(connection: &mut Connection) -> Result<(), IpcError> {

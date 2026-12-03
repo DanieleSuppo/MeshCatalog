@@ -1,0 +1,119 @@
+# Quickstart & Validation Guide: Connettore Diretto Dropbox "Zero-Explosion" (`004-dropbox-connector`)
+
+**Branch**: `004-dropbox-connector` | **Date**: 2026-12-02  
+**Plan**: [plan.md](./plan.md) | **Contracts**: [contracts/tauri-ipc.md](./contracts/tauri-ipc.md) | **Data Model**: [data-model.md](./data-model.md)
+
+Questa guida definisce i prerequisiti, i comandi eseguibili di verifica automatica offline in **WSL2 (Linux)** tramite trait mock/in-memory e la checklist di collaudo end-to-end su **Windows 10/11 (`x86_64-pc-windows-msvc`)** con account Dropbox reale per la Milestone M4.
+
+---
+
+## 1. Prerequisiti
+
+### Su WSL2 (Verifica Offline Pure-Rust Core + Frontend UI)
+- **Rust stable** (`cargo`, `rustc`, `rustfmt`, `clippy`) con `src-tauri/Cargo.lock` aggiornato alle sole dipendenze permissive (`reqwest` con `rustls` — zero `openssl-sys`, `sha2`, `url`).
+- **Node.js 22 LTS** (`>= 22.12.0`) + `npm` (`node_modules` da `package-lock.json`).
+- **Zero credenziali Dropbox o accesso internet richiesti:** tutte le suite automatiche M4 in `meshcatalog-core` e `tests/` usano `MockDropboxClient`, `InMemoryRangeReader` e `InMemorySecretStore`.
+
+### Su Windows 10/11 (`x86_64-pc-windows-msvc`)
+- Clone su **NTFS locale fuori da cartelle sincronizzate Dropbox** (es. `C:\Dev\MeshCatalog` o `C:\Users\<utente>\MeshCatalog\git`).
+- **Rust toolchain (`x86_64-pc-windows-msvc`)**, Visual Studio C++ Build Tools, Node.js LTS, WebView2 Runtime.
+- App Dropbox registrata con flusso **OAuth 2.0 PKCE** pubblico (`redirect_uri = http://localhost:53682/callback`, da registrare esattamente così, scope `account_info.read files.metadata.read files.content.read`) e `MESHCATALOG_DROPBOX_CLIENT_ID` configurato in build/env.
+
+---
+
+## 2. Validazione Automatica Offline in WSL2 (Pure-Rust + Frontend)
+
+1. **Formattazione, Lint e Test di `meshcatalog-core`:**
+   ```bash
+   export PATH="$HOME/.cargo/bin:$PATH"
+   cargo fmt --all --check --manifest-path src-tauri/Cargo.toml
+   cargo clippy --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core --all-targets -- -D warnings
+   cargo test --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-core
+   ```
+   **Scenari automatici coperti in `meshcatalog-core/tests/`:**
+   - **Migrazioni `008`–`010` & Contratti (`FR-001`..`FR-016`):** Upgrade da `user_version = 7` (con e senza tabella legacy), `8` o `9` a `10` preservando catalogo e cursori. `010` conserva il contatore Range condiviso per revisione; le riserve legacy senza contatore iniziano esaurite. Upgrade `008` preserva ID, `thumbnails` immutabili e `fingerprint_overrides`;  round-trip DTO M4 (`sourceKind`, `DropboxAccountStatusDto`, `DropboxRemoteFolderDto`, `IndexerSettingsDto`) e retrocompatibilità JSON senza `sourceKind`.
+   - **OAuth PKCE & Multi-Radice Non Sovrapposta (`FR-001`, `FR-002`):** Verifica generazione `S256`, `state` CSRF, redirect loopback esatto, rifiuto delle callback errate e della porta occupata, blocco account differente, `browse_dropbox_folders` non ricorsivo senza scritture DB, blocco `SOURCE_OVERLAP` su radici duplicate/incluse (`""` vs `"/Resina"`, `"/A"` vs `"/A/B"`, ma non `"/A"` vs `"/AB"`), conservazione sessione su rimozione singola sorgente e revoca/cancellazione sessione su `disconnect_dropbox_account` o rimozione dell'ultima sorgente Dropbox.
+   - **Sync Iniziale + Incrementale & Grouping (`FR-003`, `SC-003`):** `list_folder` + `list_folder/continue` con salvataggio `cursor_token` solo dopo commit, gestione `409 reset`, gestione delta aggiunti/spostati/eliminati con riapplicazione di `grouping.rs` (esclusioni sistema + assorbimento cartelle tecniche) e misura `< 10 s` su `10.000+` file mock con `50` modifiche.
+   - **Ispezione Chirurgica `HTTP Range` & Copertine (`FR-004`, `FR-005`, `SC-002`):** Su archivio `.zip` sintetico da `>= 500 MiB` (sparse mock reader) contenente `.stl`, `.lys`, `.lyt` e un `.png` creator + banner da ignorare, oltre a `.3mf` con `Metadata/plate_1.png` e immagini sfuse via `get_thumbnail_batch`:
+     - Caso nominale: `InMemoryRangeReader::bytes_transferred()` risulta **< 2%** e indice/copertina sono presenti. Controprove: Central Directory fuori budget conserva la scheda senza entry; copertina Store fuori budget conserva l'indice e tenta una copertina valida più piccola. Entrambi i casi segnalano un esito parziale recuperabile, senza un nuovo Range per la stessa revisione a scansione successiva.
+     - rifiuto esplicito se il trasporto restituisce `200 OK` su richiesta parziale (`REMOTE_RANGE_UNSUPPORTED`);
+     - `refresh_hero` / `load_folder_previews` ordinano `dropbox_thumb` a priorità `1` con filtro `ignored_name`;
+     - nessun file estratto su disco nelle cartelle utente;
+     - archivi cifrati/corrotti generano avviso recuperabile senza bloccare la scansione né cancellare il modello.
+   - **Passata 3 `render_cloud_stl_in_ram` (`FR-007`):**
+     - Con toggle `false` (default): **0** download `.stl` remoti (`download_calls == 0`).
+     - Attivando il toggle su sorgente già indicizzata: scarica/estrae in RAM al massimo **1** mesh rappresentativa entro `100 MiB`/`3M` tris per i soli modelli scoperti (inclusi quelli dentro `.zip` remoti via `Range`), salta modelli con foto/plate/lys e modelli oltre soglia, e interrompe immediatamente nuovi download quando il toggle torna `false`. Riaprire SQLite tra Passate 2 e 3: una sola quota cumulativa; con residuo insufficiente il catalogo resta leggibile e non parte il Range eccedente. Due connessioni concorrenti non possono spendere lo stesso residuo.
+   - **Tassonomia, Impronta Cloud & Isolamento Intra-Sorgente (`FR-008`, `FR-009`, `SC-004`):**
+     - `effective_storage("zip_entry", Some("dropbox_remote")) == "dropbox_remote"` e `apply_taxonomy` legge i membri interni dei `.zip` remoti classificando correttamente `/Resina/Artisan_Guild/King_Thror_32mm_Presupported.zip`.
+     - Spostamento/rinomina su Dropbox con `content_hash` invariato preserva miniatura in cache e tutte le correzioni inline (`+` / `×`), agganciando anche override differiti, senza contaminare una sorgente `local_dir` coesistente con segnaposto `cloud_placeholder` (prefisso `dropbox:` su `models.fingerprint`).
+   - **Viewer On-Demand & Protezione Placeholder (`FR-013`, `FR-014`):**
+     - `cloud_placeholder` (anche dentro `.zip` locale) continua a restituire `CLOUD_PLACEHOLDER_BLOCKED` con **0 byte** letti.
+     - `dropbox_remote` mesh (sfuso o dentro `.zip` remoto) e immagine/scena non-mesh restituiscono `CONFIRMATION_REQUIRED` (`reason: "remote_fetch"`, `sizeBytes` esatti) quando `allow_remote_fetch == false` (**0 byte** scaricati), e caricano in RAM al successivo `allow_remote_fetch == true` rispettando `500 MiB` e cancellazione pulita.
+
+2. **Build TypeScript/Vite e Test UI Frontend:**
+   ```bash
+   npm ci
+   npm run build
+   npm test
+   ```
+   **Esiti attesi:**
+   - `tsc --noEmit` e bundle Vite senza errori (Three.js resta confinato al chunk lazy on-demand).
+   - Nuovi e esistenti test UI in `tests/` verificano:
+     - `SourceSidebar`: tab `Tutte le sorgenti` / `Locali` / `Dropbox`, stato account Dropbox, apertura modale selettore cartelle remote e gestione `SOURCE_OVERLAP`.
+     - `TopCommandBar`: switch `Genera render 3D in RAM per modelli Cloud privi di foto` (spento per default) collegato a `get_indexer_settings` / `set_cloud_ram_render_enabled`.
+     - `ModelOrFileCard` & `FolderCard`: badge distinti `Locale`, `Cloud` (Dropbox), `Cloud / Online-Only` (NTFS) e `Misto` sulle Smart Folder; `< 16 ms` senza WebGL in griglia.
+     - `InspectorPanel` & `ViewerAsset`: flusso di conferma con MB esatti prima del download 3D Dropbox, `0` chiamate con `allowRemoteFetch = true` prima della conferma, preview immediata da cache locale + bottone alta risoluzione per asset non-mesh Dropbox, e blocco invariato su `cloud_placeholder`.
+
+---
+
+**Evidenza WSL2 per T016–T023:** suite mirate Range/tassonomia 11/11; suite core 164 passati, 1 test GPU già ignorato; formattazione e Clippy puliti. Il caso nominale da 500 MiB riusa i 65.578 byte di coda; Zip64 con commento massimo usa tre Range. Directory e copertina Store fuori budget non causano il trasferimento del blocco eccedente. Trasloco ZIP e pack conserva miniature senza nuovi fetch. `npm test` 56/56; `npm run build` riuscito. Nessun collaudo con account Dropbox reale in questo passaggio.
+
+**Evidenza T024–T030:** WSL2: suite core 172 passati, 1 test GPU già ignorato; `cargo fmt --all --check` e Clippy puliti. Ricerca e facce su 10.247 modelli misti: massimo 55,02 ms nel run isolato, oltre alla prova del filtro Dropbox; la stessa prova è risultata oltre budget durante una build concorrente. Suite UI 62/62; TypeScript/Vite riusciti, viewport Three.js nel chunk lazy. Test offline confermano 0 richieste Dropbox senza consenso con toggle acceso e spento, blocco NTFS anche con consenso, Range mirati, limiti e interruzione di una risposta Range bloccata. Su Windows nativo, in copia temporanea su NTFS: `cargo check --offline --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-app --tests` e `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-app --lib` (8/8) riusciti. Nessun avvio GUI, account Dropbox reale, misura del frame time o prova di idratazione reale in questo passaggio; resta il gate T038.
+
+**Evidenza T031–T036:** WSL2: `cargo fmt --all --check`, Clippy con `-D warnings` e suite core `178` passati, `1` ignorato (GPU). Test offline: toggle OFF senza richieste, arresto tra modelli, niente download per i quattro tipi di copertina, limite byte/triangoli, scelta unica della parte principale, sprite a quattro frame e Range cumulativo dopo riapertura di SQLite. `npm ci`, TypeScript/Vite e `npm test` (`63/63`) riusciti. L'entry importa `ThreeViewport` dinamicamente; il solo viewport importa il chunk `three` (warning Vite sulla dimensione, non sulla separazione). Su Windows nativo, in copia temporanea su NTFS: `cargo test --offline --locked --manifest-path src-tauri/Cargo.toml -p meshcatalog-app --lib` (`9/9`), inclusi persistenza, accodamento della sola Passata 3 e toggle OFF. Review T037 e scenari reali T038 non eseguiti in quel passaggio.
+
+### Riscontro review M4 (T037 — in attesa di recheck)
+
+1. **Cancellazioni incrementali:** la sincronizzazione ricorsiva imposta `include_deleted: true`, anche dopo reset del cursore. Non dipende dalla semantica implicita del flag omesso. Il test offline verifica i parametri e la rimozione dell’intero ramo dal catalogo; la cancellazione su un account reale resta parte di T038.
+2. **Ripresa dopo rete o annullamento:** una Passata 2 interrotta lascia l'archivio pendente. `archive_recovery_keeps_members_and_persistent_range_charges` copre errore di rete leggendo l'indice, annullamento durante la copertina ZIP e rate limit durante la copertina `.3mf`. La scansione successiva mantiene gli ID dei membri e completa le anteprime se resta budget. La riserva rimane atomica e condivisa con la Passata 3; nessun rimborso dei Range interrotti o azzeramento del ledger. I test coprono anche addebiti concorrenti su connessioni SQLite distinte e budget esaurito dopo la rimozione e riscoperta della stessa revisione.
+3. **`409 not_found`:** la [specifica Dropbox, `GetTemporaryLinkError.path`](https://github.com/dropbox/dropbox-api-spec/blob/ca33884894f9b5572204ab945a1b394e855ee915/files.stone#L1063-L1069) usa `LookupError`. Il trasporto converte `not_found` annidato o diretto in `FILE_NOT_FOUND`; Passata 2 chiude l'archivio senza accodarlo per un retry. `conflict_not_found_is_terminal_without_retry` verifica una sola chiamata per entrambe le forme e preserva `409 reset`. La suite Range verifica `failed`, il messaggio per il file mancante e nessuna nuova richiesta alla Passata 2 successiva. Prima della correzione il `409` generico aveva il codice rete, ma non passava per il ramo del backoff HTTP.
+4. **Crash:** la stessa regressione interrompe l'elaborazione ZIP dopo il commit dei membri e riapre SQLite; membri e spesa restano intatti. Copre anche il recupero di un precedente `index_pass=2, preview_state='pending'` su `.3mf`. Con la nuova scrittura l'esito finale e la chiusura delle anteprime ZIP sono atomici. La ripresa avviene alla successiva scansione Dropbox, non avvia traffico automatico all'apertura dell'app.
+5. **Maiuscole:** il picker conserva `pathNormalized` per la navigazione e usa `pathDisplay` per registrare la sorgente. Il test App verifica browse su `/stampa` e aggiunta di `/Stampa`; i test core verificano percorso visualizzato e controlli di sovrapposizione indipendenti dal case. Nessun campo IPC cambia.
+6. **Zip64:** nessuna modifica al parser. [PKWARE APPNOTE §4.3.14.1](https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT) esclude i 12 byte iniziali dal campo dimensione. La formula esistente `offset_eocd64 + 12 + size == offset_locator` include quindi il settore estensibile. `zip64_with_maximum_comment_uses_three_ranges_and_preserves_coordinates` passa anche con `size > 44`, estrae la voce corretta con tre Range per l'indice e rifiuta una dimensione incoerente di un byte.
+
+**Gate WSL2 della correzione:** Rust 1.100.0, Node 22.23.2. `cargo fmt --all --check`, Clippy core `--locked --all-targets -- -D warnings`, test core `--locked` (**180 passati, 1 ignorato GPU**), `npm test` (**63/63**) e `npm run build` riusciti. Nessun `openssl-sys` nell'albero Cargo core (`normal,build`). Restano i warning non bloccanti Three.js nei test e dimensione chunk in Vite; il viewport resta caricato a richiesta. Recheck indipendente T037 e prova Windows con Dropbox reale T038 ancora aperti.
+
+**Chiusura review T037:** il recheck indipendente su `bab0483` ha verificato la richiesta esplicita di cancellazioni sia all’avvio sia dopo reset del cursore. Il test di regressione ora verifica anche l’ultima `list_folder` emessa dopo reset (suite sync 4/4). Il picker resta non ricorsivo e non richiede voci cancellate.
+
+**Gate automatico Windows su `bab0483`:** clone NTFS isolato, target nativo MSVC. `npm ci` e `cargo check --locked` workspace riusciti. Primo `cargo test --locked`: ricerca `Files "filamento"` in 102,5871 ms contro il limite di 100 ms. Secondo run workspace: 190 passati, 1 ignorato (GPU). Test DPAPI passato con credenziali sintetiche. Smoke Tauri: finestra MeshCatalog e WebView2 attivi, Vite HTTP 200; uscita pulita. Il budget di ricerca non è dimostrato in modo stabile. T038 resta aperto: nessun account reale o cartella Dropbox locale utilizzati; scenari A–E e prestazioni UI reali non verificati.
+
+**Ottimizzazione query `queries.rs` post-`5feee7c` (schema `user_version = 10` e contratti DTO/IPC invariati):** rifattorizzato `Selection` in `src-tauri/crates/meshcatalog-core/src/db/queries.rs` per omettere predicati di scope superflui, filtrare le faccette lato modello prima dell'espansione sui file, usare l'indice di cartella su browse con faccette e calcolare `facet_counts` in una singola scansione contigua di `model_tags`. Su WSL2 debug (`m3_bilingual_search_and_facets_tests`, stessa fixture 10k): `Files "filamento"` scende da `51,49–52,66 ms` (`5feee7c`) a `35,63–40,16 ms`, `Files "pupazzetti fantasy"` a `31,86–35,39 ms`, `Files ""` (`folder=Some(2)`) a `21,54–22,68 ms`, `Models "pupazzetti fantasy"` a `22,66–25,67 ms`; `fts5_perf_50k_tests` resta entro `47,06 ms`. Gate WSL2 dopo l'ultima modifica: `cargo fmt --all --check`, `cargo clippy --locked -p meshcatalog-core --all-targets -- -D warnings`, `cargo test --locked -p meshcatalog-core` (**180 passati, 1 ignorato GPU**), `npm test` (**63/63** con Node `v22.23.2`) e `npm run build` verdi. Restano da rieseguire i gate su Windows nativo e gli scenari reali `T038`.
+
+## 3. Checklist di Collaudo Nativo Windows 10/11 (`x86_64-pc-windows-msvc`)
+
+Eseguire su Windows nativo dopo `git pull` su directory NTFS locale fuori da Dropbox:
+
+```powershell
+npm ci
+npm run build
+cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace
+cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace
+$env:MESHCATALOG_DROPBOX_CLIENT_ID = "<client-id-app-dropbox>"
+npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked
+```
+
+### Scenari Reali E2E (Gate Finale Prima di Chiudere M4)
+
+1. **Scenario A — OAuth PKCE Reale, Custodia DPAPI & Multi-Radice Non Sovrapposta (`FR-001`, `FR-002`):**
+   - Collegare l'account Dropbox tramite browser di sistema; verificare assenza di richieste password in app e creazione del solo file cifrato sotto `%LOCALAPPDATA%\MeshCatalog\dropbox-session.dpapi`.
+   - Navigare il selettore cartelle livello-per-livello e provare ad aggiungere una radice sovrapposta (atteso errore `SOURCE_OVERLAP` chiaro), poi aggiungere due radici disgiunte.
+2. **Scenario B — Coesistenza SSD + Segnaposti *Online-Only* + Connettore Diretto Dropbox (`SC-001`, `FR-014`):**
+   - Tenere aperta una sorgente locale con cartella Dropbox sincronizzata *Online-Only* e aggiungere la sorgente diretta Dropbox.
+   - Verificare tramite attività sincronizzazione Dropbox e attributi file NTFS che **0 byte** vengano idratati nella cartella locale Dropbox e **0** file vengano scritti/estratti nelle cartelle utente.
+3. **Scenario C — Archivi `.zip`/`.3mf` Remoti & Banda `< 2%` (`SC-002`):**
+   - Indicizzare uno `.zip` remoto `>= 500 MB` con copertina creator e file `.stl`/`.lys` che rientrano nel budget; verificare tutti i file interni, copertina e banda `< 2%`. Ripetere con una copertina Store oppure una directory che eccedono il budget: verificare l'avviso parziale, la scheda ancora ricercabile, i byte effettivi sotto il tetto e nessun nuovo Range automatico per la stessa revisione.
+4. **Scenario D — Toggle `renderCloudStlInRam`, Conferma Viewer 3D On-Demand & Modalità Offline (`FR-007`, `FR-013`, `SC-005`, `SC-006`):**
+   - Verificare a toggle spento che nessun `.stl` venga scaricato; attivarlo e verificare la generazione della sola miniatura `.webp` 4-viste per un pack nudo senza scritture `.stl` su SSD; disattivarlo durante la coda verificando l'arresto dei nuovi download.
+   - Selezionare un `.stl` dentro uno `.zip` remoto nell'Inspector / QuickLook (`Spazio`), verificare richiesta conferma con dimensione esatta in MB, annullare (verificando **0 byte** scaricati), poi confermare e ruotare la mesh 3D in RAM; disconnettere il Wi-Fi/rete verificando la consultazione completa del catalogo e delle miniature in cache (`SC-006`).
+5. **Scenario E — Spostamento/Rinomina su Dropbox & Continuità Tag/Miniature (`SC-004`):**
+   - Applicare `+` e `×` nell'Inspector su un modello Dropbox, spostarlo/rinominarlo dal client web Dropbox, eseguire la sincronizzazione incrementale (`< 10 s`) e verificare conservazione integrale di miniatura in cache e override tag.

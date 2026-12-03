@@ -15,7 +15,9 @@ before(async () => {
         calls.push([command, args]);
         if (command === 'plugin:event|listen') return 42;
         if (command === 'list_sources') return [{ id: 1 }];
-        if (command === 'list_taxonomy_tags' || command === 'override_model_tag') return catalogFixture(command, args);
+        if (['list_taxonomy_tags', 'override_model_tag', 'get_dropbox_account_status', 'connect_dropbox_oauth',
+          'disconnect_dropbox_account', 'browse_dropbox_folders', 'add_dropbox_source', 'get_indexer_settings',
+          'set_cloud_ram_render_enabled', 'cancel_viewer_fetch'].includes(command)) return catalogFixture(command, args);
       },
       transformCallback: (handler) => {
         callback = handler;
@@ -77,15 +79,52 @@ test('invalid tag errors have an Italian user message', async () => {
   assert.equal(userMessage({ code: 'INVALID_TAG', message: 'Unexpected tag' }), 'Tag non valido. Seleziona un valore del catalogo.');
 });
 
+test('Dropbox wrappers preserve command names, optional parameters, and DTO results', async () => {
+  assert.deepEqual(await client.get_dropbox_account_status(), { connected: false, accountId: null, accountEmail: null, needsReauth: false });
+  assert.deepEqual(await client.connect_dropbox_oauth(), { accountEmail: 'demo@example.test' });
+  assert.deepEqual(await client.browse_dropbox_folders(), [{ name: 'Stampa3D', pathDisplay: '/Stampa3D', pathNormalized: '/stampa3d' }]);
+  assert.deepEqual(await client.browse_dropbox_folders('/stampa3d'), []);
+  assert.equal(await client.add_dropbox_source(''), 2);
+  assert.equal(await client.add_dropbox_source('/stampa3d', 'Cloud'), 2);
+  assert.deepEqual(await client.get_indexer_settings(), { renderCloudStlInRam: false });
+  assert.deepEqual(await client.set_cloud_ram_render_enabled(true), { renderCloudStlInRam: true });
+  await client.disconnect_dropbox_account();
+  await client.cancel_viewer_fetch(5);
+  assert.deepEqual(calls.splice(0), [
+    ['get_dropbox_account_status', {}], ['connect_dropbox_oauth', {}], ['browse_dropbox_folders', {}],
+    ['browse_dropbox_folders', { parentPath: '/stampa3d' }], ['add_dropbox_source', { remotePath: '' }],
+    ['add_dropbox_source', { remotePath: '/stampa3d', name: 'Cloud' }], ['get_indexer_settings', {}],
+    ['set_cloud_ram_render_enabled', { enabled: true }], ['disconnect_dropbox_account', {}],
+    ['cancel_viewer_fetch', { fileId: 5 }],
+  ]);
+});
+
+test('Dropbox errors have actionable Italian messages', async () => {
+  const { userMessage } = await server.ssrLoadModule('/src/api/useCatalogRead.ts');
+  for (const [code, message] of Object.entries({
+    DROPBOX_AUTH_REQUIRED: /Riautorizza Dropbox/,
+    DROPBOX_AUTH_FAILED: /Controlla l.account e riprova/,
+    DROPBOX_RATE_LIMITED: /Attendi e riprova/,
+    DROPBOX_NETWORK_ERROR: /Controlla la connessione/,
+    REMOTE_RANGE_UNSUPPORTED: /non è stato scaricato/,
+  })) {
+    assert.match(userMessage({ code, message: 'Unexpected Dropbox error' }), message);
+  }
+});
+
 test('viewer and queue commands use camelCase parameters', async () => {
   await client.pause_index_scan();
   await client.resume_index_scan(2);
   await client.load_mesh_bytes_for_viewer(4, false, true);
   await client.load_image_for_viewer(5);
+  await client.load_image_for_viewer(5, false);
+  await client.load_image_for_viewer(5, true);
   assert.deepEqual(calls.splice(0), [
     ['pause_index_scan', {}], ['resume_index_scan', { sourceId: 2 }],
     ['load_mesh_bytes_for_viewer', { fileId: 4, allowRemoteFetch: false, confirmLarge: true }],
     ['load_image_for_viewer', { fileId: 5 }],
+    ['load_image_for_viewer', { fileId: 5 }],
+    ['load_image_for_viewer', { fileId: 5, allowRemoteFetch: true }],
   ]);
 });
 

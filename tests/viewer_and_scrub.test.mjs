@@ -59,6 +59,7 @@ before(async () => {
     }
     if (command === 'load_mesh_bytes_for_viewer') {
       if (meshBlocked) throw { code: 'CLOUD_PLACEHOLDER_BLOCKED', message: 'Online-Only' };
+      if (zipEntryOnlineOnly === 'dropbox_remote' && !args.allowRemoteFetch) throw { code: 'CONFIRMATION_REQUIRED', message: 'Consenso Dropbox', details: '{"sizeBytes":1234567,"reason":"remote_fetch"}' };
       if (unsupportedMeshIds.has(args.fileId)) throw { code: 'UNSUPPORTED_VIEWER_FORMAT', message: 'Formato non supportato dal visualizzatore.' };
       if (needsConfirmation && !args.confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', message: 'File pesante', details: '{"sizeBytes":105000000,"reason":"large_size"}' };
       const buffer = new ArrayBuffer(100);
@@ -310,7 +311,7 @@ test('Online-Only archive member gets a grid badge and blocks QuickLook before v
   await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
 });
 
-test('Dropbox remote piece uses Cloud labels without claiming it is a local placeholder', async () => {
+test('Dropbox remote piece asks for exact MB and cancels without hydrating a local placeholder', async () => {
   zipEntryOnlineOnly = 'dropbox_remote';
   try {
     (await until(() => button('Singoli File'), 'Render view controls')).click();
@@ -325,14 +326,24 @@ test('Dropbox remote piece uses Cloud labels without claiming it is a local plac
     assert.equal(piece.querySelector('.cloud-badge')?.textContent, 'Cloud');
     const before = calls.length;
     piece.click();
-    await until(() => $('#inspector .notice')?.textContent.includes('remoto'), 'Show remote Inspector notice');
+    await until(() => button('Carica vista 3D', $('#inspector')), 'Enable remote Inspector viewer');
     assert.equal($('#inspector .cloud-badge')?.textContent, 'Cloud');
+    const downloads = () => calls.slice(before).filter(([name, args]) => name === 'load_mesh_bytes_for_viewer' && args.allowRemoteFetch);
+    assert.equal(downloads().length, 0);
     spaceOnSelectedCard();
-    await until(() => $('dialog .notice')?.textContent.includes('remoto'), 'Show remote QuickLook notice');
+    await until(() => $('dialog .notice')?.textContent.includes('1,234567 MB'), 'Show exact size before download');
     assert.doesNotMatch($('dialog').textContent, /Online-Only/);
-    assert.ok(!calls.slice(before).some(([name]) => /^load_.*_viewer$/.test(name)));
+    button('Annulla', $('dialog')).click();
+    await until(() => button('Riprova vista 3D', $('dialog')), 'Cancel before consent');
+    assert.equal(downloads().length, 0);
+    button('Riprova vista 3D', $('dialog')).click();
+    pendingBytes = Promise.withResolvers();
+    (await until(() => button('Scarica e apri', $('dialog')), 'Prompt again')).click();
+    await until(() => downloads().length === 1, 'Fetch only after consent');
     key($('dialog'), 'Escape');
-    await until(() => !$('dialog'), 'Close QuickLook');
+    await until(() => !$('dialog') && calls.slice(before).some(([name, args]) => name === 'cancel_viewer_fetch' && args.fileId === 91), 'Close QuickLook and cancel transfer');
+    pendingBytes.resolve();
+    pendingBytes = undefined;
   } finally {
     zipEntryOnlineOnly = false;
     await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });

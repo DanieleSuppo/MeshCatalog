@@ -1,10 +1,10 @@
 import { Component, lazy, Suspense, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
 import { load_image_for_viewer } from '../api/tauriClient';
-import { loadViewerMesh, viewerFileKey, type MeshConfirmation } from '../api/viewerMeshCache';
+import { cancelViewerTransfer, confirmationDetails, loadViewerMesh, viewerFileKey, waitForViewerCancel, type MeshConfirmation } from '../api/viewerMeshCache';
 import { userMessage } from '../api/useCatalogRead';
 import type { FileCardDto, GeometryMetricsDto, IpcError, ThumbnailDto, ViewerMeshData } from '../types/catalog';
-import { cloudFileNotice, formatBytes, formatNumber } from './CatalogLabels';
+import { cloudFileNotice, formatBytes, formatMegabytes, formatNumber } from './CatalogLabels';
 import { ThumbnailPreview } from './ThumbnailPreview';
 
 const ThreeViewport = lazy(() => import('./ThreeViewport'));
@@ -22,7 +22,8 @@ export const isSliced3mf = (file: FileCardDto) => file.ext === '3mf' && /\.gcode
 export const isEmbeddedPreview = (file: FileCardDto) => isSliced3mf(file) || file.ext === 'lys';
 export const isMesh = (file: FileCardDto) => meshExtensions.has(file.ext) && !isSliced3mf(file);
 export const isImage = (file: FileCardDto) => ['jpg', 'jpeg', 'png', 'webp'].includes(file.ext);
-export const isOnlineOnly = (file: FileCardDto) => file.storageState === 'cloud_placeholder' || file.storageState === 'dropbox_remote';
+export const isOnlineOnly = (file: FileCardDto) => file.storageState === 'cloud_placeholder';
+export const isDropboxRemote = (file: FileCardDto) => file.storageState === 'dropbox_remote';
 
 export function Metrics({ value }: { value?: GeometryMetricsDto | null }) {
   if (!value) return null;
@@ -37,7 +38,7 @@ class ViewportBoundary extends Component<{ children: ReactNode }, { failed: bool
   }
 }
 
-interface AssetProps { file: FileCardDto; preview?: ThumbnailDto | null }
+interface AssetProps { file: FileCardDto; preview?: ThumbnailDto | null; onDropboxAuthRequired?: () => void }
 
 function ViewerLoading({ file, preview, label }: AssetProps & { label: string }) {
   return <div className="viewer-loading" role="status">
@@ -48,47 +49,58 @@ function ViewerLoading({ file, preview, label }: AssetProps & { label: string })
   </div>;
 }
 
-function ViewerError({ error, preview }: { error: unknown; preview?: ThumbnailDto | null }) {
+function ViewerError({ error, preview, onDropboxAuthRequired }: Pick<AssetProps, 'preview' | 'onDropboxAuthRequired'> & { error: unknown }) {
   const problem = error as Partial<IpcError> | null;
+  useEffect(() => {
+    if (problem?.code === 'DROPBOX_AUTH_REQUIRED') onDropboxAuthRequired?.();
+  }, [problem?.code, onDropboxAuthRequired]);
   return <>
     {problem?.code === 'CLOUD_PLACEHOLDER_BLOCKED' && <ThumbnailPreview thumb={preview} />}
     <p className="notice" role="alert">{userMessage(error)}</p>
   </>;
 }
 
-function MeshViewer({ file, preview }: AssetProps) {
-  const [confirmation, setConfirmation] = useState<MeshConfirmation>();
+function MeshViewer({ file, preview, onDropboxAuthRequired }: AssetProps) {
+  const [consent, setConsent] = useState<{ remoteConfirmed?: MeshConfirmation; largeConfirmed?: MeshConfirmation }>();
+  const [cancelled, setCancelled] = useState(false);
   const [result, setResult] = useState<{ mesh: ViewerMeshData } | { error: unknown }>();
   useEffect(() => {
-    let current = true;
-    setResult(undefined);
-    loadViewerMesh(file, confirmation)
-      .then(mesh => { if (current) setResult({ mesh }); })
-      .catch(error => { if (current) setResult({ error }); });
-    return () => { current = false; };
+    if (cancelled) return;
+    const controller = new AbortController();
+    loadViewerMesh(file, consent?.largeConfirmed ?? consent?.remoteConfirmed, controller.signal)
+      .then(mesh => { if (!controller.signal.aborted) setResult({ mesh }); })
+      .catch(error => { if (!controller.signal.aborted) setResult({ error }); });
+    return () => controller.abort();
     // The parent keys this component by content identity, not by detail response object.
-  }, [confirmation]);
+  }, [consent, cancelled]);
 
-  if (!result) return <ViewerLoading file={file} preview={preview} label="Caricamento geometria…" />;
+  const abort = () => { setResult(undefined); setConsent(undefined); setCancelled(true); };
+  if (cancelled) return <><ThumbnailPreview thumb={preview} />
+    <button type="button" onClick={() => setCancelled(false)}>Riprova vista 3D</button></>;
+  if (!result) return <><ViewerLoading file={file} preview={preview} label="Caricamento geometria…" />
+    {consent?.remoteConfirmed && <button type="button" onClick={abort}>Annulla download</button>}</>;
   if ('error' in result) {
     const problem = result.error as MeshConfirmation | null;
     if (problem?.code === 'CONFIRMATION_REQUIRED') {
-      let size = file.sizeBytes;
-      let triangles: number | undefined;
-      try {
-        const details = JSON.parse(problem.details ?? '{}');
-        if (Number.isFinite(details.sizeBytes)) size = details.sizeBytes;
-        if (Number.isFinite(details.triangleCount)) triangles = details.triangleCount;
-      } catch { /* Keep the catalog size if details are unavailable. */ }
-      return <section className="notice" role="alert">
-        <p>File pesante ({formatNumber(size / 1048576)} MiB{triangles === undefined ? '' : ` · ${formatNumber(triangles)} triangoli`}).</p>
-        <button type="button" onClick={() => { setResult(undefined); setConfirmation(problem); }}>Carica comunque</button>
+      const { reason, sizeBytes, triangleCount } = confirmationDetails(problem, file.sizeBytes);
+      const remote = reason === 'remote_fetch';
+      return <section className={`notice${remote ? ' remote-fetch-confirmation' : ''}`} role="alert">
+        {remote && <ThumbnailPreview thumb={preview} />}
+        <p>{remote ? `Scaricare il file remoto da Dropbox (${formatMegabytes(sizeBytes)})?` :
+          `File pesante (${formatNumber(sizeBytes / 1048576)} MiB${triangleCount === undefined ? '' : ` · ${formatNumber(triangleCount)} triangoli`}).`}</p>
+        <div className="remote-fetch-actions">
+          <button type="button" onClick={() => {
+            setResult(undefined);
+            setConsent(remote ? { remoteConfirmed: problem } : { remoteConfirmed: consent?.remoteConfirmed, largeConfirmed: problem });
+          }}>{remote ? 'Scarica e apri' : 'Carica comunque'}</button>
+          {isDropboxRemote(file) && <button type="button" onClick={abort}>Annulla</button>}
+        </div>
       </section>;
     }
     if (problem?.code === 'UNSUPPORTED_VIEWER_FORMAT' && file.ext === '3mf') {
-      return <ImageViewer file={file} preview={preview} caption={SLICED_CAPTION} />;
+      return <ImageViewer file={file} preview={preview} caption={SLICED_CAPTION} onDropboxAuthRequired={onDropboxAuthRequired} />;
     }
-    return <ViewerError error={result.error} preview={preview} />;
+    return <ViewerError error={result.error} preview={preview} onDropboxAuthRequired={onDropboxAuthRequired} />;
   }
   return <>
     {!file.geometry && <Metrics value={result.mesh} />}
@@ -108,39 +120,70 @@ function imageUrl(bytes: ArrayBuffer, type: string) {
   return `data:${type};base64,${encoded.join('')}`;
 }
 
-function ImageViewer({ file, preview, caption }: AssetProps & { caption?: string }) {
+function ImageViewer({ file, preview, caption, onDropboxAuthRequired }: AssetProps & { caption?: string }) {
+  const remote = isDropboxRemote(file);
+  const [confirmed, setConfirmed] = useState(false);
+  const [sizeBytes, setSizeBytes] = useState(file.sizeBytes);
   const [imageState, setImageState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [result, setResult] = useState<{ src: string } | { error: unknown }>();
   useEffect(() => {
+    if (remote && !confirmed) return;
     let current = true;
-    void load_image_for_viewer(file.id).then(bytes => {
-      if (current) setResult({ src: imageUrl(bytes, mime(file.ext)!) });
-    }).catch(error => { if (current) setResult({ error }); });
-    return () => { current = false; };
-  }, [file.id, file.ext]);
+    let fetching = false;
+    const load = async () => {
+      const pendingCancel = waitForViewerCancel(file.id);
+      if (pendingCancel) await pendingCancel;
+      if (!current) return;
+      fetching = remote;
+      try {
+        const bytes = await load_image_for_viewer(file.id, remote, sizeBytes);
+        if (current) setResult({ src: imageUrl(bytes, mime(file.ext)!) });
+      } catch (error) {
+        if (!current) return;
+        const problem = error as Partial<IpcError> | null;
+        if (remote && problem?.code === 'CONFIRMATION_REQUIRED') {
+          const details = confirmationDetails(problem, sizeBytes);
+          if (details.reason === 'remote_fetch' && details.sizeBytes !== sizeBytes) {
+            setSizeBytes(details.sizeBytes); setConfirmed(false); return;
+          }
+        }
+        setResult({ error });
+      }
+      finally { fetching = false; }
+    };
+    void load();
+    return () => { current = false; if (fetching) cancelViewerTransfer(file.id); };
+  }, [file.id, file.ext, remote, confirmed, sizeBytes]);
+  const reset = () => { setConfirmed(false); setResult(undefined); setImageState('loading'); };
+  if (remote && !confirmed) return <><ThumbnailPreview thumb={preview} />
+    {caption && <p className="muted">{caption}</p>}
+    <div className="remote-fetch-actions"><button type="button" onClick={() => setConfirmed(true)}>Carica alta risoluzione ({formatMegabytes(sizeBytes)})</button></div></>;
   if (result && 'error' in result) {
     const problem = result.error as Partial<IpcError> | null;
     if (caption && problem?.code === 'UNSUPPORTED_VIEWER_FORMAT') {
       return <><ThumbnailPreview thumb={preview} /><p className="muted">{caption}</p></>;
     }
-    return <ViewerError error={result.error} preview={preview} />;
+    return <>{remote && <ThumbnailPreview thumb={preview} />}<ViewerError error={result.error} preview={remote ? undefined : preview} onDropboxAuthRequired={onDropboxAuthRequired} />
+      {remote && <button type="button" onClick={reset}>Torna alla miniatura</button>}</>;
   }
   if (imageState === 'failed') return <p className="notice" role="alert">Anteprima non disponibile.</p>;
   return <>
     {imageState === 'loading' && <ViewerLoading file={file} preview={preview} label="Caricamento immagine…" />}
+    {remote && !result && <button type="button" onClick={reset}>Annulla download</button>}
     {result && <img className="viewer-image" hidden={imageState !== 'ready'} src={result.src} alt={file.filename}
       onLoad={() => setImageState('ready')} onError={() => setImageState('failed')} />}
     {imageState === 'ready' && caption && <p className="muted">{caption}</p>}
   </>;
 }
 
-export function ViewerAsset({ file, preview }: AssetProps) {
-  const thumb = preview ?? file.thumbnail;
+export function ViewerAsset({ file, preview, onDropboxAuthRequired }: AssetProps) {
+  const thumb = isDropboxRemote(file) ? file.thumbnail ?? preview : preview ?? file.thumbnail;
   if (isOnlineOnly(file)) return <><ThumbnailPreview thumb={thumb} /><p className="notice">{cloudFileNotice(file.storageState)}</p></>;
-  if (isImage(file)) return <ImageViewer key={viewerFileKey(file)} file={file} preview={thumb} />;
+  const props = { file, preview: thumb, onDropboxAuthRequired };
+  if (isImage(file)) return <ImageViewer key={viewerFileKey(file)} {...props} />;
   if (isEmbeddedPreview(file)) {
-    return <ImageViewer key={viewerFileKey(file)} file={file} preview={thumb} caption={file.ext === 'lys' ? LYCHEE_CAPTION : SLICED_CAPTION} />;
+    return <ImageViewer key={viewerFileKey(file)} {...props} caption={file.ext === 'lys' ? LYCHEE_CAPTION : SLICED_CAPTION} />;
   }
-  if (isMesh(file)) return <MeshViewer key={viewerFileKey(file)} file={file} preview={thumb} />;
+  if (isMesh(file)) return <MeshViewer key={viewerFileKey(file)} {...props} />;
   return <><ThumbnailPreview thumb={thumb} /><p className="muted">Nessuna anteprima disponibile per questo formato.</p></>;
 }

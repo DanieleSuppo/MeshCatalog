@@ -14,7 +14,7 @@ const folder = (id, name, parentId, children = []) => ({
 const section = folder(12, 'Strumenti', 10);
 const root = folder(10, 'Atelier', null, [section]);
 const model = (index) => ({
-  id: 20 + index, sourceId: 1, folderId: 12, canonicalUri: `local://D:/Atelier/Strumenti/Astro_${index}.zip`,
+  id: 20 + index, sourceId: 1, sourceKind: 'local_dir', folderId: 12, canonicalUri: `local://D:/Atelier/Strumenti/Astro_${index}.zip`,
   displayTitle: `Astrolabio ${index}`, rawName: `Astro_${index}.zip`, containerKind: 'zip_archive',
   primaryExt: 'zip', hasCloudPlaceholder: false, fileCount: 2, totalBytes: 3072,
   relativePath: `Strumenti/Astro_${index}.zip`, updatedAt: 0, heroThumbnail: null, tags: [],
@@ -31,6 +31,14 @@ export function catalogFixture(command, args) {
     case 'list_sources': return [source];
     case 'get_folder_tree': return [root];
     case 'get_scan_status': return idle;
+    case 'get_dropbox_account_status': return { connected: false, accountId: null, accountEmail: null, needsReauth: false };
+    case 'connect_dropbox_oauth': return { accountEmail: 'demo@example.test' };
+    case 'disconnect_dropbox_account': case 'cancel_viewer_fetch': return;
+    case 'browse_dropbox_folders': return args.parentPath ? []
+      : [{ name: 'Stampa3D', pathDisplay: '/Stampa3D', pathNormalized: '/stampa3d' }];
+    case 'add_dropbox_source': return 2;
+    case 'get_indexer_settings': return { renderCloudStlInRam: false };
+    case 'set_cloud_ram_render_enabled': return { renderCloudStlInRam: args.enabled };
     case 'list_taxonomy_tags': return [{ id: 1, facet: 'print_tech', slug: 'resin', labelIt: 'Resina', labelEn: 'Resin' }];
     case 'override_model_tag': return;
     case 'get_model_detail': return { ...model(args.modelId - 20), sourceName: 'Atelier',

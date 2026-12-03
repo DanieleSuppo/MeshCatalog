@@ -4,7 +4,7 @@ mod glb;
 mod obj;
 mod ply;
 mod stl;
-mod threemf;
+pub(crate) mod threemf;
 pub mod viewer_loader;
 
 use thiserror::Error;

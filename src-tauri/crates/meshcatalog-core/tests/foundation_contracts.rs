@@ -14,7 +14,7 @@ fn search_contract_preserves_distinct_path_names_and_untagged_items() {
         "facets": {}, "limit": 20, "offset": 0
     }));
     assert_wire::<SearchItemDto>(json!({
-        "id": 2, "sourceId": 1, "folderId": null, "containerKind": "zip_archive",
+        "id": 2, "sourceId": 1, "sourceKind": "local_dir", "folderId": null, "containerKind": "zip_archive",
         "canonicalUri": "local://D:/Pack.zip", "displayTitle": "Pack", "rawName": "Pack.zip",
         "relativePath": "Pack.zip", "primaryExt": "zip", "hasCloudPlaceholder": false,
         "fileCount": 2, "totalBytes": 100, "updatedAt": 1000,
@@ -74,28 +74,47 @@ fn m3_taxonomy_and_smart_folder_contracts_round_trip() {
         "resinModelCount": 1, "fdmModelCount": 1, "originKind": "mixed"
     }));
     let mut detail = json!({
-        "id": 2, "sourceId": 1, "sourceName": "Test", "containerKind": "zip_archive",
+        "id": 2, "sourceId": 1, "sourceKind": "local_dir", "sourceName": "Test", "containerKind": "zip_archive",
         "canonicalUri": "local://D:/Pack.zip", "displayTitle": "Pack", "rawName": "Pack.zip",
         "primaryExt": "zip", "hasCloudPlaceholder": false, "fileCount": 2, "totalBytes": 100,
         "updatedAt": 1000, "heroThumbnail": thumb, "files": [], "tags": [tag]
     });
     assert_wire::<ModelDetailDto>(detail.clone());
+    detail["sourceKind"] = json!("dropbox");
+    assert_wire::<ModelDetailDto>(detail.clone());
     detail.as_object_mut().unwrap().remove("tags");
-    assert!(serde_json::from_value::<ModelDetailDto>(detail)
-        .unwrap()
-        .tags
-        .is_empty());
+    detail.as_object_mut().unwrap().remove("sourceKind");
+    let decoded: ModelDetailDto = serde_json::from_value(detail).unwrap();
+    assert_eq!(decoded.source_kind, SourceKind::LocalDir);
+    assert!(decoded.tags.is_empty());
 
-    let old_model_card = json!({
+    let mut old_model_card = json!({
         "id": 2, "sourceId": 1, "folderId": null, "containerKind": "zip_archive",
         "canonicalUri": "local://D:/Pack.zip", "displayTitle": "Pack", "rawName": "Pack.zip",
         "relativePath": "Pack.zip", "primaryExt": "zip", "hasCloudPlaceholder": false,
         "fileCount": 2, "totalBytes": 100, "updatedAt": 1000, "heroThumbnail": null
     });
-    assert!(serde_json::from_value::<ModelCardDto>(old_model_card)
-        .unwrap()
-        .tags
-        .is_empty());
+    let decoded: ModelCardDto = serde_json::from_value(old_model_card.clone()).unwrap();
+    assert_eq!(decoded.source_kind, SourceKind::LocalDir);
+    assert!(decoded.tags.is_empty());
+    old_model_card["sourceKind"] = json!("dropbox");
+    old_model_card["tags"] = json!([]);
+    assert_wire::<SearchItemDto>(old_model_card);
+}
+
+#[test]
+fn m4_dropbox_and_settings_contracts_round_trip() {
+    assert_wire::<DropboxConnectResultDto>(json!({"accountEmail": "user@example.test"}));
+    assert_wire::<DropboxAccountStatusDto>(
+        json!({"connected": false, "accountId": null, "accountEmail": null, "needsReauth": false}),
+    );
+    assert_wire::<DropboxAccountStatusDto>(
+        json!({"connected": true, "accountId": "dbid:test", "accountEmail": "user@example.test", "needsReauth": false}),
+    );
+    assert_wire::<DropboxRemoteFolderDto>(
+        json!({"name": "FoO", "pathDisplay": "/FoO", "pathNormalized": "/foo"}),
+    );
+    assert_wire::<IndexerSettingsDto>(json!({"renderCloudStlInRam": false}));
 }
 
 #[test]
@@ -155,6 +174,11 @@ fn errors_expose_stable_codes_without_leaking_database_errors() {
         (IpcError::MeshTooLargeBlocked, "MESH_TOO_LARGE_BLOCKED"),
         (IpcError::CorruptMeshOrAsset, "CORRUPT_MESH_OR_ASSET"),
         (IpcError::InvalidTag, "INVALID_TAG"),
+        (IpcError::DropboxAuthRequired, "DROPBOX_AUTH_REQUIRED"),
+        (IpcError::DropboxAuthFailed, "DROPBOX_AUTH_FAILED"),
+        (IpcError::DropboxRateLimited, "DROPBOX_RATE_LIMITED"),
+        (IpcError::DropboxNetworkError, "DROPBOX_NETWORK_ERROR"),
+        (IpcError::RemoteRangeUnsupported, "REMOTE_RANGE_UNSUPPORTED"),
     ];
     for (error, code) in examples {
         let wire = serde_json::to_value(error).unwrap();
@@ -167,9 +191,14 @@ fn errors_expose_stable_codes_without_leaking_database_errors() {
 
 #[test]
 fn confirmation_exposes_only_structured_details() {
-    let details =
-        r#"{"sizeBytes":142000000,"triangleCount":4200000,"reason":"high_triangle_count"}"#;
-    let wire = serde_json::to_value(IpcError::ConfirmationRequired(details.to_string())).unwrap();
-    assert_eq!(wire["code"], "CONFIRMATION_REQUIRED");
-    assert_eq!(wire["details"], details);
+    for details in [
+        r#"{"sizeBytes":142000000,"triangleCount":4200000,"reason":"high_triangle_count"}"#,
+        r#"{"sizeBytes":142000000,"reason":"large_size"}"#,
+        r#"{"sizeBytes":142000000,"reason":"remote_fetch"}"#,
+    ] {
+        let wire =
+            serde_json::to_value(IpcError::ConfirmationRequired(details.to_string())).unwrap();
+        assert_eq!(wire["code"], "CONFIRMATION_REQUIRED");
+        assert_eq!(wire["details"], details);
+    }
 }

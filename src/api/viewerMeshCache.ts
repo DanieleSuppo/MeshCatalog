@@ -1,4 +1,4 @@
-import { load_mesh_bytes_for_viewer, parseViewerMesh, validate_viewer_cache } from './tauriClient';
+import { cancel_viewer_fetch, load_mesh_bytes_for_viewer, parseViewerMesh, validate_viewer_cache } from './tauriClient';
 import type { FileCardDto, IpcError, ViewerMeshData } from '../types/catalog';
 
 export interface MeshConfirmation extends IpcError { code: 'CONFIRMATION_REQUIRED'; stamp: string | null }
@@ -8,12 +8,37 @@ interface Slot {
   modelId: number | null;
   stamp?: string | null;
   confirmation?: MeshConfirmation;
+  remotePrompt?: MeshConfirmation;
+  remoteConfirmed?: boolean;
+  largeConfirmed?: boolean;
+  fetching?: boolean;
   mesh?: Promise<ViewerMeshData>;
   retainedBytes?: number;
 }
 
 const slots = new Map<number, Slot>(); // Insertion order is least to most recently used.
-const unstampedPrompts = new WeakMap<MeshConfirmation, string>();
+const prompts = new WeakMap<MeshConfirmation, { key: string; remotePrompt?: MeshConfirmation; remoteConfirmed: boolean }>();
+const pendingCancels = new Map<number, Promise<void>>();
+export const waitForViewerCancel = (id: number) => pendingCancels.get(id);
+export function cancelViewerTransfer(id: number) {
+  const pending = cancel_viewer_fetch(id).catch(() => undefined).finally(() => {
+    if (pendingCancels.get(id) === pending) pendingCancels.delete(id);
+  });
+  pendingCancels.set(id, pending);
+}
+
+export function confirmationDetails(error: Partial<IpcError>, fallback: number): {
+  reason?: string; sizeBytes: number; triangleCount?: number;
+} {
+  try {
+    const details = JSON.parse(error.details ?? '{}');
+    return {
+      reason: typeof details.reason === 'string' ? details.reason : undefined,
+      sizeBytes: Number.isSafeInteger(details.sizeBytes) && details.sizeBytes >= 0 ? details.sizeBytes : fallback,
+      triangleCount: Number.isSafeInteger(details.triangleCount) ? details.triangleCount : undefined,
+    };
+  } catch { return { sizeBytes: fallback }; }
+}
 const maxBytes = 256 * 1024 * 1024;
 const changed = () => new Error('Il file è cambiato. Riapri l’anteprima.');
 export const viewerFileKey = (file: FileCardDto) => JSON.stringify([
@@ -23,7 +48,10 @@ export const viewerFileKey = (file: FileCardDto) => JSON.stringify([
 
 export function invalidateViewerMeshes(sourceId: number, modelIds?: ReadonlySet<number>) {
   for (const [id, slot] of slots) {
-    if (slot.sourceId === sourceId && (!modelIds?.size || slot.modelId === null || modelIds.has(slot.modelId))) slots.delete(id);
+    if (slot.sourceId === sourceId && (!modelIds?.size || slot.modelId === null || modelIds.has(slot.modelId))) {
+      if (slot.fetching) cancelViewerTransfer(id);
+      slots.delete(id);
+    }
   }
 }
 
@@ -43,7 +71,10 @@ function retain(id: number, slot: Slot, bytes: number) {
 
 async function fill(id: number, slot: Slot) {
   try {
-    const bytes = await load_mesh_bytes_for_viewer(id, false, !!slot.confirmation);
+    slot.fetching = !!slot.remoteConfirmed;
+    const expectedSizeBytes = slot.remotePrompt && confirmationDetails(slot.remotePrompt, 0).sizeBytes;
+    const bytes = await load_mesh_bytes_for_viewer(id, !!slot.remoteConfirmed, !!slot.largeConfirmed, expectedSizeBytes);
+    slot.fetching = false;
     if (slots.get(id) !== slot) throw changed();
     // Bind the payload to one live revision, including changes during the byte transfer.
     const after = await validate_viewer_cache(id);
@@ -54,24 +85,29 @@ async function fill(id: number, slot: Slot) {
     else retain(id, slot, bytes.byteLength);
     return mesh;
   } catch (error) {
+    slot.fetching = false;
     if (slots.get(id) !== slot) throw changed();
     slots.delete(id);
     if ((error as Partial<IpcError>)?.code === 'CONFIRMATION_REQUIRED') {
       const prompt = { ...error as MeshConfirmation, stamp: slot.stamp ?? null };
-      if (prompt.stamp === null) unstampedPrompts.set(prompt, slot.key);
+      prompts.set(prompt, { key: slot.key, remoteConfirmed: !!slot.remoteConfirmed, remotePrompt: slot.remotePrompt });
       throw prompt;
     }
     throw error;
   }
 }
 
-export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmation) {
+export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmation, signal?: AbortSignal) {
   const { id, sourceId, modelId } = file;
-  if (file.storageState !== 'local_resident' && file.storageState !== 'zip_entry') {
+  if (file.storageState === 'cloud_placeholder') {
     slots.delete(id);
     throw { code: 'CLOUD_PLACEHOLDER_BLOCKED', message: 'File Online-Only.' } satisfies IpcError;
   }
+  const cancelling = waitForViewerCancel(id);
+  if (cancelling) await cancelling;
+  signal?.throwIfAborted();
   const key = viewerFileKey(file);
+  const remote = file.storageState === 'dropbox_remote';
   let slot = slots.get(id);
   if (!slot || slot.key !== key || slot.sourceId !== sourceId || slot.modelId !== modelId) {
     slot = { key, sourceId, modelId };
@@ -85,8 +121,11 @@ export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmati
     throw error;
   }
   if (slots.get(id) !== slot) throw changed();
+  signal?.throwIfAborted();
   if (slot.mesh && stamp !== null && stamp === slot.stamp) {
-    if (slot.confirmation && consent?.stamp !== stamp) throw slot.confirmation;
+    if (slot.confirmation && !(remote && slot.retainedBytes !== undefined) && consent !== slot.confirmation) {
+      throw slot.remotePrompt ?? slot.confirmation;
+    }
     slots.delete(id);
     slots.set(id, slot);
     return slot.mesh;
@@ -97,11 +136,23 @@ export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmati
     slots.set(id, slot);
   }
   slot.stamp = stamp;
-  if (consent?.stamp === stamp && (stamp !== null || unstampedPrompts.get(consent) === key)) {
+  const proof = consent && prompts.get(consent);
+  if (consent && proof?.key === key && consent.stamp === stamp) {
+    const { reason } = confirmationDetails(consent, file.sizeBytes);
     slot.confirmation = consent;
-    // No live identity to bind consent to: authorize only this fresh read of the prompted asset.
-    if (stamp === null) unstampedPrompts.delete(consent);
+    slot.remoteConfirmed = remote && (reason === 'remote_fetch' || proof.remoteConfirmed);
+    slot.largeConfirmed = reason !== 'remote_fetch' && (!remote || proof.remoteConfirmed);
+    slot.remotePrompt = reason === 'remote_fetch' ? consent : proof.remotePrompt;
+    // An unstamped consent applies to one fresh read only.
+    if (stamp === null) prompts.delete(consent);
   }
-  slot.mesh = fill(id, slot);
+  const active = slot;
+  const abort = () => {
+    if (slots.get(id) !== active || !active.fetching) return;
+    slots.delete(id);
+    cancelViewerTransfer(id);
+  };
+  signal?.addEventListener('abort', abort, { once: true });
+  slot.mesh = fill(id, slot).finally(() => signal?.removeEventListener('abort', abort));
   return slot.mesh;
 }

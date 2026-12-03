@@ -2,8 +2,12 @@ import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import type { UnlistenFn } from '@tauri-apps/api/event';
 import type {
+  DropboxAccountStatusDto,
+  DropboxConnectResultDto,
+  DropboxRemoteFolderDto,
   FolderTreeNode,
   IndexerEvents,
+  IndexerSettingsDto,
   ModelDetailDto,
   ScanStatusDto,
   SearchQuery,
@@ -20,6 +24,16 @@ export const add_local_source = (path: string, name?: string) =>
   invoke<number>('add_local_source', name === undefined ? { path } : { path, name });
 export const remove_source = (sourceId: number) => invoke<void>('remove_source', { sourceId });
 export const pick_local_folder = () => invoke<string | null>('pick_local_folder');
+export const get_dropbox_account_status = () => invoke<DropboxAccountStatusDto>('get_dropbox_account_status');
+export const connect_dropbox_oauth = () => invoke<DropboxConnectResultDto>('connect_dropbox_oauth');
+export const disconnect_dropbox_account = () => invoke<void>('disconnect_dropbox_account');
+export const browse_dropbox_folders = (parentPath?: string) =>
+  invoke<DropboxRemoteFolderDto[]>('browse_dropbox_folders', parentPath === undefined ? undefined : { parentPath });
+export const add_dropbox_source = (remotePath: string, name?: string) =>
+  invoke<number>('add_dropbox_source', name === undefined ? { remotePath } : { remotePath, name });
+export const get_indexer_settings = () => invoke<IndexerSettingsDto>('get_indexer_settings');
+export const set_cloud_ram_render_enabled = (enabled: boolean) =>
+  invoke<IndexerSettingsDto>('set_cloud_ram_render_enabled', { enabled });
 export const start_index_scan = (sourceId?: number) =>
   invoke<void>('start_index_scan', sourceId === undefined ? undefined : { sourceId });
 export const cancel_index_scan = (sourceId?: number) =>
@@ -38,9 +52,13 @@ export const pause_index_scan = (sourceId?: number) =>
 export const resume_index_scan = (sourceId?: number) =>
   invoke<void>('resume_index_scan', sourceId === undefined ? undefined : { sourceId });
 export const validate_viewer_cache = (fileId: number) => invoke<string | null>('validate_viewer_cache', { fileId });
-export const load_mesh_bytes_for_viewer = (fileId: number, allowRemoteFetch = false, confirmLarge = false) =>
-  invoke<ArrayBuffer>('load_mesh_bytes_for_viewer', { fileId, allowRemoteFetch, confirmLarge });
-export const load_image_for_viewer = (fileId: number) => invoke<ArrayBuffer>('load_image_for_viewer', { fileId });
+export const load_mesh_bytes_for_viewer = (fileId: number, allowRemoteFetch = false, confirmLarge = false, expectedSizeBytes?: number) =>
+  invoke<ArrayBuffer>('load_mesh_bytes_for_viewer', { fileId, allowRemoteFetch, confirmLarge,
+    ...(allowRemoteFetch && expectedSizeBytes !== undefined ? { expectedSizeBytes } : {}) });
+export const load_image_for_viewer = (fileId: number, allowRemoteFetch = false, expectedSizeBytes?: number) =>
+  invoke<ArrayBuffer>('load_image_for_viewer', allowRemoteFetch ? { fileId, allowRemoteFetch,
+    ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }) } : { fileId });
+export const cancel_viewer_fetch = (fileId: number) => invoke<void>('cancel_viewer_fetch', { fileId });
 
 export function parseViewerMesh(buffer: ArrayBuffer): ViewerMeshData {
   const headerSize = 28;

@@ -16,10 +16,15 @@ export interface TopCommandBarProps {
   hasSources: boolean;
   navOpen: boolean;
   onToggleNav: () => void;
+  cloudRamEnabled?: boolean;
+  cloudRamBusy?: boolean;
+  cloudRamError?: string;
+  onToggleCloudRam?: (enabled: boolean) => void;
+  onRetryCloudRam?: () => void;
 }
 
 export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPauseScan, onResumeScan, viewMode, onView, searchText, onSearch,
-  queryTimeMs, hasSources, navOpen, onToggleNav }: TopCommandBarProps) {
+  queryTimeMs, hasSources, navOpen, onToggleNav, cloudRamEnabled = false, cloudRamBusy, cloudRamError, onToggleCloudRam, onRetryCloudRam }: TopCommandBarProps) {
   const running = status?.isRunning;
   const paused = running && status.isPaused;
   const lastIssue = status?.recentErrors.at(-1);
@@ -43,8 +48,11 @@ export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPa
             : <button onClick={onPauseScan} aria-label="Metti in pausa la scansione">Pausa</button>}
           <button onClick={onCancelScan} aria-label="Annulla scansione">Annulla</button>
         </span></>}
+      {onToggleCloudRam && <button type="button" className="cloud-ram-switch" role="switch" aria-checked={cloudRamEnabled}
+        disabled={cloudRamBusy} onClick={() => onToggleCloudRam(!cloudRamEnabled)}>Genera render 3D in RAM per modelli Cloud privi di foto</button>}
       <span className="query-time">Query <span className="number">{queryTimeMs == null ? '—' : `${formatNumber(queryTimeMs)} ms`}</span></span>
     </div>
+    {cloudRamError && <div className="scan-notice" role="alert">{cloudRamError}{onRetryCloudRam && <> <button type="button" onClick={onRetryCloudRam}>Riprova</button></>}</div>}
     {(scanError || lastIssue) && <div className="scan-notice" role="status">{scanError || `${lastIssue!.recoverable ? 'Avviso' : 'Errore'}: ${lastIssue!.message}${lastIssue!.path ? ` · ${lastIssue!.path}` : ''}`}</div>}
   </header>;
 }
