@@ -17,7 +17,9 @@ Questa guida definisce i prerequisiti, i comandi eseguibili di verifica automati
 ### Su Windows 10/11 (`x86_64-pc-windows-msvc`)
 - Clone su **NTFS locale fuori da cartelle sincronizzate Dropbox** (es. `C:\Dev\MeshCatalog` o `C:\Users\<utente>\MeshCatalog\git`).
 - **Rust toolchain (`x86_64-pc-windows-msvc`)**, Visual Studio C++ Build Tools, Node.js LTS, WebView2 Runtime.
-- App Dropbox registrata con flusso **OAuth 2.0 PKCE** pubblico (`redirect_uri = http://localhost:53682/callback`, da registrare esattamente così, scope `account_info.read files.metadata.read files.content.read`) e `MESHCATALOG_DROPBOX_CLIENT_ID` configurato in build/env.
+- Registra un’app **Full Dropbox** con OAuth 2.0 PKCE, redirect URI esatto `http://localhost:53682/callback` e permessi `account_info.read files.metadata.read files.content.read`.
+- Dalla root del repository, esegui una sola volta `Copy-Item .env.example .env` e inserisci la **App key pubblica** dopo `MESHCATALOG_DROPBOX_CLIENT_ID=`. Non usare l’App secret. Git ignora `.env`.
+- A runtime ha priorità l’override opzionale `$env:MESHCATALOG_DROPBOX_CLIENT_ID`; seguono `.env` nella directory corrente, `.env` nella directory padre e infine la chiave incorporata in compilazione. `tauri build` incorpora la chiave dalla variabile di build o dal `.env` della root: non distribuire `.env` con il binario.
 
 ---
 
@@ -94,11 +96,15 @@ Questa guida definisce i prerequisiti, i comandi eseguibili di verifica automati
 Eseguire su Windows nativo dopo `git pull` su directory NTFS locale fuori da Dropbox:
 
 ```powershell
+# Una tantum, dalla root, prima della build. Non sovrascrivere una configurazione esistente.
+if (-not (Test-Path .env)) {
+    Copy-Item .env.example .env
+    notepad .env  # Inserisci la App key, salva e chiudi prima di proseguire.
+}
 npm ci
 npm run build
 cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace
 cargo test --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc --workspace
-$env:MESHCATALOG_DROPBOX_CLIENT_ID = "<client-id-app-dropbox>"
 npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked
 ```
 

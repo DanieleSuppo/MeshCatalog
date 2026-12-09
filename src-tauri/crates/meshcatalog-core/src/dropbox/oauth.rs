@@ -19,13 +19,31 @@ const PORT: u16 = 53682;
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(180);
 const POLL: Duration = Duration::from_millis(50);
 
+#[path = "client_id_env.rs"]
+mod client_id_env;
+
 pub fn client_id() -> Result<String, IpcError> {
-    resolve_client_id(
-        std::env::var("MESHCATALOG_DROPBOX_CLIENT_ID")
-            .ok()
-            .as_deref(),
+    configured_client_id(
+        std::env::var(client_id_env::KEY).ok().as_deref(),
+        std::env::current_dir().ok().as_deref(),
         option_env!("MESHCATALOG_DROPBOX_CLIENT_ID"),
     )
+}
+
+fn configured_client_id(
+    runtime: Option<&str>,
+    cwd: Option<&std::path::Path>,
+    build: Option<&str>,
+) -> Result<String, IpcError> {
+    if let Ok(id) = resolve_client_id(runtime, None) {
+        return Ok(id);
+    }
+    let local = cwd.and_then(|dir| {
+        dir.ancestors()
+            .take(2)
+            .find_map(|parent| client_id_env::read_key(&parent.join(".env")))
+    });
+    resolve_client_id(local.as_deref(), build)
 }
 
 pub fn resolve_client_id(runtime: Option<&str>, build: Option<&str>) -> Result<String, IpcError> {
@@ -272,4 +290,34 @@ fn reply(mut stream: TcpStream, success: bool) {
     };
     let body = format!("<!doctype html><html lang=\"it\"><meta charset=\"utf-8\"><title>MeshCatalog</title><p>{message}</p></html>");
     let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n{body}", body.len());
+}
+
+#[cfg(test)]
+mod client_id_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn runtime_then_nearest_dotenv_then_embedded_key() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("src-tauri");
+        fs::create_dir(&cwd).unwrap();
+        fs::write(root.path().join(".env"), "\r\n # comment\r\nOTHER=ignored\r\n MESHCATALOG_DROPBOX_CLIENT_ID = ''\r\n export MESHCATALOG_DROPBOX_CLIENT_ID = \"root-key\" \r\n").unwrap();
+        let resolve = |runtime| configured_client_id(runtime, Some(&cwd), Some("embedded"));
+        assert_eq!(resolve(Some(" runtime ")).unwrap(), "runtime");
+        assert_eq!(resolve(Some(" \t")).unwrap(), "root-key");
+        fs::write(
+            cwd.join(".env"),
+            "MESHCATALOG_DROPBOX_CLIENT_ID='local-key'",
+        )
+        .unwrap();
+        assert_eq!(resolve(None).unwrap(), "local-key");
+        fs::remove_file(root.path().join(".env")).unwrap();
+        fs::write(cwd.join(".env"), "MESHCATALOG_DROPBOX_CLIENT_ID = '  '").unwrap();
+        assert_eq!(resolve(None).unwrap(), "embedded");
+        assert!(matches!(
+            configured_client_id(Some(" "), Some(&cwd), Some(" ")),
+            Err(IpcError::DropboxAuthFailed)
+        ));
+    }
 }
