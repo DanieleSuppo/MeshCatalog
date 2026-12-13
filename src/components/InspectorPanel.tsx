@@ -31,9 +31,10 @@ interface InspectorProps extends TagControls {
   quickLook: boolean;
   onQuickLook: () => void;
   onDropboxAuthRequired?: () => void;
+  onViewerFailure?: (file: FileCardDto, message: string) => void;
 }
 
-export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFile, onClose, quickLook, onQuickLook, onDropboxAuthRequired, ...tagControls }: InspectorProps) {
+export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFile, onClose, quickLook, onQuickLook, onDropboxAuthRequired, onViewerFailure, ...tagControls }: InspectorProps) {
   const heading = useRef<HTMLHeadingElement>(null);
   const stage = useRef<HTMLDivElement>(null);
   const [show3d, setShow3d] = useState(false);
@@ -48,6 +49,8 @@ export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFil
   const placeholder = !!detail?.hasCloudPlaceholder || file?.storageState === 'cloud_placeholder';
   const active3d = show3d && !quickLook && file && isMesh(file) && !isOnlineOnly(file);
   const activeImage = !quickLook && file && (remoteImage || (standalone && !thumb && isImage(file) && !isOnlineOnly(file)));
+  const reportableFailure = onViewerFailure
+    ? (failed: FileCardDto, message: string) => { setShow3d(false); onViewerFailure(failed, message); } : undefined;
   useLayoutEffect(() => {
     const node = stage.current, pane = node?.parentElement;
     if (!active3d || !node || !pane) return;
@@ -80,7 +83,7 @@ export function InspectorPanel({ item, detail, file, error, onRetry, onSelectFil
           <button type="button" aria-haspopup="dialog" aria-keyshortcuts="Space" onClick={onQuickLook}>Apri QuickLook</button>
         </div>
         {file && (active3d || activeImage) &&
-          <div ref={stage} tabIndex={-1} role="region" aria-label="Anteprima del file"><ViewerAsset file={file} preview={thumb} onDropboxAuthRequired={onDropboxAuthRequired} /></div>}
+          <div ref={stage} tabIndex={-1} role="region" aria-label="Anteprima del file"><ViewerAsset file={file} preview={thumb} onDropboxAuthRequired={onDropboxAuthRequired} onTerminalFailure={reportableFailure} /></div>}
         {detail && !standalone && <ModelTags detail={detail} {...tagControls} />}
         {(detail || file) && <dl>
           <div><dt>Nome originale</dt><dd>{detail?.rawName ?? file?.filename}</dd></div>

@@ -146,6 +146,22 @@ test('remote image shows local thumbnail without IPC and cancels an explicitly a
   await act(async () => stalled.resolve(new Uint8Array([137, 80, 78, 71]).buffer));
 });
 
+test('Inspector retains the thumbnail and reports failed high-resolution loads, including standalone files', async () => {
+  const failures = [];
+  handler = () => { throw { code: 'DROPBOX_NETWORK_ERROR', message: 'Offline' }; };
+  for (const modelId of [null, 90]) {
+    const selected = { ...file, modelId };
+    await render(InspectorPanel, { file: selected, item: selected, onViewerFailure: (item, message) => failures.push([item.relPath, message]) });
+    await click(button('Carica alta risoluzione (1,234567 MB)'));
+    assert.equal(document.querySelectorAll('#inspector [role=alert]').length, 0);
+    assert.ok(document.querySelector('#inspector .thumbnail'));
+    assert.ok(button('Carica alta risoluzione (1,234567 MB)'));
+    assert.equal(failures.at(-1)?.[0], selected.relPath);
+    await clear();
+  }
+  assert.equal(failures.length, 2);
+});
+
 test('a revised remote image size requires a fresh click before fetching', async () => {
   calls.length = 0;
   handler = (command, args) => {

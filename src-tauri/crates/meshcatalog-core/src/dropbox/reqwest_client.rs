@@ -41,7 +41,6 @@ impl ReqwestDropboxClient {
             .map_err(|_| IpcError::DropboxNetworkError)?;
         let content = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(8))
-            .timeout(Duration::from_secs(30))
             .redirect(Policy::none())
             .retry(reqwest::retry::never())
             .build()
@@ -274,14 +273,14 @@ impl DropboxClient for ReqwestDropboxClient {
             }
         }
         cancellable_content(cancel, async {
-            let response = self
-                .content
-                .post(format!("{CONTENT}/files/download"))
-                .bearer_auth(access)
-                .header("Dropbox-API-Arg", arg)
-                .send()
-                .await
-                .map_err(network)?;
+            let response = content_step(
+                self.content
+                    .post(format!("{CONTENT}/files/download"))
+                    .bearer_auth(access)
+                    .header("Dropbox-API-Arg", arg)
+                    .send(),
+            )
+            .await?;
             let status = response.status();
             match status.as_u16() {
                 200..=299 => read_content(response, max_bytes, false).await,
@@ -342,13 +341,13 @@ impl RemoteRangeReader for HttpRangeReader {
         }
         // Never retry a Range after a response may have consumed part of the archive budget.
         cancellable_content(&self.cancel, async {
-            let response = self
-                .http
-                .get(self.link.clone())
-                .header(RANGE, format!("bytes={start}-{end}"))
-                .send()
-                .await
-                .map_err(network)?;
+            let response = content_step(
+                self.http
+                    .get(self.link.clone())
+                    .header(RANGE, format!("bytes={start}-{end}"))
+                    .send(),
+            )
+            .await?;
             let status = response.status();
             if matches!(status.as_u16(), 429 | 500..=599) {
                 return Err(status_error(status, response.headers()));
@@ -446,6 +445,14 @@ fn response_error(status: u16, body: Value, exchange: bool) -> DropboxError {
     }
 }
 
+// Bound each wait, not the total lifetime of a progressing download.
+async fn content_step<T>(step: impl Future<Output = reqwest::Result<T>>) -> DropboxResult<T> {
+    tokio::time::timeout(Duration::from_secs(30), step)
+        .await
+        .map_err(|_| DropboxError::Unavailable(None))?
+        .map_err(network)
+}
+
 async fn read_content(
     mut response: reqwest::Response,
     max: u64,
@@ -455,7 +462,7 @@ async fn read_content(
         return Err(IpcError::MeshTooLargeBlocked.into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(network)? {
+    while let Some(chunk) = content_step(response.chunk()).await? {
         if chunk.len() as u64 > max - bytes.len() as u64 {
             return Err(IpcError::MeshTooLargeBlocked.into());
         }
@@ -619,6 +626,39 @@ mod tests {
             response_error(409, json!({"error": {".tag": "reset"}}), false),
             DropboxError::CursorReset
         ));
+    }
+
+    // Real time, real HTTP transport: keep this out of the fast suite.
+    #[test]
+    #[ignore = "takes longer than the 30 s idle deadline"]
+    fn active_range_outlives_the_idle_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let range = HttpRangeReader {
+            http: ReqwestDropboxClient::new(None).unwrap().content,
+            link: Url::parse(&format!(
+                "http://{}/content",
+                listener.local_addr().unwrap()
+            ))
+            .unwrap(),
+            len: 3,
+            cancel: CancellationToken::new(),
+        };
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                for line in BufReader::new(&mut peer).lines() {
+                    if line.unwrap().is_empty() { break; }
+                }
+                peer.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-2/3\r\nContent-Length: 3\r\n\r\na").unwrap();
+                for byte in b"bc" {
+                    std::thread::sleep(Duration::from_secs(16));
+                    peer.write_all(&[*byte]).unwrap();
+                }
+            });
+            assert_eq!(range.read_range(0, 2).unwrap(), b"abc");
+            server.join().unwrap();
+        });
     }
 
     #[test]

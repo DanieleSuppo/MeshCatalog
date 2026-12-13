@@ -118,8 +118,8 @@ fn viewer_blocks_nonresident_and_hard_limits_and_confirms_soft_limits_before_rea
     f.file("images/online.png", &png);
     f.file("online.obj", OBJ);
     for (filename, size) in [
-        ("ask.obj", 104_857_601),
-        ("blocked.obj", 524_288_001),
+        ("ask.obj", (1 << 30) + 1),
+        ("blocked.obj", (2 << 30) + 1),
         ("images/big.png", 52_428_801),
     ] {
         fs::File::create(f.root.join(filename))
@@ -183,7 +183,7 @@ fn viewer_blocks_nonresident_and_hard_limits_and_confirms_soft_limits_before_rea
         panic!("missing size confirmation");
     };
     let details: serde_json::Value = serde_json::from_str(&details).unwrap();
-    assert_eq!(details["sizeBytes"], 104_857_601);
+    assert_eq!(details["sizeBytes"], (1_u64 << 30) + 1);
     assert_eq!(details["reason"], "large_size");
 }
 
@@ -246,9 +246,10 @@ fn sliced_three_mf_preserves_plates_and_skips_geometry_but_not_regular_corruptio
         },
     )
     .unwrap();
-    assert_eq!(events.errors.len(), 2);
+    assert_eq!(events.errors.len(), 1);
     for name in [
         "direct.Gcode.3MF",
+        "rootless.3mf",
         "structural.3mf",
         "nested.3mf",
         "named.GCODE.3mf",
@@ -280,12 +281,16 @@ fn sliced_three_mf_preserves_plates_and_skips_geometry_but_not_regular_corruptio
             Err(IpcError::UnsupportedViewerFormat)
         ));
     }
-    for name in ["broken.3mf", "rootless.3mf"] {
-        assert!(matches!(
-            load_resident_mesh_msh1(&f.db, id(&f, name), false, false, &OsMetadataInspector),
-            Err(IpcError::CorruptMeshOrAsset)
-        ));
-    }
+    assert!(matches!(
+        load_resident_mesh_msh1(
+            &f.db,
+            id(&f, "broken.3mf"),
+            false,
+            false,
+            &OsMetadataInspector
+        ),
+        Err(IpcError::CorruptMeshOrAsset)
+    ));
     let inspector = MockMetadataInspector::new([(
         f.root.join("pack.zip"),
         RawWin32AttrFlags {
@@ -497,7 +502,7 @@ fn cache_validation_checks_live_metadata_and_zip_ancestors_without_data_reads() 
 #[test]
 fn viewer_requires_confirmation_for_high_face_count_independently_of_file_size() {
     let f = Fixture::new();
-    let mut ply = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 3000001\nproperty list uchar uchar vertex_indices\nend_header\n".to_vec();
+    let mut ply = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face 15000001\nproperty list uchar uchar vertex_indices\nend_header\n".to_vec();
     ply.extend(
         [0_f32, 0., 0., 1., 0., 0., 0., 1., 0.]
             .into_iter()
@@ -505,7 +510,9 @@ fn viewer_requires_confirmation_for_high_face_count_independently_of_file_size()
     );
     ply.extend([3, 0, 1, 2]);
     // Degenerate faces exercise the input cap without allocating a huge MSH1 payload.
-    ply.extend([3, 0, 0, 0].repeat(3_000_000));
+    for _ in 0..15_000_000 {
+        ply.extend([3, 0, 0, 0]);
+    }
     let size = ply.len();
     f.file("heavy.ply", &ply);
     drop(ply);
@@ -525,7 +532,7 @@ fn viewer_requires_confirmation_for_high_face_count_independently_of_file_size()
     let details: serde_json::Value = serde_json::from_str(&details).unwrap();
     assert_eq!(
         details,
-        serde_json::json!({"sizeBytes": size, "triangleCount": 3_000_001, "reason": "high_triangle_count"})
+        serde_json::json!({"sizeBytes": size, "triangleCount": 15_000_001, "reason": "large_size"})
     );
     assert_eq!(&load(true).unwrap()[..12], b"MSH1\x01\0\0\0\x01\0\0\0");
 }

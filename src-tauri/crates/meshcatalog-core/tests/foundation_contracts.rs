@@ -200,8 +200,8 @@ fn errors_expose_stable_codes_without_leaking_database_errors() {
 #[test]
 fn confirmation_exposes_only_structured_details() {
     for details in [
-        r#"{"sizeBytes":142000000,"triangleCount":4200000,"reason":"high_triangle_count"}"#,
-        r#"{"sizeBytes":142000000,"reason":"large_size"}"#,
+        r#"{"sizeBytes":142000000,"triangleCount":15000001,"reason":"large_size"}"#,
+        r#"{"sizeBytes":1073741825,"triangleCount":null,"reason":"large_size"}"#,
         r#"{"sizeBytes":142000000,"reason":"remote_fetch"}"#,
     ] {
         let wire =

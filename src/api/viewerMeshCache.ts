@@ -8,16 +8,13 @@ interface Slot {
   modelId: number | null;
   stamp?: string | null;
   confirmation?: MeshConfirmation;
-  remotePrompt?: MeshConfirmation;
-  remoteConfirmed?: boolean;
-  largeConfirmed?: boolean;
   fetching?: boolean;
   mesh?: Promise<ViewerMeshData>;
   retainedBytes?: number;
 }
 
 const slots = new Map<number, Slot>(); // Insertion order is least to most recently used.
-const prompts = new WeakMap<MeshConfirmation, { key: string; remotePrompt?: MeshConfirmation; remoteConfirmed: boolean }>();
+const prompts = new WeakMap<MeshConfirmation, { key: string }>();
 const pendingCancels = new Map<number, Promise<void>>();
 export const waitForViewerCancel = (id: number) => pendingCancels.get(id);
 export function cancelViewerTransfer(id: number) {
@@ -69,11 +66,13 @@ function retain(id: number, slot: Slot, bytes: number) {
   }
 }
 
-async function fill(id: number, slot: Slot) {
+async function fill(id: number, slot: Slot, remote: boolean) {
   try {
-    slot.fetching = !!slot.remoteConfirmed;
-    const expectedSizeBytes = slot.remotePrompt && confirmationDetails(slot.remotePrompt, 0).sizeBytes;
-    const bytes = await load_mesh_bytes_for_viewer(id, !!slot.remoteConfirmed, !!slot.largeConfirmed, expectedSizeBytes);
+    // Explicit 3D requests pre-authorize the remote fetch (cancellable).
+    // Only the large-file confirmation still gates the transfer.
+    slot.fetching = remote;
+    const expectedSize = slot.confirmation && confirmationDetails(slot.confirmation, 0).sizeBytes;
+    const bytes = await load_mesh_bytes_for_viewer(id, remote, !!slot.confirmation, expectedSize || undefined);
     slot.fetching = false;
     if (slots.get(id) !== slot) throw changed();
     // Bind the payload to one live revision, including changes during the byte transfer.
@@ -90,7 +89,7 @@ async function fill(id: number, slot: Slot) {
     slots.delete(id);
     if ((error as Partial<IpcError>)?.code === 'CONFIRMATION_REQUIRED') {
       const prompt = { ...error as MeshConfirmation, stamp: slot.stamp ?? null };
-      prompts.set(prompt, { key: slot.key, remoteConfirmed: !!slot.remoteConfirmed, remotePrompt: slot.remotePrompt });
+      prompts.set(prompt, { key: slot.key });
       throw prompt;
     }
     throw error;
@@ -123,8 +122,13 @@ export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmati
   if (slots.get(id) !== slot) throw changed();
   signal?.throwIfAborted();
   if (slot.mesh && stamp !== null && stamp === slot.stamp) {
-    if (slot.confirmation && !(remote && slot.retainedBytes !== undefined) && consent !== slot.confirmation) {
-      throw slot.remotePrompt ?? slot.confirmation;
+    if (slot.confirmation) {
+      if (consent === slot.confirmation || slot.retainedBytes !== undefined) {
+        slots.delete(id);
+        slots.set(id, slot);
+        return slot.mesh;
+      }
+      throw slot.confirmation;
     }
     slots.delete(id);
     slots.set(id, slot);
@@ -138,11 +142,9 @@ export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmati
   slot.stamp = stamp;
   const proof = consent && prompts.get(consent);
   if (consent && proof?.key === key && consent.stamp === stamp) {
-    const { reason } = confirmationDetails(consent, file.sizeBytes);
+    // Single large-file confirmation (size and possible triangles).
+    // Remote fetching is already authorized by the explicit 3D request.
     slot.confirmation = consent;
-    slot.remoteConfirmed = remote && (reason === 'remote_fetch' || proof.remoteConfirmed);
-    slot.largeConfirmed = reason !== 'remote_fetch' && (!remote || proof.remoteConfirmed);
-    slot.remotePrompt = reason === 'remote_fetch' ? consent : proof.remotePrompt;
     // An unstamped consent applies to one fresh read only.
     if (stamp === null) prompts.delete(consent);
   }
@@ -153,6 +155,6 @@ export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmati
     cancelViewerTransfer(id);
   };
   signal?.addEventListener('abort', abort, { once: true });
-  slot.mesh = fill(id, slot).finally(() => signal?.removeEventListener('abort', abort));
+  slot.mesh = fill(id, slot, remote).finally(() => signal?.removeEventListener('abort', abort));
   return slot.mesh;
 }

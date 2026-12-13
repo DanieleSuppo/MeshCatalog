@@ -130,7 +130,7 @@ fn three_mf_counts_triangles_in_uninstantiated_parts_before_expansion() {
         )
         .unwrap();
         zip.write_all(
-            br#"<model><object id="1"><triangle v1="0" v2="1" v3="2"/></object></model>"#,
+            br#"<model><resources><object id="1"><mesh><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources></model>"#,
         )
         .unwrap();
     }

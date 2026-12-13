@@ -1,6 +1,9 @@
 //! Bounded, read-only inspection of a single remote ZIP revision.
 
-use std::{borrow::Cow, io::Read};
+use std::{
+    borrow::Cow,
+    io::{self, BufRead, Read},
+};
 
 use flate2::bufread::DeflateDecoder;
 
@@ -26,6 +29,10 @@ pub enum RemoteZipError {
     BudgetAlreadyReserved,
     #[error("La directory dell’archivio Dropbox supera il limite di sicurezza.")]
     DirectoryTooLarge,
+    #[error("Il membro ZIP supera il limite di sicurezza.")]
+    EntryTooLarge,
+    #[error("Metodo di compressione ZIP non supportato.")]
+    UnsupportedCompression,
     #[error(transparent)]
     Asset(#[from] IpcError),
 }
@@ -40,6 +47,8 @@ pub struct RemoteZipEntry {
     pub offset: u64,
     pub method: u16,
     crc: u32,
+    directory_offset: u64,
+    pub(crate) has_backslash: bool,
 }
 
 struct Window {
@@ -306,6 +315,52 @@ impl<'a> RemoteZip<'a> {
         )
     }
 
+    /// Parse a directory member without retaining either compressed or decompressed payloads.
+    pub(crate) fn stream_entry<T, E: From<RemoteZipError>>(
+        &mut self,
+        entry: &RemoteZipEntry,
+        max_bytes: u64,
+        parse: impl FnOnce(&mut dyn Read) -> std::result::Result<T, E>,
+    ) -> std::result::Result<T, E> {
+        check_member(
+            entry.method,
+            entry.compressed_size,
+            Some(entry.size),
+            max_bytes,
+        )?;
+        let header_end = entry.offset.checked_add(30).ok_or(CORRUPT)?;
+        let header = self.read(entry.offset, header_end)?;
+        let header_len = local_header_len(&header, entry.method)?;
+        let start = entry.offset.checked_add(header_len as u64).ok_or(CORRUPT)?;
+        let end = start
+            .checked_add(entry.compressed_size)
+            .filter(|&end| end <= entry.directory_offset)
+            .ok_or(CORRUPT)?;
+        let mut input = EntryRange {
+            zip: self,
+            offset: start,
+            end,
+            window: Vec::new(),
+            consumed: 0,
+            error: None,
+        };
+        let result = if entry.method == 0 {
+            parse_verified(&mut input, entry, parse)
+        } else {
+            let mut decoder = DeflateDecoder::new(&mut input);
+            let result = parse_verified(&mut decoder, entry, parse);
+            if result.is_ok() && decoder.total_in() != entry.compressed_size {
+                Err(CORRUPT.into())
+            } else {
+                result
+            }
+        };
+        match input.error {
+            Some(error) => Err(error.into()),
+            None => result,
+        }
+    }
+
     pub(crate) fn extract_at(
         &mut self,
         offset: u64,
@@ -314,13 +369,12 @@ impl<'a> RemoteZip<'a> {
         max_bytes: u64,
         expected: Option<(u64, u32)>,
     ) -> Result<Vec<u8>> {
-        if !matches!(method, 0 | 8)
-            || expected.is_some_and(|(len, _)| len > max_bytes)
-            || compressed_size > max_bytes.saturating_add(MIB)
-            || (method == 0 && compressed_size > max_bytes)
-        {
-            return Err(CORRUPT);
-        }
+        check_member(
+            method,
+            compressed_size,
+            expected.map(|(len, _)| len),
+            max_bytes,
+        )?;
         let limit = self.reader.content_len();
         let minimum_end = offset
             .checked_add(30)
@@ -329,13 +383,7 @@ impl<'a> RemoteZip<'a> {
             .ok_or(CORRUPT)?;
         let first_end = minimum_end.saturating_add(512).min(limit);
         let mut window = self.read(offset, first_end)?;
-        if !window.starts_with(b"PK\x03\x04")
-            || u16_at(&window, 6) & 1 != 0
-            || u16_at(&window, 8) != method
-        {
-            return Err(CORRUPT);
-        }
-        let header = 30 + usize::from(u16_at(&window, 26)) + usize::from(u16_at(&window, 28));
+        let header = local_header_len(&window, method)?;
         let end = offset
             .checked_add(header as u64)
             .and_then(|v| v.checked_add(compressed_size))
@@ -379,6 +427,124 @@ impl<'a> RemoteZip<'a> {
     }
 }
 
+fn local_header_len(header: &[u8], method: u16) -> Result<usize> {
+    if header.len() < 30
+        || !header.starts_with(b"PK\x03\x04")
+        || u16_at(header, 6) & 1 != 0
+        || u16_at(header, 8) != method
+    {
+        return Err(CORRUPT);
+    }
+    Ok(30 + usize::from(u16_at(header, 26)) + usize::from(u16_at(header, 28)))
+}
+
+fn check_member(method: u16, compressed: u64, size: Option<u64>, max: u64) -> Result<()> {
+    if !matches!(method, 0 | 8) {
+        return Err(RemoteZipError::UnsupportedCompression);
+    }
+    if size.is_some_and(|len| len > max)
+        || compressed > max.saturating_add(MIB)
+        || (method == 0 && compressed > max)
+    {
+        return Err(RemoteZipError::EntryTooLarge);
+    }
+    Ok(())
+}
+
+struct EntryRange<'a, 'r> {
+    zip: &'a mut RemoteZip<'r>,
+    offset: u64,
+    end: u64,
+    window: Vec<u8>,
+    consumed: usize,
+    error: Option<RemoteZipError>,
+}
+
+impl Read for EntryRange<'_, '_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let input = self.fill_buf()?;
+        let n = input.len().min(out.len());
+        out[..n].copy_from_slice(&input[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for EntryRange<'_, '_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.consumed == self.window.len() && self.offset < self.end {
+            let next = self.offset.saturating_add(MIB).min(self.end);
+            self.window = match self.zip.read(self.offset, next) {
+                Ok(bytes) => bytes.into_owned(),
+                Err(error) => {
+                    self.error = Some(error);
+                    return Err(io::Error::other("ZIP range read failed"));
+                }
+            };
+            self.offset = next;
+            self.consumed = 0;
+        }
+        Ok(&self.window[self.consumed..])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.consumed += amount;
+    }
+}
+
+pub(crate) struct CheckedEntry<R> {
+    source: R,
+    remaining: u64,
+    crc: crc32fast::Hasher,
+}
+
+impl<R> CheckedEntry<R> {
+    pub(crate) fn new(source: R, size: u64) -> Self {
+        Self {
+            source,
+            remaining: size,
+            crc: crc32fast::Hasher::new(),
+        }
+    }
+
+    pub(crate) fn matches(self, crc: u32) -> bool {
+        self.remaining == 0 && self.crc.finalize() == crc
+    }
+}
+
+impl<R: Read> Read for CheckedEntry<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let max = out.len().min(
+            self.remaining
+                .saturating_add(1)
+                .try_into()
+                .unwrap_or(usize::MAX),
+        );
+        let n = self.source.read(&mut out[..max])?;
+        self.remaining = self.remaining.checked_sub(n as u64).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP member exceeds declared length",
+            )
+        })?;
+        self.crc.update(&out[..n]);
+        Ok(n)
+    }
+}
+
+fn parse_verified<T, E: From<RemoteZipError>>(
+    source: impl Read,
+    entry: &RemoteZipEntry,
+    parse: impl FnOnce(&mut dyn Read) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let mut checked = CheckedEntry::new(source, entry.size);
+    let result = parse(&mut checked)?;
+    if checked.read(&mut [0]).map_err(|_| CORRUPT)? != 0 || !checked.matches(entry.crc) {
+        return Err(CORRUPT.into());
+    }
+    Ok(result)
+}
+
 /// Inspect just the directory of a remote ZIP with the automatic archive budget.
 pub fn inspect_remote_zip(reader: &dyn RemoteRangeReader) -> Result<Vec<RemoteZipEntry>> {
     RemoteZip::for_indexing(reader).inspect()
@@ -398,6 +564,9 @@ pub fn extract_remote_zip_entry(
 
 fn decode(mut reader: impl Read, expected: Option<(u64, u32)>, max: u64) -> Result<Vec<u8>> {
     if let Some((size, crc)) = expected {
+        if size > max {
+            return Err(RemoteZipError::EntryTooLarge);
+        }
         let bytes = read_bounded(reader, size, max)?;
         if crc32fast::hash(&bytes) != crc {
             return Err(CORRUPT);
@@ -411,7 +580,7 @@ fn decode(mut reader: impl Read, expected: Option<(u64, u32)>, max: u64) -> Resu
         .read_to_end(&mut bytes)
         .map_err(|_| CORRUPT)?;
     if bytes.len() as u64 > max {
-        return Err(CORRUPT);
+        return Err(RemoteZipError::EntryTooLarge);
     }
     Ok(bytes)
 }
@@ -524,6 +693,8 @@ fn parse_directory(
             offset,
             method: u16_at(header, 10),
             crc: u32_at(header, 16),
+            directory_offset,
+            has_backslash: name.contains(&b'\\'),
         });
     }
     if !cd.is_empty()

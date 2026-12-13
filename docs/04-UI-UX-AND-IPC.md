@@ -60,7 +60,7 @@ Ogni cartella nella griglia espone immediatamente il proprio contenuto visivo:
 
 ### 3.4 Inspector Laterale & QuickLook 3D (`Spazio`)
 - **Viewport 3D On-Demand (`Three.js`):**
-  - Attivato cliccando *"Carica vista 3D"* o premendo `Spazio` (con caricamento automatico se il file è locale su SSD o dentro uno `.zip` locale; per file su Dropbox chiede conferma esplicita *"Scarica temporaneamente in RAM per anteprima 3D"* mostrando la dimensione in MB).
+  - Selezione 2D: **0 byte**. *Carica vista 3D* o `Spazio` avviano direttamente il viewer per mesh locali residenti e Dropbox fino a 1 GiB e 15 milioni di triangoli. Una sola conferma oltre una delle due soglie, mostrando peso e triangoli se noti. Blocco oltre 2 GiB o 25 milioni di triangoli. Durante il trasferimento remoto mostrare sempre peso, avanzamento e *Annulla download*.
   - Shader Studio Clay / Matcap neutra per esaltare i dettagli fini delle miniature + controllo rapido assi, dimensioni reali in `mm`, conteggio triangoli e toggle wireframe.
 - **Immagini non associate:** In M1 compaiono solo in `Singoli File`, con `FileCardDto.modelId: number | null`. Se il valore è `null`, la UI non chiama `get_model_detail`.
 - **Elenco File nel Pack:** Se il modello è una cartella o uno `.zip`, mostra tutti i file contenuti (`.stl`, `.3mf`, `.lys`, `.jpg`) permettendo di ispezionare un singolo pezzo in 3D.

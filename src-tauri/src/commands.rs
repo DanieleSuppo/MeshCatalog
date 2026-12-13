@@ -250,14 +250,8 @@ pub(crate) async fn load_mesh_bytes_for_viewer(
 ) -> Result<Response, IpcError> {
     let db = state.db.clone();
     let scans = state.scans.clone();
-    let allow_remote = allow_remote_fetch.unwrap_or(false);
-    let active = allow_remote
-        .then(|| ViewerFetch::start(&state.viewer_fetches, file_id))
-        .transpose()?;
-    let cancel = active
-        .as_ref()
-        .map(|fetch| (*fetch.token).clone())
-        .unwrap_or_default();
+    let active = ViewerFetch::start(&state.viewer_fetches, file_id)?;
+    let cancel = (*active.token).clone();
     let _cancel_on_drop = cancel.clone().drop_guard();
     blocking(move || {
         let _active = active;
@@ -265,7 +259,7 @@ pub(crate) async fn load_mesh_bytes_for_viewer(
             &db,
             file_id,
             ViewerConsent {
-                allow_remote_fetch: allow_remote,
+                allow_remote_fetch: allow_remote_fetch.unwrap_or(false),
                 expected_size_bytes,
             },
             confirm_large.unwrap_or(false),

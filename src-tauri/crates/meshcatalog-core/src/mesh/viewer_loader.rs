@@ -5,9 +5,9 @@ use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    is_mesh_ext, is_sliced_3mf_name, parse_mesh,
-    threemf::{parse_remote_three_mf, RemoteMeshError as ViewerMeshError},
-    MeshError, AUTOMATIC_TRIANGLE_LIMIT, MAX_VIEWER_TRIANGLES,
+    is_mesh_ext, is_sliced_3mf_name, parse_with_builder,
+    threemf::{parse_remote_three_mf_with_builder, RemoteMeshError as ViewerMeshError},
+    MeshBuilder, MeshError, MAX_VIEWER_TRIANGLES,
 };
 use crate::{
     archive::remote_zip::RemoteZip,
@@ -21,8 +21,8 @@ use crate::{
     thumbs::extractors::{extract_viewer_png, lychee_preview, plate, plate_number},
 };
 
-const DIRECT_MESH_BYTES: u64 = 104_857_600;
-const MAX_MESH_BYTES: u64 = 524_288_000;
+const DIRECT_MESH_BYTES: u64 = 1 << 30;
+const MAX_MESH_BYTES: u64 = 2 << 30;
 const MAX_IMAGE_BYTES: u64 = 52_428_800;
 
 #[derive(Default)]
@@ -122,28 +122,25 @@ pub fn load_mesh_msh1(
     if file.size > MAX_MESH_BYTES {
         return Err(IpcError::MeshTooLargeBlocked);
     }
-    if remote {
-        consent.check(file.size)?;
+    let confirmed = confirm_large
+        && consent
+            .expected_size_bytes
+            .is_none_or(|size| size == file.size);
+    if file.size > DIRECT_MESH_BYTES && !confirmed {
+        return Err(large_confirmation(file.size, None));
     }
-    if file.size > DIRECT_MESH_BYTES && !confirm_large {
-        return Err(confirmation(file.size, None, "large_size"));
-    }
-    let triangles = if confirm_large {
-        MAX_VIEWER_TRIANGLES
-    } else {
-        AUTOMATIC_TRIANGLE_LIMIT
-    };
+    check_cancel(cancel)?;
+    let builder = MeshBuilder::for_viewer(confirmed);
     let mesh = if remote {
-        check_cancel(cancel)?;
         let connector = connector.ok_or(IpcError::DropboxAuthRequired)?;
         if file.ext == "3mf" && !file.is_archive_entry() {
             let reader = file.remote_reader(db, connector, cancel)?;
             let mut zip = RemoteZip::for_viewer(&*reader, MAX_MESH_BYTES);
-            parse_remote_three_mf(&mut zip, triangles, cancel)
+            parse_remote_three_mf_with_builder(&mut zip, builder, cancel)
         } else {
             let bytes = file.read_remote(db, connector, cancel, MAX_MESH_BYTES)?;
             check_cancel(cancel)?;
-            parse_mesh(&file.ext, &bytes, triangles).map_err(ViewerMeshError::from)
+            parse_with_builder(&file.ext, &bytes, builder).map_err(ViewerMeshError::from)
         }
     } else {
         let bytes = file.read(
@@ -151,17 +148,19 @@ pub fn load_mesh_msh1(
             inspector,
             MAX_MESH_BYTES,
         )?;
-        parse_mesh(&file.ext, &bytes, triangles).map_err(ViewerMeshError::from)
+        parse_with_builder(&file.ext, &bytes, builder).map_err(ViewerMeshError::from)
     }
     .map_err(|error| match error {
         ViewerMeshError::Ipc(error) => error,
         ViewerMeshError::Archive(error) => remote_zip_error(error),
         ViewerMeshError::Mesh(MeshError::TriangleLimit(count))
-            if !confirm_large && count <= MAX_VIEWER_TRIANGLES =>
+            if !confirmed && count <= MAX_VIEWER_TRIANGLES =>
         {
-            confirmation(file.size, Some(count), "high_triangle_count")
+            large_confirmation(file.size, Some(count))
         }
-        ViewerMeshError::Mesh(MeshError::TriangleLimit(_)) => IpcError::MeshTooLargeBlocked,
+        ViewerMeshError::Mesh(MeshError::TriangleLimit(_) | MeshError::TooLarge) => {
+            IpcError::MeshTooLargeBlocked
+        }
         ViewerMeshError::Mesh(MeshError::Unsupported) => IpcError::UnsupportedViewerFormat,
         ViewerMeshError::Mesh(MeshError::Corrupt) => IpcError::CorruptMeshOrAsset,
     })?;
@@ -177,9 +176,9 @@ fn remote_confirmation(size: u64) -> IpcError {
     IpcError::ConfirmationRequired(json!({"sizeBytes": size, "reason": "remote_fetch"}).to_string())
 }
 
-fn confirmation(size: u64, triangles: Option<u64>, reason: &str) -> IpcError {
+fn large_confirmation(size: u64, triangles: Option<u64>) -> IpcError {
     IpcError::ConfirmationRequired(
-        json!({"sizeBytes": size, "triangleCount": triangles, "reason": reason}).to_string(),
+        json!({"sizeBytes": size, "triangleCount": triangles, "reason": "large_size"}).to_string(),
     )
 }
 

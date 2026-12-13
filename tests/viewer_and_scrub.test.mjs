@@ -11,6 +11,7 @@ let dom, server, scanStatus;
 let needsConfirmation = false;
 let imageOnlineOnly = false;
 let meshBlocked = false;
+let meshTooLarge = false;
 let packOnlineOnly = false;
 let zipEntryOnlineOnly = false;
 let unsupportedMeshIds = new Set();
@@ -53,15 +54,16 @@ before(async () => {
     calls.push([command, args]);
     if (command === 'get_scan_status' && scanStatus) return scanStatus;
     if (command === 'remove_source') return;
+    if (command === 'cancel_viewer_fetch') return;
     if (command === 'validate_viewer_cache') {
       if (meshBlocked) throw { code: 'CLOUD_PLACEHOLDER_BLOCKED', message: 'Online-Only' };
       return `resident:${args.fileId}`;
     }
     if (command === 'load_mesh_bytes_for_viewer') {
       if (meshBlocked) throw { code: 'CLOUD_PLACEHOLDER_BLOCKED', message: 'Online-Only' };
-      if (zipEntryOnlineOnly === 'dropbox_remote' && !args.allowRemoteFetch) throw { code: 'CONFIRMATION_REQUIRED', message: 'Consenso Dropbox', details: '{"sizeBytes":1234567,"reason":"remote_fetch"}' };
+      if (meshTooLarge) throw { code: 'MESH_TOO_LARGE_BLOCKED', message: 'Il file supera il limite del visualizzatore.' };
       if (unsupportedMeshIds.has(args.fileId)) throw { code: 'UNSUPPORTED_VIEWER_FORMAT', message: 'Formato non supportato dal visualizzatore.' };
-      if (needsConfirmation && !args.confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', message: 'File pesante', details: '{"sizeBytes":105000000,"reason":"large_size"}' };
+      if (needsConfirmation && !args.confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', message: 'File pesante', details: '{"sizeBytes":1610612736,"triangleCount":20000000,"reason":"large_size"}' };
       const buffer = new ArrayBuffer(100);
       const view = new DataView(buffer);
       view.setUint32(0, 0x4d534831);
@@ -199,7 +201,10 @@ test('Inspector starts in 2D, confirms a heavy mesh and yields the only viewport
   await until(() => activate.isConnected || button('Carica vista 3D', $('#inspector')), 'Switch back to mesh');
   button('Carica vista 3D', $('#inspector')).click();
   pendingBytes = Promise.withResolvers();
-  (await until(() => button('Carica comunque', $('#inspector')), 'Ask for explicit confirmation')).click();
+  const confirm = await until(() => button('Carica comunque', $('#inspector')), 'Ask for explicit confirmation');
+  assert.match(confirm.closest('section')?.textContent ?? '', /1,5 GiB|1\.5 GiB|GiB/);
+  assert.match(confirm.closest('section')?.textContent ?? '', /20.*triangoli/i);
+  confirm.click();
   const loading = await until(() => $('#inspector .viewer-loading[role=status]'), 'Geometry loading panel');
   assert.match(loading.textContent, /Caricamento geometria…1 KiB/);
   assert.equal(loading.querySelector('.viewer-spinner').getAttribute('aria-hidden'), 'true');
@@ -213,9 +218,8 @@ test('Inspector starts in 2D, confirms a heavy mesh and yields the only viewport
   const beforeTransfer = reads();
   needsConfirmation = false;
   button('Apri QuickLook', $('#inspector')).click();
-  (await until(() => button('Carica comunque', $('dialog')), 'Reconfirm even cached heavy meshes')).click();
-  await until(() => $('dialog canvas[data-test-viewport]'), 'Mount QuickLook viewport');
-  assert.equal(reads(), beforeTransfer, 'Inspector to QuickLook reuses parsed data after consent');
+  await until(() => $('dialog canvas[data-test-viewport]'), 'Mount QuickLook viewport without a second prompt');
+  assert.equal(reads(), beforeTransfer, 'Inspector to QuickLook reuses parsed data after a single confirmation');
   assert.equal($('#inspector canvas'), null);
   assert.equal(peakContexts, 1);
   const close = $('dialog button[aria-label="Chiudi QuickLook"]');
@@ -224,8 +228,7 @@ test('Inspector starts in 2D, confirms a heavy mesh and yields the only viewport
   key($('dialog'), 'Escape');
   await until(() => !$('dialog'), 'Escape closes QuickLook');
   button('Carica vista 3D', $('#inspector')).click();
-  (await until(() => button('Carica comunque', $('#inspector')), 'Consent is local to this opening')).click();
-  await until(() => $('#inspector canvas[data-test-viewport]'), 'Reactivate Inspector viewport');
+  await until(() => $('#inspector canvas[data-test-viewport]'), 'Reuses the single confirmation without prompting again');
   (await until(() => button('Astrolabio 1', $('main')), 'Select another model')).click();
   await until(() => button('Carica vista 3D', $('#inspector')), 'Switch returns to 2D');
   assert.equal(contexts, 0);
@@ -311,7 +314,7 @@ test('Online-Only archive member gets a grid badge and blocks QuickLook before v
   await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
 });
 
-test('Dropbox remote piece asks for exact MB and cancels without hydrating a local placeholder', async () => {
+test('Dropbox remote starts a cancellable direct download; grid selection stays download-free', async () => {
   zipEntryOnlineOnly = 'dropbox_remote';
   try {
     (await until(() => button('Singoli File'), 'Render view controls')).click();
@@ -328,25 +331,74 @@ test('Dropbox remote piece asks for exact MB and cancels without hydrating a loc
     piece.click();
     await until(() => button('Carica vista 3D', $('#inspector')), 'Enable remote Inspector viewer');
     assert.equal($('#inspector .cloud-badge')?.textContent, 'Cloud');
-    const downloads = () => calls.slice(before).filter(([name, args]) => name === 'load_mesh_bytes_for_viewer' && args.allowRemoteFetch);
-    assert.equal(downloads().length, 0);
-    spaceOnSelectedCard();
-    await until(() => $('dialog .notice')?.textContent.includes('1,234567 MB'), 'Show exact size before download');
-    assert.doesNotMatch($('dialog').textContent, /Online-Only/);
-    button('Annulla', $('dialog')).click();
-    await until(() => button('Riprova vista 3D', $('dialog')), 'Cancel before consent');
-    assert.equal(downloads().length, 0);
-    button('Riprova vista 3D', $('dialog')).click();
+    const downloads = () => calls.slice(before).filter(([name]) => name === 'load_mesh_bytes_for_viewer');
+    assert.equal(downloads().length, 0, '2D grid selection triggers zero downloads');
     pendingBytes = Promise.withResolvers();
-    (await until(() => button('Scarica e apri', $('dialog')), 'Prompt again')).click();
-    await until(() => downloads().length === 1, 'Fetch only after consent');
-    key($('dialog'), 'Escape');
-    await until(() => !$('dialog') && calls.slice(before).some(([name, args]) => name === 'cancel_viewer_fetch' && args.fileId === 91), 'Close QuickLook and cancel transfer');
-    pendingBytes.resolve();
-    pendingBytes = undefined;
+    button('Carica vista 3D', $('#inspector')).click();
+    const loading = await until(() => $('#inspector .viewer-loading[role=status]'), 'Remote fetch spinner');
+    assert.match(loading.textContent, /Caricamento geometria/);
+    assert.match(loading.textContent, /KiB|MiB|GiB/);
+    (await until(() => button('Annulla download', $('#inspector')), 'Cancellable remote fetch')).click();
+    await until(() => button('Riprova vista 3D', $('#inspector')), 'Cancel restores 2D retry');
+    assert.ok(calls.slice(before).some(([name, args]) => name === 'cancel_viewer_fetch' && args.fileId === 91), 'Cancel aborts the transfer');
+    pendingBytes.resolve(); pendingBytes = undefined;
+    button('Riprova vista 3D', $('#inspector')).click();
+    await until(() => $('#inspector canvas[data-test-viewport]'), 'Retry downloads directly without a prompt');
+    assert.ok(downloads().some(([, args]) => args.allowRemoteFetch === true && args.confirmLarge !== true));
+    assert.equal($('#inspector [role=alert]'), null, 'No inline error on success');
+    button('Modelli / Pack').click();
+    (await until(() => button('Astrolabio 1', $('main')), 'Select another model')).click();
+    await until(() => button('Carica vista 3D', $('#inspector')), 'Switch returns to 2D');
   } finally {
     zipEntryOnlineOnly = false;
     await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
+  }
+});
+
+test('QuickLook keeps the thumbnail with a locally dismissible 3D error', async () => {
+  meshTooLarge = true;
+  try {
+    button('Modelli / Pack').click();
+    (await until(() => button('Astrolabio 0', $('main')), 'Select pack')).click();
+    await until(() => $('#inspector .mesh-metrics'), 'Load pack detail');
+    spaceOnSelectedCard();
+    const alert = await until(() => $('dialog [role=alert]'), 'QuickLook shows the block inline');
+    assert.match(alert.textContent, /supera il limite/i);
+    assert.match($('dialog .thumbnail')?.style.backgroundImage ?? '', /mcthumb\.localhost\/42/);
+    (await until(() => button('Chiudi avviso', $('dialog')), 'Dismiss locally')).click();
+    await until(() => button('Riprova vista 3D', $('dialog')), 'Retry stays in the dialog');
+    assert.equal($('.scan-notice-center'), null, 'QuickLook never routes to the global center');
+    key($('dialog'), 'Escape');
+    await until(() => !$('dialog'), 'Close QuickLook');
+  } finally {
+    meshTooLarge = false;
+  }
+});
+
+test('Inspector routes 3D terminal failures to the notice center and restores 2D', async () => {
+  meshTooLarge = true;
+  try {
+    button('Modelli / Pack').click();
+    (await until(() => button('Astrolabio 0', $('main')), 'Select pack')).click();
+    (await until(() => button('Carica vista 3D', $('#inspector')), 'Open 3D')).click();
+    const center = await until(() => $('.scan-notice-center'), 'Failure reaches the notice center');
+    assert.match(center.textContent, /supera il limite/i);
+    assert.ok(center.textContent.includes('disco.stl'), 'Notice carries the file path');
+    assert.ok(center.textContent.includes('Atelier'), 'Notice carries the source name');
+    assert.ok(button('Carica vista 3D', $('#inspector')), 'Inspector restores the 2D toggle');
+    assert.equal($('#inspector canvas'), null);
+    assert.equal($('#inspector [role=alert]'), null, 'No inline error in the Inspector');
+    assert.match($('#inspector .thumbnail')?.style.backgroundImage ?? '', /mcthumb\.localhost\/42/);
+    center.querySelector('[aria-label="Chiudi avviso"]').click();
+    await until(() => !$('.scan-notice-center'), 'Single failure dismisses via ×');
+    button('Carica vista 3D', $('#inspector')).click();
+    await until(() => $('.scan-notice-center'), 'New failure returns after dismissal');
+    assert.ok(button('Chiudi tutti', $('.scan-notice-center')), 'Chiudi tutti is available');
+    (await until(() => button('Chiudi tutti', $('.scan-notice-center')), 'Dismiss all')).click();
+    await until(() => !$('.scan-notice-center'), 'Chiudi tutti clears viewer failures');
+    (await until(() => button('Astrolabio 1', $('main')), 'Select another model')).click();
+  } finally {
+    meshTooLarge = false;
   }
 });
 

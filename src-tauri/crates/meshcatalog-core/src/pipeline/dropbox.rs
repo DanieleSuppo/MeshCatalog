@@ -1,7 +1,7 @@
 use crate::{
     archive::remote_zip::{RemoteZip, RemoteZipError},
     db::{
-        assets::CatalogAsset,
+        assets::{remote_zip_error, CatalogAsset},
         writer::{
             finish_remote_archive, prepare_remote_archive, refresh_source_folders,
             write_dropbox_delta, write_previews, write_remote_entry_preview,
@@ -158,10 +158,10 @@ impl RemoteRangeReader for ControlledRange<'_> {
 
 fn preview_error(error: RemoteZipError) -> IpcError {
     match error {
-        RemoteZipError::Asset(error) => error,
         RemoteZipError::BudgetExceeded
         | RemoteZipError::BudgetAlreadyReserved
         | RemoteZipError::DirectoryTooLarge => IpcError::InternalError, // Only for Lychee files capped below the archive budget threshold.
+        other => remote_zip_error(other),
     }
 }
 

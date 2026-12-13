@@ -35,8 +35,41 @@ fn assert_prompt(result: Result<Vec<u8>, IpcError>, size: u64, reason: &str) {
     assert_eq!(json["reason"], reason);
 }
 
+const GIB: u64 = 1 << 30;
+
 #[test]
-fn viewer_requires_its_own_consent_independent_of_background_setting() {
+fn explicit_mesh_load_downloads_200_mib_without_remote_consent() {
+    let f = Fixture::new();
+    let (connector, client, source) = connect(&f);
+    let size = 200 * 1024 * 1024;
+    let id = asset(&f, source, "large.ply", size, "dropbox_remote", None);
+    let mut ply = b"ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty uchar x\nproperty uchar y\nproperty uchar z\nelement face 1\nproperty list uchar uchar vertex_indices\nend_header\n".to_vec();
+    ply.extend([0, 0, 0, 2, 0, 0, 0, 4, 0, 3, 0, 1, 2]);
+    ply.resize(size as usize, 0);
+    client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), ply);
+    let bytes = load_mesh_msh1(
+        &f.db,
+        id,
+        ViewerConsent::default(),
+        false,
+        &NoFilesystem,
+        Some(&connector),
+        &CancellationToken::new(),
+    )
+    .unwrap();
+    assert_eq!(&bytes[..12], b"MSH1\x01\0\0\0\x01\0\0\0");
+    assert_eq!(
+        *client.calls.lock().unwrap(),
+        [Call::Download("rev:r1".into())]
+    );
+}
+
+#[test]
+fn mesh_load_is_independent_of_background_setting_and_respects_size_bounds() {
     let f = Fixture::new();
     let (connector, client, source) = connect(&f);
     let mesh = asset(
@@ -47,8 +80,10 @@ fn viewer_requires_its_own_consent_independent_of_background_setting() {
         "dropbox_remote",
         None,
     );
-    let big = asset(&f, source, "ask.obj", 104_857_601, "dropbox_remote", None);
-    let huge = asset(&f, source, "huge.obj", 524_288_001, "dropbox_remote", None);
+    let direct = asset(&f, source, "direct.obj", GIB, "dropbox_remote", None);
+    let big = asset(&f, source, "ask.obj", GIB + 1, "dropbox_remote", None);
+    let max = asset(&f, source, "max.obj", 2 * GIB, "dropbox_remote", None);
+    let huge = asset(&f, source, "huge.obj", 2 * GIB + 1, "dropbox_remote", None);
     let sliced = asset(&f, source, "sliced.gcode.3mf", 1, "dropbox_remote", None);
     let oversized_png = asset(&f, source, "huge.png", 52_428_801, "dropbox_remote", None);
     let parent = asset(
@@ -79,6 +114,11 @@ fn viewer_requires_its_own_consent_independent_of_background_setting() {
             &cancel,
         )
     };
+    client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), OBJ.to_vec());
     let config_dir = tempfile::tempdir().unwrap();
     let config = ConfigStore::new(&config_dir.path().canonicalize().unwrap());
     for enabled in [true, false] {
@@ -87,12 +127,31 @@ fn viewer_requires_its_own_consent_independent_of_background_setting() {
                 render_cloud_stl_in_ram: enabled,
             })
             .unwrap();
-        assert_prompt(load(mesh, false, false), OBJ.len() as u64, "remote_fetch");
+        assert_eq!(
+            &load(mesh, false, false).unwrap()[..12],
+            b"MSH1\x01\0\0\0\x01\0\0\0"
+        );
     }
-    assert_prompt(load(big, false, true), 104_857_601, "remote_fetch");
-    assert_prompt(load(big, true, false), 104_857_601, "large_size");
+    assert_prompt(load(big, false, false), GIB + 1, "large_size");
+    assert_prompt(load(max, false, false), 2 * GIB, "large_size");
+    assert_prompt(
+        load_mesh_msh1(
+            &f.db,
+            max,
+            ViewerConsent {
+                allow_remote_fetch: false,
+                expected_size_bytes: Some(GIB + 1),
+            },
+            true,
+            &NoFilesystem,
+            Some(&connector),
+            &cancel,
+        ),
+        2 * GIB,
+        "large_size",
+    );
     assert!(matches!(
-        load(huge, false, false),
+        load(huge, true, true),
         Err(IpcError::MeshTooLargeBlocked)
     ));
     assert!(matches!(
@@ -118,21 +177,19 @@ fn viewer_requires_its_own_consent_independent_of_background_setting() {
         validate_viewer_cache(&f.db, entry, &NoFilesystem),
         Err(IpcError::CloudPlaceholderBlocked)
     ));
-    assert!(client.calls.lock().unwrap().is_empty());
-    client
-        .downloads
-        .lock()
-        .unwrap()
-        .insert("rev:r1".into(), OBJ.to_vec());
-    let bytes = load(mesh, true, false).unwrap();
-    assert_eq!(&bytes[..12], b"MSH1\x01\0\0\0\x01\0\0\0");
-    assert_eq!(
-        *client.calls.lock().unwrap(),
-        [Call::Download("rev:r1".into())]
-    );
+    assert_eq!(client.calls.lock().unwrap().len(), 2);
+    client.calls.lock().unwrap().clear();
+    // The tiny mock body fails the revision's size check after download starts.
+    for (id, confirm) in [(direct, false), (big, true), (max, true)] {
+        assert!(matches!(
+            load(id, false, confirm),
+            Err(IpcError::CorruptMeshOrAsset)
+        ));
+    }
+    assert_eq!(client.calls.lock().unwrap().len(), 3);
     cancel.cancel();
-    assert!(load(mesh, true, false).is_err());
-    assert_eq!(client.calls.lock().unwrap().len(), 1);
+    assert!(load(mesh, false, false).is_err());
+    assert_eq!(client.calls.lock().unwrap().len(), 3);
     assert_eq!(std::fs::read_dir(&f.root).unwrap().count(), 0);
 }
 
@@ -341,15 +398,15 @@ fn viewer_extracts_only_the_requested_zip_member_and_rejects_a_cancelled_result(
             }),
         );
     };
-    let load_mesh = |allow: bool| {
+    let load_mesh = |cancel: &CancellationToken| {
         load_mesh_msh1(
             &f.db,
             mesh,
-            allow.into(),
+            ViewerConsent::default(),
             false,
             &NoFilesystem,
             Some(&connector),
-            &cancel,
+            cancel,
         )
     };
     let load_image = |allow: bool| {
@@ -362,7 +419,6 @@ fn viewer_extracts_only_the_requested_zip_member_and_rejects_a_cancelled_result(
             &cancel,
         )
     };
-    assert_prompt(load_mesh(false), OBJ.len() as u64, "remote_fetch");
     assert_prompt(load_image(false), photo.len() as u64, "remote_fetch");
     let stale = || ViewerConsent {
         allow_remote_fetch: true,
@@ -380,22 +436,9 @@ fn viewer_extracts_only_the_requested_zip_member_and_rejects_a_cancelled_result(
         photo.len() as u64,
         "remote_fetch",
     );
-    assert_prompt(
-        load_mesh_msh1(
-            &f.db,
-            mesh,
-            stale(),
-            true,
-            &NoFilesystem,
-            Some(&connector),
-            &cancel,
-        ),
-        OBJ.len() as u64,
-        "remote_fetch",
-    );
     assert!(client.calls.lock().unwrap().is_empty());
     register(None);
-    assert_eq!(&load_mesh(true).unwrap()[..4], b"MSH1");
+    assert_eq!(&load_mesh(&cancel).unwrap()[..4], b"MSH1");
     register(None);
     assert_eq!(load_image(true).unwrap(), photo);
     assert_eq!(reads.lock().unwrap().len(), 2);
@@ -404,10 +447,14 @@ fn viewer_extracts_only_the_requested_zip_member_and_rejects_a_cancelled_result(
         .unwrap()
         .iter()
         .all(|(start, end)| end - start < 1024));
+    let mesh_cancel = CancellationToken::new();
+    register(Some(mesh_cancel.clone()));
+    assert!(load_mesh(&mesh_cancel).is_err());
+    assert!(mesh_cancel.is_cancelled());
     register(Some(cancel.clone()));
     assert!(load_image(true).is_err());
     assert!(cancel.is_cancelled());
-    assert_eq!(reads.lock().unwrap().len(), 3);
+    assert_eq!(reads.lock().unwrap().len(), 4);
     assert_eq!(std::fs::read_dir(&f.root).unwrap().count(), 0);
 }
 
@@ -469,7 +516,7 @@ fn loose_three_mf_reads_geometry_or_plate_without_reading_unrelated_asset() {
             load_mesh_msh1(
                 &f.db,
                 file,
-                true.into(),
+                ViewerConsent::default(),
                 false,
                 &NoFilesystem,
                 Some(&connector),
@@ -510,14 +557,19 @@ fn loose_three_mf_reads_geometry_or_plate_without_reading_unrelated_asset() {
 }
 
 #[test]
-fn remote_triangles_prompt_even_after_remote_consent() {
+fn remote_triangle_excess_prompts_once_or_blocks_even_without_consent() {
     let f = Fixture::new();
     let (connector, client, source) = connect(&f);
-    // Four bytes per face, below the independent 100 MiB soft size gate.
-    for (count, hard) in [(3_000_001, false), (8_000_000, true)] {
+    for (count, hard) in [(15_000_001, false), (25_000_001, true)] {
         let mut ply = format!("ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty uchar x\nproperty uchar y\nproperty uchar z\nelement face {count}\nproperty list uchar uchar vertex_indices\nend_header\n").into_bytes();
         ply.extend([0, 0, 0, 2, 0, 0, 0, 4, 0]);
-        ply.extend((0..count).flat_map(|_| [3, 0, 1, 2]));
+        // Hard rejection uses the declared count, without a full body.
+        if hard {
+            ply.resize(count, 0);
+        } else {
+            ply.extend([3, 0, 1, 2]);
+            ply.extend((1..count).flat_map(|_| [3, 0, 0, 0]));
+        }
         let size = ply.len() as u64;
         let id = asset(
             &f,
@@ -535,8 +587,8 @@ fn remote_triangles_prompt_even_after_remote_consent() {
         let result = load_mesh_msh1(
             &f.db,
             id,
-            true.into(),
-            hard,
+            ViewerConsent::default(),
+            false,
             &NoFilesystem,
             Some(&connector),
             &CancellationToken::new(),
@@ -544,7 +596,7 @@ fn remote_triangles_prompt_even_after_remote_consent() {
         if hard {
             assert!(matches!(result, Err(IpcError::MeshTooLargeBlocked)));
         } else {
-            assert_prompt(result, size, "high_triangle_count");
+            assert_prompt(result, size, "large_size");
         }
     }
     assert_eq!(client.calls.lock().unwrap().len(), 2);

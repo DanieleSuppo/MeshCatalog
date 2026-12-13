@@ -270,6 +270,12 @@ export function App() {
   const page = catalog.value;
   const [hiddenFailures, setHiddenFailures] = useState<ReadonlySet<ReadFailure>>(new Set());
   const [hiddenRows, setHiddenRows] = useState<ReadonlySet<string>>(new Set());
+  const [viewerFailures, setViewerFailures] = useState<ReadonlyArray<{ key: string; sourceId: number; relPath: string; message: string }>>([]);
+  const reportViewerFailure = useCallback((file: FileCardDto, message: string) => {
+    const key = `viewer:${file.id}:${message}`;
+    setViewerFailures(prev => prev.some(entry => entry.key === key)
+      ? prev : [...prev, { key, sourceId: file.sourceId, relPath: file.relPath, message }]);
+  }, []);
   const readers = [settings, account, sources, tree, taxonomy, catalog];
   const visibleFailure = (failure?: ReadFailure) => failure && !hiddenFailures.has(failure) ? failure : undefined;
   const failedRead = visibleFailure(sources.failure) ? sources : visibleFailure(tree.failure) ? tree : undefined;
@@ -302,6 +308,19 @@ export function App() {
       }));
     });
   };
+  const viewerNotices = useMemo(() => {
+    const names = new Map((sources.value ?? []).map(s => [s.id, s.name]));
+    return viewerFailures.map(entry => ({
+      key: entry.key,
+      sourceId: entry.sourceId,
+      sourceName: names.get(entry.sourceId) ?? null,
+      path: entry.relPath,
+      message: entry.message,
+      canonical: null,
+      recoverable: false,
+      onDismiss: () => setViewerFailures(prev => prev.filter(v => v.key !== entry.key)),
+    }));
+  }, [viewerFailures, sources.value]);
   const dismissTarget = ({ extraId, sourceId, message }: DismissTarget) => {
     switch (extraId) {
       case 'scan': indexer.clearScanError(); break;
@@ -319,6 +338,7 @@ export function App() {
     setCloudRamError(undefined);
     setActionError(null);
     setDropboxError(undefined);
+    setViewerFailures([]);
     dismissScanNotices(null, null);
   };
   const retryCloudRam = cloudRamError ? () => void toggleCloudRam(!((cloudRamSaved ?? settings.value?.renderCloudStlInRam) ?? false))
@@ -359,7 +379,7 @@ export function App() {
       dropboxError={dropboxError ?? visibleFailure(account.failure)?.message}
       taxonomyError={visibleFailure(taxonomy.failure)?.message} onRetryTaxonomy={taxonomy.retry}
       catalogError={visibleFailure(catalog.failure)?.message} onRetryCatalog={catalog.retry} dismissError={indexer.dismissError}
-      onDismissNotice={dismissTarget} onDismissAll={dismissAllTargets}
+      onDismissNotice={dismissTarget} onDismissAll={dismissAllTargets} viewerNotices={viewerNotices}
       onReauthDropbox={() => void updateDropboxAccount(true)} />
     <SourceSidebar sources={sources.value ?? []} tree={tree.value ?? []} activeFolderId={activeFolderId} activeSourceId={activeSourceId} activePath={trail}
       filter={activeSourceFilter} onFilter={changeFilter} onNavigate={navigate}
@@ -386,7 +406,7 @@ export function App() {
     <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
       detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}
       taxonomyTags={taxonomy.value} taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry} onOverrideTag={overrideTag}
-      onClose={closeInspector} quickLook={quickLook} onQuickLook={() => setQuickLook(true)} onDropboxAuthRequired={refreshDropboxStatus} />
+      onClose={closeInspector} quickLook={quickLook} onQuickLook={() => setQuickLook(true)} onDropboxAuthRequired={refreshDropboxStatus} onViewerFailure={reportViewerFailure} />
     {dropboxPicker && <DropboxFolderPickerModal onClose={() => setDropboxPicker(false)} onAuthRequired={dropboxAuthRequired}
       onAdded={id => { setDropboxPicker(false); setFilter('dropbox'); navigate(id, null); refresh(); void indexer.scan(id); }} />}
     {quickLook && selectedItem && <QuickLookModal title={detail.value?.displayTitle ?? modelCard?.displayTitle ?? itemFile?.filename ?? 'QuickLook'}

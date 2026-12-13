@@ -10,13 +10,15 @@ pub mod viewer_loader;
 use thiserror::Error;
 
 pub const AUTOMATIC_TRIANGLE_LIMIT: u64 = 3_000_000;
-// MSH1 uses 72 bytes per triangle. Independently cap expansion from archives/instances.
-pub const MAX_VIEWER_TRIANGLES: u64 = (524_288_000 - 28) / 72;
+const DIRECT_VIEWER_TRIANGLES: u64 = 15_000_000;
+pub const MAX_VIEWER_TRIANGLES: u64 = 25_000_000;
 
 #[derive(Debug, Error)]
 pub enum MeshError {
     #[error("Formato mesh non supportato.")]
     Unsupported,
+    #[error("Il contenuto decompresso supera il limite di sicurezza.")]
+    TooLarge,
     #[error("Geometria non valida.")]
     Corrupt,
     #[error("La mesh supera il limite di triangoli ({0}).")]
@@ -94,11 +96,14 @@ pub(crate) fn is_sliced_3mf_name(ext: &str, filename: &str) -> bool {
 }
 
 pub fn parse_mesh(ext: &str, bytes: &[u8], triangle_limit: u64) -> MeshResult<NormalizedMesh> {
-    let mut mesh = MeshBuilder {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        limit: triangle_limit.min(MAX_VIEWER_TRIANGLES),
-    };
+    parse_with_builder(ext, bytes, MeshBuilder::new(triangle_limit))
+}
+
+fn parse_with_builder(
+    ext: &str,
+    bytes: &[u8],
+    mut mesh: MeshBuilder,
+) -> MeshResult<NormalizedMesh> {
     match ext {
         "stl" => stl::parse(bytes, &mut mesh)?,
         "obj" => obj::parse(bytes, &mut mesh)?,
@@ -114,18 +119,47 @@ struct MeshBuilder {
     positions: Vec<Vertex>,
     normals: Vec<Vertex>,
     limit: u64,
+    confirmation_limit: Option<u64>,
+    confirmation_count: Option<u64>,
+    triangles: u64,
 }
 
 impl MeshBuilder {
-    fn budget(&self, additional: u64) -> MeshResult<()> {
-        let total = (self.positions.len() as u64 / 3)
+    fn new(limit: u64) -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            limit: limit.min(MAX_VIEWER_TRIANGLES),
+            confirmation_limit: None,
+            confirmation_count: None,
+            triangles: 0,
+        }
+    }
+
+    fn for_viewer(confirmed: bool) -> Self {
+        Self {
+            confirmation_limit: (!confirmed).then_some(DIRECT_VIEWER_TRIANGLES),
+            ..Self::new(MAX_VIEWER_TRIANGLES)
+        }
+    }
+
+    fn budget(&mut self, additional: u64) -> MeshResult<()> {
+        let total = self
+            .triangles
             .checked_add(additional)
             .ok_or(MeshError::Corrupt)?;
         if total > self.limit {
-            Err(MeshError::TriangleLimit(total))
-        } else {
-            Ok(())
+            return Err(MeshError::TriangleLimit(total));
         }
+        if self.confirmation_limit.is_some_and(|limit| total > limit) {
+            // Continue checking the hard limit, but don't keep geometry without consent.
+            if self.confirmation_count.is_none() {
+                self.positions = Vec::new();
+                self.normals = Vec::new();
+            }
+            self.confirmation_count = Some(self.confirmation_count.unwrap_or(0).max(total));
+        }
+        Ok(())
     }
 
     fn push(&mut self, positions: [Vertex; 3]) -> MeshResult<()> {
@@ -149,6 +183,10 @@ impl MeshBuilder {
         if len == 0.0 {
             return Ok(());
         }
+        self.triangles += 1;
+        if self.confirmation_count.is_some() {
+            return Ok(());
+        }
         self.positions
             .try_reserve(3)
             .map_err(|_| MeshError::Corrupt)?;
@@ -161,6 +199,9 @@ impl MeshBuilder {
     }
 
     fn finish(mut self) -> MeshResult<NormalizedMesh> {
+        if let Some(count) = self.confirmation_count {
+            return Err(MeshError::TriangleLimit(count));
+        }
         let mut lo = *self.positions.first().ok_or(MeshError::Corrupt)?;
         let mut hi = lo;
         for vertex in &self.positions {
@@ -209,4 +250,49 @@ fn transform(matrix: Matrix, vertex: Vertex) -> Vertex {
             + matrix[2][i] * vertex[2]
             + matrix[3][i]
     })
+}
+
+#[cfg(test)]
+mod viewer_budget_tests {
+    use super::*;
+
+    #[test]
+    fn bounds_are_inclusive_and_confirmation_never_bypasses_the_hard_cap() {
+        let mut direct = MeshBuilder::for_viewer(false);
+        assert!(direct.budget(15_000_000).is_ok());
+        assert_eq!(direct.confirmation_count, None);
+        assert!(direct.budget(15_000_001).is_ok());
+        assert_eq!(direct.confirmation_count, Some(15_000_001));
+        assert!(direct.budget(25_000_000).is_ok());
+        assert_eq!(direct.confirmation_count, Some(25_000_000));
+        assert!(matches!(
+            direct.budget(25_000_001),
+            Err(MeshError::TriangleLimit(25_000_001))
+        ));
+
+        let mut confirmed = MeshBuilder::for_viewer(true);
+        assert!(confirmed.budget(25_000_000).is_ok());
+        assert_eq!(confirmed.confirmation_count, None);
+        assert!(matches!(
+            confirmed.budget(25_000_001),
+            Err(MeshError::TriangleLimit(25_000_001))
+        ));
+    }
+
+    #[test]
+    fn streaming_geometry_is_counted_after_crossing_the_confirmation_limit() {
+        let mut mesh = MeshBuilder {
+            confirmation_limit: Some(1),
+            ..MeshBuilder::new(2)
+        };
+        let triangle = [[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]];
+        mesh.push(triangle).unwrap();
+        mesh.push(triangle).unwrap();
+        assert!(mesh.positions.is_empty());
+        assert!(mesh.normals.is_empty());
+        assert!(matches!(
+            mesh.push(triangle),
+            Err(MeshError::TriangleLimit(3))
+        ));
+    }
 }

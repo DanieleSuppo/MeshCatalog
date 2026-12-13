@@ -1,24 +1,39 @@
-use std::{collections::BTreeMap, io::Cursor};
+use std::{
+    collections::BTreeMap,
+    io::{self, BufRead, BufReader, Cursor, Read},
+};
 
 use quick_xml::{
     events::{BytesStart, Event},
+    name::{NamespaceResolver, ResolveResult},
     Reader,
 };
 use tokio_util::sync::CancellationToken;
-use zip::ZipArchive;
+use zip::{CompressionMethod, ZipArchive};
 
 use super::{
     multiply, transform, Matrix, MeshBuilder, MeshError, MeshResult, NormalizedMesh, Vertex,
     IDENTITY,
 };
 use crate::{
-    archive::remote_zip::{RemoteZip, RemoteZipError},
-    db::assets::read_bounded,
+    archive::remote_zip::{CheckedEntry, RemoteZip, RemoteZipError},
     error::IpcError,
+    thumbs::extractors::plate_number,
 };
 
-pub(super) const ROOT: &str = "3D/3dmodel.model";
-const MAX_XML_BYTES: u64 = 524_288_000;
+#[cfg(test)]
+#[path = "threemf_tests.rs"]
+mod tests;
+
+const ROOT: &str = "3D/3dmodel.model";
+const RELS: &str = "_rels/.rels";
+const CORE: &[u8] = b"http://schemas.microsoft.com/3dmanufacturing/core/2015/02";
+const PRODUCTION: &[u8] = b"http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
+const RELATIONSHIPS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/relationships";
+const MAX_XML_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const MAX_XML_TOKEN: usize = 1024 * 1024;
+const MAX_XML_DEPTH: usize = 128;
+const MAX_INSTANCES: u64 = 2_000_000;
 
 #[derive(Default)]
 struct Object {
@@ -39,39 +54,39 @@ struct Part {
 
 pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| MeshError::Corrupt)?;
-    if zip.index_for_name(ROOT).is_none() {
-        // A named model part (even with unexpected casing) is not a sliced-only job.
-        if zip.file_names().any(|name| name.eq_ignore_ascii_case(ROOT)) {
-            return Err(MeshError::Corrupt);
+    let mut catalog = Package::default();
+    for index in 0..zip.len() {
+        if !zip.name_for_index(index).is_some_and(is_package_entry) {
+            continue;
         }
-        for index in 0..zip.len() {
-            let Some(name) = zip.name_for_index(index) else {
-                return Err(MeshError::Corrupt);
-            };
-            if name
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gcode"))
-            {
-                let entry = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
-                if entry.is_file() && entry.enclosed_name().is_some() {
-                    return Err(MeshError::Unsupported);
-                }
-            }
+        let entry = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
+        if entry.is_file() && entry.enclosed_name().is_some() {
+            catalog.add(entry.name(), index)?;
         }
-        return Err(MeshError::Corrupt);
     }
-    let paths = zip
-        .file_names()
-        .filter(|name| model_path(name))
-        .map(str::to_owned)
-        .collect();
-    parse_parts(paths, mesh, |path, remaining| {
-        let entry = zip.by_name(path).map_err(|_| MeshError::Corrupt)?;
-        if !entry.is_file() || entry.enclosed_name().is_none() {
+    parse_package(catalog, mesh, None, |&index, remaining, parse| {
+        let raw = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
+        if raw.encrypted() {
             return Err(MeshError::Corrupt);
         }
-        let size = entry.size();
-        read_bounded(entry, size, remaining).map_err(|_| MeshError::Corrupt)
+        if !matches!(
+            raw.compression(),
+            CompressionMethod::Stored | CompressionMethod::Deflated
+        ) {
+            return Err(MeshError::Unsupported);
+        }
+        let (size, crc) = (raw.size(), raw.crc32());
+        if size > remaining {
+            return Err(MeshError::TooLarge);
+        }
+        drop(raw);
+        let mut entry =
+            CheckedEntry::new(zip.by_index(index).map_err(|_| MeshError::Corrupt)?, size);
+        parse(&mut entry)?;
+        if !entry.matches(crc) {
+            return Err(MeshError::Corrupt);
+        }
+        Ok(size)
     })
 }
 
@@ -99,81 +114,189 @@ pub(crate) fn parse_remote_three_mf(
     limit: u64,
     cancel: &CancellationToken,
 ) -> Result<NormalizedMesh, RemoteMeshError> {
+    parse_remote_three_mf_with_builder(zip, MeshBuilder::new(limit), cancel)
+}
+
+pub(super) fn parse_remote_three_mf_with_builder(
+    zip: &mut RemoteZip<'_>,
+    mut mesh: MeshBuilder,
+    cancel: &CancellationToken,
+) -> Result<NormalizedMesh, RemoteMeshError> {
     let entries = zip.inspect()?;
-    let mut parts = BTreeMap::new();
+    let mut catalog = Package::default();
     for entry in &entries {
-        if model_path(&entry.path) && parts.insert(entry.path.clone(), entry).is_some() {
-            return Err(MeshError::Corrupt.into());
+        if !entry.has_backslash && is_package_entry(&entry.path) {
+            catalog.add(&entry.path, entry)?;
         }
     }
-    if !parts.contains_key(ROOT) {
-        let sliced = !entries
-            .iter()
-            .any(|entry| entry.path.eq_ignore_ascii_case(ROOT))
-            && entries.iter().any(|entry| {
-                entry
-                    .path
-                    .rsplit_once('.')
-                    .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("gcode"))
-            });
-        return Err(if sliced {
-            MeshError::Unsupported
-        } else {
-            MeshError::Corrupt
-        }
-        .into());
-    }
-    let mut mesh = MeshBuilder {
-        positions: Vec::new(),
-        normals: Vec::new(),
-        limit,
-    };
-    parse_parts(
-        parts.keys().cloned().collect(),
+    parse_package(
+        catalog,
         &mut mesh,
-        |path, remaining| {
+        Some(cancel),
+        |entry, remaining, parse| -> Result<u64, RemoteMeshError> {
             if cancel.is_cancelled() {
                 return Err(IpcError::InternalError.into());
             }
-            zip.extract(parts[path], remaining)
-                .map_err(RemoteMeshError::from)
+            let result = zip.stream_entry(entry, remaining, |reader| {
+                parse(reader).map_err(RemoteMeshError::from)
+            });
+            if cancel.is_cancelled() {
+                return Err(IpcError::InternalError.into());
+            }
+            result?;
+            Ok(entry.size)
         },
     )?;
     Ok(mesh.finish()?)
 }
 
-fn model_path(name: &str) -> bool {
-    name == ROOT || (name.starts_with("3D/Objects/") && name.ends_with(".model"))
+fn extension(path: &str, ext: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case(ext))
 }
 
-pub(super) fn parse_parts<E: From<MeshError>>(
-    mut paths: Vec<String>,
+fn is_package_entry(name: &str) -> bool {
+    extension(name, "model")
+        || extension(name, "gcode")
+        || plate_number(name).is_some()
+        || name.eq_ignore_ascii_case(RELS)
+}
+
+fn normalize_path(path: &str) -> MeshResult<String> {
+    let mut normalized = String::new();
+    for segment in path.split('/') {
+        let mut bytes = segment.bytes();
+        let mut decoded = Vec::new();
+        while let Some(byte) = bytes.next() {
+            let byte = if byte == b'%' {
+                let mut digit = || {
+                    bytes
+                        .next()
+                        .and_then(|b| (b as char).to_digit(16))
+                        .ok_or(MeshError::Corrupt)
+                };
+                (digit()? * 16 + digit()?) as u8
+            } else {
+                byte
+            };
+            decoded.push(byte);
+        }
+        let segment = std::str::from_utf8(&decoded).map_err(|_| MeshError::Corrupt)?;
+        if matches!(segment, "" | "." | "..")
+            || segment.contains(['/', '\\', ':', '#', '?'])
+            || segment.chars().any(char::is_control)
+        {
+            return Err(MeshError::Corrupt);
+        }
+        if !normalized.is_empty() {
+            normalized.push('/');
+        }
+        normalized.push_str(segment);
+    }
+    normalized.make_ascii_lowercase();
+    Ok(normalized)
+}
+
+fn part_reference(path: &str) -> MeshResult<String> {
+    let path = normalize_path(path.strip_prefix('/').unwrap_or(path))?;
+    if !extension(&path, "model") {
+        return Err(MeshError::Corrupt);
+    }
+    Ok(path)
+}
+
+struct Package<T> {
+    models: BTreeMap<String, T>,
+    rels: Option<T>,
+    sliced: bool,
+}
+
+impl<T> Default for Package<T> {
+    fn default() -> Self {
+        Self {
+            models: BTreeMap::new(),
+            rels: None,
+            sliced: false,
+        }
+    }
+}
+
+impl<T> Package<T> {
+    fn add(&mut self, name: &str, entry: T) -> MeshResult<()> {
+        let Ok(path) = normalize_path(name) else {
+            return Ok(()); // Never resolve an unsafe archive member.
+        };
+        if extension(&path, "model") {
+            if self.models.len() == 1024 || self.models.insert(path, entry).is_some() {
+                return Err(MeshError::Corrupt);
+            }
+        } else if path == RELS {
+            if self.rels.replace(entry).is_some() {
+                return Err(MeshError::Corrupt);
+            }
+        } else if extension(&path, "gcode") || plate_number(name).is_some() {
+            self.sliced = true;
+        }
+        Ok(())
+    }
+}
+
+type ParseXml<'a> = dyn FnMut(&mut dyn Read) -> MeshResult<()> + 'a;
+
+fn parse_package<T, E: From<MeshError>>(
+    catalog: Package<T>,
     mesh: &mut MeshBuilder,
-    mut read: impl FnMut(&str, u64) -> Result<Vec<u8>, E>,
+    cancel: Option<&CancellationToken>,
+    mut read: impl FnMut(&T, u64, &mut ParseXml<'_>) -> Result<u64, E>,
 ) -> Result<(), E> {
-    paths.sort_unstable();
-    if paths.len() > 1024 {
+    let mut remaining = MAX_XML_BYTES;
+    let mut root = None;
+    if let Some(rels) = &catalog.rels {
+        remaining -= read(rels, remaining, &mut |input| {
+            root = parse_relationships(input, cancel)?;
+            Ok(())
+        })?;
+    }
+    let root = root.or_else(|| {
+        let conventional = ROOT.to_ascii_lowercase();
+        if catalog.models.contains_key(&conventional) {
+            Some(conventional)
+        } else if catalog.models.len() == 1 {
+            catalog.models.keys().next().cloned()
+        } else {
+            None
+        }
+    });
+    let root = root.ok_or(if catalog.models.is_empty() && catalog.sliced {
+        MeshError::Unsupported
+    } else {
+        MeshError::Corrupt
+    })?;
+    if !catalog.models.contains_key(&root) {
         return Err(MeshError::Corrupt.into());
     }
     let mut parts = BTreeMap::new();
-    let mut remaining = MAX_XML_BYTES;
-    let mut triangles = 0;
-    for path in paths {
-        let data = read(&path, remaining)?;
-        remaining = remaining
-            .checked_sub(data.len() as u64)
-            .ok_or(MeshError::Corrupt)?;
-        parts.insert(path, parse_part(&data, &mut triangles, mesh.limit)?);
+    let mut budget = GeometryBudget::new(mesh.limit);
+    for (path, entry) in catalog.models {
+        let mut part = None;
+        remaining -= read(&entry, remaining, &mut |input| {
+            part = Some(parse_part(input, cancel, &mut budget)?);
+            Ok(())
+        })?;
+        parts.insert(path, part.ok_or(MeshError::Corrupt)?);
     }
-    let root = parts.get(ROOT).ok_or(MeshError::Corrupt)?;
     let mut traversal = Traversal {
         parts: &parts,
         stack: Vec::new(),
-        remaining: 2_000_000,
+        remaining: MAX_INSTANCES,
+        saw_triangle: false,
         mesh,
     };
-    for item in &root.build {
-        traversal.append(ROOT, item, IDENTITY)?;
+    for item in &parts[&root].build {
+        traversal.append(&root, item, IDENTITY)?;
+    }
+    if !traversal.saw_triangle {
+        return Err(MeshError::Unsupported.into());
     }
     Ok(())
 }
@@ -181,7 +304,8 @@ pub(super) fn parse_parts<E: From<MeshError>>(
 struct Traversal<'a> {
     parts: &'a BTreeMap<String, Part>,
     stack: Vec<(&'a str, u32)>,
-    remaining: usize,
+    remaining: u64,
+    saw_triangle: bool,
     mesh: &'a mut MeshBuilder,
 }
 impl<'a> Traversal<'a> {
@@ -200,7 +324,7 @@ impl<'a> Traversal<'a> {
         }
         self.remaining -= 1;
         let part = self.parts.get(path).ok_or(MeshError::Corrupt)?;
-        let unit = self.parts.get(current).ok_or(MeshError::Corrupt)?.scale;
+        let unit = self.parts[current].scale;
         let object = part.objects.get(&instance.id).ok_or(MeshError::Corrupt)?;
         let mut local = instance.matrix;
         for coord in &mut local[3][..3] {
@@ -208,6 +332,7 @@ impl<'a> Traversal<'a> {
         }
         let matrix = multiply(parent, local);
         self.mesh.budget(object.triangles.len() as u64)?;
+        self.saw_triangle |= !object.triangles.is_empty();
         for indices in &object.triangles {
             let mut face = [[0.0; 3]; 3];
             for (&i, vertex) in indices.iter().zip(&mut face) {
@@ -225,131 +350,358 @@ impl<'a> Traversal<'a> {
     }
 }
 
-fn parse_part(bytes: &[u8], triangles: &mut u64, triangle_limit: u64) -> MeshResult<Part> {
-    let mut reader = Reader::from_reader(bytes);
+struct GeometryBudget {
+    triangles: u64,
+    triangle_limit: u64,
+    vertices: u64,
+    records: u64,
+}
+
+impl GeometryBudget {
+    fn new(limit: u64) -> Self {
+        let linear = (limit * 3).max(1024);
+        Self {
+            triangles: 0,
+            triangle_limit: limit,
+            vertices: linear,
+            records: linear.min(MAX_INSTANCES),
+        }
+    }
+}
+
+fn spend(remaining: &mut u64) -> MeshResult<()> {
+    *remaining = remaining.checked_sub(1).ok_or(MeshError::Corrupt)?;
+    Ok(())
+}
+
+#[derive(Clone, Copy, Default)]
+enum Node {
+    Model,
+    Resources,
+    Object(u32),
+    Mesh(u32),
+    Vertices(u32),
+    Triangles(u32),
+    Components(u32),
+    Build,
+    #[default]
+    Ignored,
+}
+
+fn parse_part(
+    input: &mut dyn Read,
+    cancel: Option<&CancellationToken>,
+    budget: &mut GeometryBudget,
+) -> MeshResult<Part> {
     let mut part = Part {
         scale: 1.0,
         objects: BTreeMap::new(),
         build: Vec::new(),
     };
-    let mut current = None::<u32>;
-    let mut in_build = false;
-    let mut saw_model = false;
-    loop {
-        let event = reader.read_event().map_err(|_| MeshError::Corrupt)?;
-        let empty = matches!(event, Event::Empty(_));
-        match event {
-            Event::Start(element) | Event::Empty(element) => {
-                match element.local_name().as_ref().as_bytes() {
-                    b"model" => {
-                        if saw_model {
-                            return Err(MeshError::Corrupt);
-                        }
-                        saw_model = true;
-                        part.scale = match attribute(&element, b"unit")?
-                            .as_deref()
-                            .unwrap_or("millimeter")
-                        {
-                            "millimeter" => 1.0,
-                            "centimeter" => 10.0,
-                            "meter" => 1000.0,
-                            "inch" => 25.4,
-                            "foot" => 304.8,
-                            "micron" => 0.001,
-                            _ => return Err(MeshError::Corrupt),
-                        };
-                    }
-                    b"object" if !empty => {
-                        let id = number(&element, b"id")?;
-                        if current.replace(id).is_some()
-                            || part.objects.insert(id, Object::default()).is_some()
-                        {
-                            return Err(MeshError::Corrupt);
-                        }
-                    }
-                    b"vertex" => {
-                        let v = [
-                            number(&element, b"x")?,
-                            number(&element, b"y")?,
-                            number(&element, b"z")?,
-                        ];
-                        let obj = part
-                            .objects
-                            .get_mut(&current.ok_or(MeshError::Corrupt)?)
-                            .ok_or(MeshError::Corrupt)?;
-                        obj.vertices
-                            .try_reserve(1)
-                            .map_err(|_| MeshError::Corrupt)?;
-                        obj.vertices.push(v);
-                    }
-                    b"triangle" => {
-                        *triangles += 1;
-                        if *triangles > triangle_limit {
-                            return Err(MeshError::TriangleLimit(*triangles));
-                        }
-                        let indices = [
-                            number(&element, b"v1")?,
-                            number(&element, b"v2")?,
-                            number(&element, b"v3")?,
-                        ];
-                        let obj = part
-                            .objects
-                            .get_mut(&current.ok_or(MeshError::Corrupt)?)
-                            .ok_or(MeshError::Corrupt)?;
-                        obj.triangles
-                            .try_reserve(1)
-                            .map_err(|_| MeshError::Corrupt)?;
-                        obj.triangles.push(indices);
-                    }
-                    b"component" => {
-                        let obj = part
-                            .objects
-                            .get_mut(&current.ok_or(MeshError::Corrupt)?)
-                            .ok_or(MeshError::Corrupt)?;
-                        obj.components.push(instance(&element)?);
-                    }
-                    b"build" if !empty => in_build = true,
-                    b"item" if in_build => part.build.push(instance(&element)?),
-                    _ => {}
+    walk_xml(
+        input,
+        cancel,
+        CORE,
+        b"model",
+        |namespace, name, element, stack| {
+            let parent = stack.last().copied();
+            let node = match (parent, name) {
+                (None, b"model") => {
+                    part.scale = match attribute(element, b"unit")?
+                        .as_deref()
+                        .unwrap_or("millimeter")
+                        .trim()
+                    {
+                        "millimeter" => 1.0,
+                        "centimeter" => 10.0,
+                        "meter" => 1000.0,
+                        "inch" => 25.4,
+                        "foot" => 304.8,
+                        "micron" => 0.001,
+                        _ => return Err(MeshError::Corrupt),
+                    };
+                    Node::Model
                 }
-            }
-            Event::End(element) => match element.local_name().as_ref().as_bytes() {
-                b"object" => current = None,
-                b"build" => in_build = false,
-                _ => {}
-            },
-            Event::DocType(_) => return Err(MeshError::Corrupt),
-            Event::Eof => break,
-            _ => {}
-        }
-    }
-    if !saw_model || current.is_some() || in_build {
-        return Err(MeshError::Corrupt);
-    }
+                (Some(Node::Model), b"resources") => Node::Resources,
+                (Some(Node::Resources), b"object") => {
+                    spend(&mut budget.records)?;
+                    let id = number(element, b"id")?;
+                    if part.objects.insert(id, Object::default()).is_some() {
+                        return Err(MeshError::Corrupt);
+                    }
+                    Node::Object(id)
+                }
+                (Some(Node::Object(id)), b"mesh") => Node::Mesh(id),
+                (Some(Node::Object(id)), b"components") => Node::Components(id),
+                (Some(Node::Mesh(id)), b"vertices") => Node::Vertices(id),
+                (Some(Node::Mesh(id)), b"triangles") => Node::Triangles(id),
+                (Some(Node::Vertices(id)), b"vertex") => {
+                    spend(&mut budget.vertices)?;
+                    let vertex = [
+                        number(element, b"x")?,
+                        number(element, b"y")?,
+                        number(element, b"z")?,
+                    ];
+                    push(
+                        &mut part
+                            .objects
+                            .get_mut(&id)
+                            .ok_or(MeshError::Corrupt)?
+                            .vertices,
+                        vertex,
+                    )?;
+                    Node::Ignored
+                }
+                (Some(Node::Triangles(id)), b"triangle") => {
+                    budget.triangles += 1;
+                    if budget.triangles > budget.triangle_limit {
+                        return Err(MeshError::TriangleLimit(budget.triangles));
+                    }
+                    let indices = [
+                        number(element, b"v1")?,
+                        number(element, b"v2")?,
+                        number(element, b"v3")?,
+                    ];
+                    push(
+                        &mut part
+                            .objects
+                            .get_mut(&id)
+                            .ok_or(MeshError::Corrupt)?
+                            .triangles,
+                        indices,
+                    )?;
+                    Node::Ignored
+                }
+                (Some(Node::Components(id)), b"component") => {
+                    spend(&mut budget.records)?;
+                    let value = instance(element, namespace)?;
+                    push(
+                        &mut part
+                            .objects
+                            .get_mut(&id)
+                            .ok_or(MeshError::Corrupt)?
+                            .components,
+                        value,
+                    )?;
+                    Node::Ignored
+                }
+                (Some(Node::Model), b"build") => Node::Build,
+                (Some(Node::Build), b"item") => {
+                    spend(&mut budget.records)?;
+                    push(&mut part.build, instance(element, namespace)?)?;
+                    Node::Ignored
+                }
+                _ => Node::Ignored,
+            };
+            Ok(node)
+        },
+    )?;
     Ok(part)
 }
 
-fn attribute(element: &BytesStart<'_>, name: &[u8]) -> MeshResult<Option<String>> {
-    for attr in element.attributes() {
-        let attr = attr.map_err(|_| MeshError::Corrupt)?;
-        if attr.key.local_name().as_ref().as_bytes() == name {
-            return attr
-                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
-                .map(|v| Some(v.into_owned()))
-                .map_err(|_| MeshError::Corrupt);
+fn push<T>(vec: &mut Vec<T>, value: T) -> MeshResult<()> {
+    vec.try_reserve(1).map_err(|_| MeshError::Corrupt)?;
+    vec.push(value);
+    Ok(())
+}
+
+fn parse_relationships(
+    input: &mut dyn Read,
+    cancel: Option<&CancellationToken>,
+) -> MeshResult<Option<String>> {
+    let mut target = None;
+    walk_xml(
+        input,
+        cancel,
+        RELATIONSHIPS,
+        b"Relationships",
+        |_, name, element, stack: &[()]| {
+            if stack.len() == 1
+                && name == b"Relationship"
+                && attribute(element, b"Type")?.is_some_and(|kind| kind.ends_with("/3dmodel"))
+            {
+                if target.is_some()
+                    || attribute(element, b"TargetMode")?.is_some_and(|mode| mode != "Internal")
+                {
+                    return Err(MeshError::Corrupt);
+                }
+                target = Some(part_reference(
+                    &attribute(element, b"Target")?.ok_or(MeshError::Corrupt)?,
+                )?);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(target)
+}
+
+// Plain character data is not used by the mesh parser. Skip it between markup/ref events
+// without collecting it, and cap the size of events quick_xml must buffer (tags, comments, etc.).
+struct XmlInput<'a> {
+    input: BufReader<&'a mut dyn Read>,
+    remaining: usize,
+    cancel: Option<&'a CancellationToken>,
+}
+
+impl Read for XmlInput<'_> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let input = self.fill_buf()?;
+        let n = input.len().min(out.len());
+        out[..n].copy_from_slice(&input[..n]);
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl BufRead for XmlInput<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        if self.cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(io::Error::other("3MF parsing cancelled"));
+        }
+        let bytes = self.input.fill_buf()?;
+        if self.remaining == 0 && !bytes.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "3MF XML token too large",
+            ));
+        }
+        Ok(&bytes[..bytes.len().min(self.remaining)])
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.remaining -= amount;
+        self.input.consume(amount);
+    }
+}
+
+fn walk_xml<N: Default>(
+    input: &mut dyn Read,
+    cancel: Option<&CancellationToken>,
+    namespace: &[u8],
+    root_name: &[u8],
+    mut visit: impl FnMut((&NamespaceResolver, bool), &[u8], &BytesStart<'_>, &[N]) -> MeshResult<N>,
+) -> MeshResult<()> {
+    let mut reader = Reader::from_reader(XmlInput {
+        input: BufReader::with_capacity(64 * 1024, input),
+        remaining: MAX_XML_TOKEN,
+        cancel,
+    });
+    reader.config_mut().trim_text(true);
+    let mut resolver = NamespaceResolver::default();
+    let mut buf = Vec::new();
+    let mut stack = Vec::new();
+    let mut root = None;
+    let mut after_markup_or_reference = false;
+    loop {
+        if after_markup_or_reference && !stack.is_empty() {
+            reader.get_mut().remaining = usize::MAX;
+            let mut stream = reader.stream();
+            loop {
+                let data = stream.fill_buf().map_err(|_| MeshError::Corrupt)?;
+                if data.is_empty() {
+                    break;
+                }
+                let boundary = data.iter().position(|&b| matches!(b, b'<' | b'&'));
+                let advance = boundary.unwrap_or(data.len());
+                stream.consume(advance);
+                if boundary.is_some() {
+                    break;
+                }
+            }
+        }
+        reader.get_mut().remaining = MAX_XML_TOKEN;
+        buf.clear();
+        let event = reader
+            .read_event_into(&mut buf)
+            .map_err(|_| MeshError::Corrupt)?;
+        let empty = matches!(event, Event::Empty(_));
+        after_markup_or_reference = !matches!(event, Event::Text(_));
+        match event {
+            Event::Start(element) | Event::Empty(element) => {
+                if stack.len() == MAX_XML_DEPTH {
+                    return Err(MeshError::Corrupt);
+                }
+                resolver.push(&element).map_err(|_| MeshError::Corrupt)?;
+                let (ns, name) = resolver.resolve_element(element.name());
+                let namespaced = match ns {
+                    ResolveResult::Unbound => Some(false),
+                    ResolveResult::Bound(ns) if ns.0.as_bytes() == namespace => Some(true),
+                    _ => None,
+                };
+                if stack.is_empty() {
+                    if root.is_some() || name.as_ref().as_bytes() != root_name {
+                        return Err(MeshError::Corrupt);
+                    }
+                    root = Some(namespaced.ok_or(MeshError::Corrupt)?);
+                }
+                let node = if namespaced == root {
+                    visit(
+                        (&resolver, root == Some(true)),
+                        name.as_ref().as_bytes(),
+                        &element,
+                        &stack,
+                    )?
+                } else {
+                    N::default()
+                };
+                if empty {
+                    resolver.pop();
+                } else {
+                    stack.push(node);
+                }
+            }
+            Event::End(_) => {
+                stack.pop().ok_or(MeshError::Corrupt)?;
+                resolver.pop();
+            }
+            Event::DocType(_) => return Err(MeshError::Corrupt),
+            Event::Text(_) | Event::GeneralRef(_) | Event::CData(_) if stack.is_empty() => {
+                return Err(MeshError::Corrupt)
+            }
+            Event::Eof if stack.is_empty() && root.is_some() => return Ok(()),
+            Event::Eof => return Err(MeshError::Corrupt),
+            _ => (),
         }
     }
-    Ok(None)
+}
+
+fn attribute(element: &BytesStart<'_>, name: &[u8]) -> MeshResult<Option<String>> {
+    find_attribute(element, |key| key.as_ref().as_bytes() == name)
+}
+
+fn find_attribute(
+    element: &BytesStart<'_>,
+    matches: impl Fn(quick_xml::name::QName<'_>) -> bool,
+) -> MeshResult<Option<String>> {
+    let mut value = None;
+    for attr in element.attributes() {
+        let attr = attr.map_err(|_| MeshError::Corrupt)?;
+        if matches(attr.key) {
+            if value.is_some() {
+                return Err(MeshError::Corrupt);
+            }
+            value = Some(
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map_err(|_| MeshError::Corrupt)?
+                    .into_owned(),
+            );
+        }
+    }
+    Ok(value)
 }
 
 fn number<T: std::str::FromStr>(element: &BytesStart<'_>, name: &[u8]) -> MeshResult<T> {
     attribute(element, name)?
         .ok_or(MeshError::Corrupt)?
+        .trim()
         .parse()
         .map_err(|_| MeshError::Corrupt)
 }
 
-fn instance(element: &BytesStart<'_>) -> MeshResult<Instance> {
+fn instance(
+    element: &BytesStart<'_>,
+    (resolver, namespaced): (&NamespaceResolver, bool),
+) -> MeshResult<Instance> {
     let mut matrix = IDENTITY;
     if let Some(value) = attribute(element, b"transform")? {
         let mut words = value.split_ascii_whitespace();
@@ -369,12 +721,17 @@ fn instance(element: &BytesStart<'_>) -> MeshResult<Instance> {
             return Err(MeshError::Corrupt);
         }
     }
-    let part = attribute(element, b"path")?.map(|path| path.trim_start_matches('/').to_owned());
-    if part.as_ref().is_some_and(|part| {
-        !part.starts_with("3D/Objects/") || part.split('/').any(|s| matches!(s, "" | "." | ".."))
-    }) {
-        return Err(MeshError::Corrupt);
-    }
+    let part = find_attribute(element, |key| {
+        if key.as_ref() == "path" || (!namespaced && key.as_ref() == "p:path") {
+            return true;
+        }
+        let (ns, name) = resolver.resolve_attribute(key);
+        name.as_ref() == "path"
+            && matches!(ns, ResolveResult::Bound(ns) if ns.0.as_bytes() == PRODUCTION)
+    })?
+    .as_deref()
+    .map(part_reference)
+    .transpose()?;
     Ok(Instance {
         id: number(element, b"objectid")?,
         part,

@@ -431,9 +431,7 @@ impl CatalogAsset {
             } else {
                 self.rel_path.replace('/', "\\")
             };
-            let entry = archive
-                .by_name(&name)
-                .map_err(|_| IpcError::CorruptMeshOrAsset)?;
+            let entry = archive.by_name(&name).map_err(zip_read_error)?;
             if entry.size() != self.size
                 || self.archive_offset != Some(entry.header_start())
                 || !entry.is_file()
@@ -448,12 +446,22 @@ impl CatalogAsset {
     }
 }
 
+fn zip_read_error(error: zip::result::ZipError) -> IpcError {
+    match error {
+        zip::result::ZipError::CompressionMethodNotSupported(_) => {
+            IpcError::UnsupportedViewerFormat
+        }
+        _ => IpcError::CorruptMeshOrAsset,
+    }
+}
+
 pub(crate) fn remote_zip_error(error: RemoteZipError) -> IpcError {
     match error {
         RemoteZipError::Asset(error) => error,
-        RemoteZipError::BudgetExceeded | RemoteZipError::DirectoryTooLarge => {
-            IpcError::MeshTooLargeBlocked
-        }
+        RemoteZipError::BudgetExceeded
+        | RemoteZipError::DirectoryTooLarge
+        | RemoteZipError::EntryTooLarge => IpcError::MeshTooLargeBlocked,
+        RemoteZipError::UnsupportedCompression => IpcError::UnsupportedViewerFormat,
         RemoteZipError::BudgetAlreadyReserved => IpcError::InternalError,
     }
 }
@@ -483,11 +491,11 @@ pub(crate) fn read_bounded(
     limit: u64,
 ) -> Result<Vec<u8>, IpcError> {
     if expected > limit {
-        return Err(IpcError::CorruptMeshOrAsset);
+        return Err(IpcError::MeshTooLargeBlocked);
     }
     let mut bytes = Vec::new();
     reader
-        .take(expected + 1)
+        .take(expected.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|_| IpcError::CorruptMeshOrAsset)?;
     if bytes.len() as u64 != expected {
@@ -499,6 +507,23 @@ pub(crate) fn read_bounded(
 #[cfg(test)]
 mod archive_budget_tests {
     use super::*;
+
+    #[test]
+    fn bounded_read_separates_size_limit_from_invalid_length() {
+        assert!(matches!(
+            read_bounded(&b"ok"[..], 2, 1),
+            Err(IpcError::MeshTooLargeBlocked)
+        ));
+        assert!(matches!(
+            read_bounded(&b"x"[..], 2, 2),
+            Err(IpcError::CorruptMeshOrAsset)
+        ));
+        assert!(matches!(
+            read_bounded(&b"long"[..], 2, 2),
+            Err(IpcError::CorruptMeshOrAsset)
+        ));
+        assert_eq!(read_bounded(&b"ok"[..], 2, 2).unwrap(), b"ok");
+    }
 
     #[test]
     fn legacy_reservations_fail_closed_after_migration() {

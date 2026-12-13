@@ -130,7 +130,7 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
                     .parse::<usize>()
                     .map_err(|_| MeshError::Corrupt)?;
                 if count > bytes.len()
-                    || count > 20_000_000
+                    || (count > 20_000_000 && (name != "face" || mesh.limit <= 20_000_000))
                     || elements.iter().any(|el| el.name == name)
                 {
                     return Err(MeshError::Corrupt);

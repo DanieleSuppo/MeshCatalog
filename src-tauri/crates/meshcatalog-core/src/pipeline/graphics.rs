@@ -446,7 +446,7 @@ pub fn run_dropbox_pass3(
                     break;
                 }
                 Err(RemoteMeshError::Mesh(
-                    err @ (MeshError::TriangleLimit(_) | MeshError::Corrupt),
+                    err @ (MeshError::TriangleLimit(_) | MeshError::TooLarge | MeshError::Corrupt),
                 )) => (mesh_error_geometry(err), None),
                 Err(err) => (
                     GeometryWrite {
@@ -559,6 +559,7 @@ fn oversized_geometry() -> GeometryWrite {
 fn mesh_error_geometry(err: MeshError) -> GeometryWrite {
     let (state, error) = match err {
         MeshError::Unsupported => ("not_applicable", None),
+        MeshError::TooLarge => ("skipped_size", Some(err.to_string())),
         MeshError::TriangleLimit(_) => ("skipped_triangles", Some(err.to_string())),
         MeshError::Corrupt => ("failed", Some(err.to_string())),
     };

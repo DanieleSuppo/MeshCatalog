@@ -176,10 +176,10 @@ export function ScanNoticeCenter({ notices, dismissError, onDismissNotice, onDis
       }
     }}>
     {first && <NoticeRow notice={first} onDismissNotice={onDismissNotice} />}
-    {notices.length > 1 && <div className="scan-notice-controls">
-      <button type="button" aria-expanded={expanded} onClick={() => setExpanded(open => !open)}>
+    {notices.length > 0 && <div className="scan-notice-controls">
+      {notices.length > 1 && <button type="button" aria-expanded={expanded} onClick={() => setExpanded(open => !open)}>
         {expanded ? `Comprimi (${notices.length})` : `Mostra tutti (${notices.length})`}
-      </button>
+      </button>}
       <button type="button" onClick={onDismissAll}>Chiudi tutti</button>
     </div>}
     {expanded && rest.length > 0 && <ul className="scan-notice-drawer">

@@ -44,12 +44,13 @@ export interface TopCommandBarProps {
   onDismissNotice?: (target: DismissTarget) => void;
   onDismissAll?: () => void;
   onReauthDropbox?: () => void;
+  viewerNotices?: ScanNotice[];
 }
 
 export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPauseScan, onResumeScan, viewMode, onView, searchText, onSearch,
   queryTimeMs, hasSources, navOpen, onToggleNav, cloudRamEnabled = false, cloudRamBusy, cloudRamError, onToggleCloudRam, onRetryCloudRam,
   sources = [], liveErrors = [], settingsError, actionError, onRetryReads, dropboxError, taxonomyError, onRetryTaxonomy,
-  catalogError, onRetryCatalog, dismissError, onDismissNotice, onDismissAll, onReauthDropbox }: TopCommandBarProps) {
+  catalogError, onRetryCatalog, dismissError, onDismissNotice, onDismissAll, onReauthDropbox, viewerNotices = [] }: TopCommandBarProps) {
   const running = status?.isRunning;
   const paused = running && status.isPaused;
   const phase = status?.phaseLabel || 'Inventario';
@@ -73,7 +74,7 @@ export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPa
       onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'taxonomy' }) });
     if (catalogError) extras.push({ id: 'catalog', tone: 'error', message: catalogError, retryLabel: 'Riprova', onRetry: onRetryCatalog,
       onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'catalog' }) });
-    return [...scan, ...extras.map(extra => ({
+    return [...scan, ...viewerNotices, ...extras.map(extra => ({
       key: `extra:${extra.id}`,
       sourceId: null,
       sourceName: extra.sourceLabel ?? null,
@@ -87,7 +88,7 @@ export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPa
     }))];
   }, [liveErrors, status, sources, scanError, cloudRamError, settingsError, actionError, dropboxError,
     taxonomyError, catalogError, onScanAll, onRetryCloudRam, onRetryReads, onRetryTaxonomy, onRetryCatalog,
-    onDismissNotice, onReauthDropbox]);
+    onDismissNotice, onReauthDropbox, viewerNotices]);
   return <header className="command-area">
     <div className="top-command-bar">
       <div className="brand"><Icon name="catalog" /><span>MeshCatalog</span></div>
