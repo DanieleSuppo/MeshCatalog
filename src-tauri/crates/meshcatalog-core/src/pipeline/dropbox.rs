@@ -167,31 +167,50 @@ fn preview_error(error: RemoteZipError) -> IpcError {
 
 #[derive(Default)]
 struct Pass2Warnings {
-    last: Option<String>,
+    notices: Notices,
     auth_failed: bool,
 }
 
 impl Pass2Warnings {
     fn report(
         &mut self,
+        db: &Database,
         source_id: i64,
         path: Option<String>,
         warning: &RemoteZipError,
         sink: &mut impl PipelineSink,
-    ) {
-        self.auth_failed |= matches!(
-            warning,
-            RemoteZipError::Asset(IpcError::DropboxAuthRequired)
-        );
-        let message = warning.to_string();
-        self.last = Some(message.clone());
-        sink.error(IndexerErrorEvent {
+    ) -> Result<(), IpcError> {
+        let event = IndexerErrorEvent {
             source_id,
-            message,
+            message: warning.to_string(),
             path,
             recoverable: true,
-        });
+            notice_id: None,
+        };
+        if matches!(
+            warning,
+            RemoteZipError::Asset(IpcError::DropboxAuthRequired)
+        ) {
+            self.auth_failed = true;
+            persist_auth_notice(db, event, sink)
+        } else {
+            self.notices.report(db, event, sink)
+        }
     }
+}
+
+pub(super) fn persist_auth_notice(
+    db: &Database,
+    mut event: IndexerErrorEvent,
+    sink: &mut impl PipelineSink,
+) -> Result<(), IpcError> {
+    // Reauthorization applies to the whole source, not the file that triggered it.
+    event.path = None;
+    let source_id = event.source_id;
+    let line = event.notice_line();
+    sink.notice(event, &mut || {
+        db.mark_source_status(source_id, SourceStatus::Unavailable, Some(&line), false)
+    })
 }
 
 pub fn run_dropbox_pass2(
@@ -228,16 +247,13 @@ pub fn run_dropbox_pass2(
         is_paused: None,
     };
     if total > 0 && pause.wait(cancel) {
-        db.mark_source_status(source_id, SourceStatus::Scanning, None, false)?;
+        db.finish_source_scan(source_id, SourceStatus::Scanning, false)?;
         sink.progress(progress(0, String::new()));
         for asset in archives {
             if warnings.auth_failed || !pause.wait(cancel) {
                 break;
             }
-            let outcome = inspect_archive(db, cache, &content, &asset, sink)?;
-            if let Some(warning) = outcome.filter(|_| !cancel.is_cancelled()) {
-                warnings.report(source_id, Some(asset.local_path.clone()), &warning, sink);
-            }
+            inspect_archive(db, cache, &content, &asset, &mut warnings, sink)?;
             processed += 1;
             sink.progress(progress(processed, asset.local_path));
         }
@@ -256,7 +272,13 @@ pub fn run_dropbox_pass2(
                     IpcError::DropboxRateLimited => IpcError::DropboxRateLimited,
                     _ => IpcError::CorruptMeshOrAsset,
                 });
-                warnings.report(source_id, Some(asset.local_path.clone()), &warning, sink);
+                warnings.report(
+                    db,
+                    source_id,
+                    Some(asset.local_path.clone()),
+                    &warning,
+                    sink,
+                )?;
             }
             if warnings.auth_failed {
                 break;
@@ -293,7 +315,7 @@ pub fn run_dropbox_pass2(
                     Ok(replies) => replies,
                     Err(error) => {
                         if !cancel.is_cancelled() {
-                            warnings.report(source_id, None, &error.into(), sink);
+                            warnings.report(db, source_id, None, &error.into(), sink)?;
                         }
                         break;
                     }
@@ -326,16 +348,9 @@ pub fn run_dropbox_pass2(
             updated_model_ids: Vec::new(),
             updated_folder_ids: refresh_source_folders(db, source_id)?,
         });
-        db.mark_source_status(
-            source_id,
-            if warnings.auth_failed {
-                SourceStatus::Unavailable
-            } else {
-                SourceStatus::Idle
-            },
-            warnings.last.as_deref(),
-            false,
-        )?;
+        if !warnings.auth_failed {
+            db.finish_source_scan(source_id, SourceStatus::Idle, false)?;
+        }
     }
     run_pending_taxonomy(db, source_id, cancel, pause, sink)?;
     Ok(())
@@ -346,12 +361,13 @@ fn inspect_archive(
     cache: &Path,
     content: &RemoteContent<'_>,
     asset: &CatalogAsset,
+    warnings: &mut Pass2Warnings,
     sink: &mut impl PipelineSink,
-) -> Result<Option<RemoteZipError>, IpcError> {
+) -> Result<(), IpcError> {
     if !content.pause.wait(content.cancel) {
-        return Ok(None);
+        return Ok(());
     }
-    let finish_error = |error, sink: &mut _| {
+    let mut finish_error = |error, sink: &mut _| {
         if !archive_interrupted(content, &error) {
             let preview = match &error {
                 RemoteZipError::BudgetExceeded | RemoteZipError::BudgetAlreadyReserved => {
@@ -361,10 +377,19 @@ fn inspect_archive(
             };
             sink_archive_outcome(db, asset, preview, sink)?;
         }
-        Ok(Some(error))
+        if !content.cancel.is_cancelled() {
+            warnings.report(
+                db,
+                asset.source_id,
+                Some(asset.local_path.clone()),
+                &error,
+                sink,
+            )?;
+        }
+        Ok(())
     };
     match prepare_remote_archive(db, asset)? {
-        ArchiveAttempt::NotPending => return Ok(None),
+        ArchiveAttempt::NotPending => return Ok(()),
         ArchiveAttempt::QuotaSpent => {
             return finish_error(RemoteZipError::BudgetAlreadyReserved, sink)
         }
@@ -380,7 +405,20 @@ fn inspect_archive(
         Ok(entries) => entries,
         Err(error) => return finish_error(error, sink),
     };
-    let mut warning = None;
+    let mut budget_exceeded = false;
+    let mut report_member = |entry_path: &str, error: &RemoteZipError, sink: &mut _| {
+        budget_exceeded |= matches!(error, RemoteZipError::BudgetExceeded);
+        if !content.cancel.is_cancelled() {
+            warnings.report(
+                db,
+                asset.source_id,
+                Some(archive_member_path(&asset.local_path, entry_path)),
+                error,
+                sink,
+            )?;
+        }
+        Ok::<_, IpcError>(archive_interrupted(content, error))
+    };
     if asset.ext == "3mf" {
         let mut plates: Vec<_> = entries
             .iter()
@@ -390,7 +428,7 @@ fn inspect_archive(
         let mut preview = Ok(Preview::NotApplicable);
         for (number, entry) in plates {
             if !content.pause.wait(content.cancel) {
-                return Ok(None);
+                return Ok(());
             }
             if entry.size > IMAGE_LIMIT {
                 continue;
@@ -402,26 +440,25 @@ fn inspect_archive(
                         break;
                     }
                 }
-                Err(error) if archive_interrupted(content, &error) => return Ok(Some(error)),
                 Err(error) => {
-                    warning = Some(error);
+                    if report_member(&entry.path, &error, sink)? {
+                        return Ok(());
+                    }
                 }
             }
         }
-        if matches!(warning, Some(RemoteZipError::BudgetExceeded))
-            && !matches!(preview, Ok(Preview::Thumbnail { .. }))
-        {
+        if budget_exceeded && !matches!(preview, Ok(Preview::Thumbnail { .. })) {
             preview = Ok(Preview::Skipped);
         }
         if content.cancel.is_cancelled() {
-            return Ok(None);
+            return Ok(());
         }
         sink_archive_outcome(db, asset, preview, sink)?;
     } else {
         let members = write_remote_zip_entries(db, asset, &entries)?;
         for (entry, member) in entries.iter().zip(members) {
             if !content.pause.wait(content.cancel) {
-                return Ok(None);
+                return Ok(());
             }
             let Some((id, ext)) = member else { continue };
             let limit = if is_image(&ext)
@@ -444,25 +481,24 @@ fn inspect_archive(
                     &ext,
                     remote_preview(db, cache, &ext, &bytes, false),
                 )?,
-                Err(error) if archive_interrupted(content, &error) => return Ok(Some(error)),
                 Err(error) => {
-                    if warning.is_none() {
-                        warning = Some(error);
+                    if report_member(&entry.path, &error, sink)? {
+                        return Ok(());
                     }
                 }
             }
         }
         if content.cancel.is_cancelled() {
-            return Ok(None);
+            return Ok(());
         }
-        let preview = if matches!(warning, Some(RemoteZipError::BudgetExceeded)) {
+        let preview = if budget_exceeded {
             Preview::Skipped
         } else {
             Preview::NotApplicable
         };
         sink_archive_outcome(db, asset, Ok(preview), sink)?;
     }
-    Ok(warning)
+    Ok(())
 }
 
 fn archive_interrupted(content: &RemoteContent<'_>, error: &RemoteZipError) -> bool {
@@ -502,7 +538,7 @@ pub fn run_dropbox_pass1(
         });
     }
     let (path, account, saved_cursor) = db.dropbox_scan_state(source_id)?;
-    db.mark_source_status(source_id, SourceStatus::Scanning, None, false)?;
+    db.finish_source_scan(source_id, SourceStatus::Scanning, false)?;
     let mut progress = |processed, total| {
         sink.progress(IndexerProgressEvent {
             source_id,
@@ -584,7 +620,7 @@ pub fn run_dropbox_pass1(
         Ok((event, files)) => {
             let models = event.updated_model_ids.len() as u64;
             sink.batch_updated(event);
-            db.mark_source_status(source_id, SourceStatus::Idle, None, true)?;
+            db.finish_source_scan(source_id, SourceStatus::Idle, true)?;
             Ok(Pass1Stats {
                 files_indexed: files,
                 models_indexed: models,
@@ -592,7 +628,7 @@ pub fn run_dropbox_pass1(
             })
         }
         Err(DropboxError::Cancelled) => {
-            db.mark_source_status(source_id, SourceStatus::Idle, None, false)?;
+            db.finish_source_scan(source_id, SourceStatus::Idle, false)?;
             Ok(Pass1Stats {
                 cancelled: true,
                 ..Pass1Stats::default()
@@ -608,31 +644,32 @@ pub fn run_dropbox_pass1(
                         | IpcError::DropboxNetworkError
                         | IpcError::DropboxAuthFailed
                 );
-            let message = error.to_string();
-            db.mark_source_status(
+            let event = IndexerErrorEvent {
                 source_id,
-                if unavailable {
-                    SourceStatus::Unavailable
-                } else {
-                    SourceStatus::Error
-                },
-                Some(&message),
-                false,
-            )?;
-            if recoverable {
-                sink.error(IndexerErrorEvent {
-                    source_id,
-                    message,
-                    path: None,
-                    recoverable: true,
-                });
-                Ok(Pass1Stats {
-                    errors_count: 1,
-                    ..Pass1Stats::default()
-                })
+                message: error.to_string(),
+                path: None,
+                recoverable,
+                notice_id: None,
+            };
+            if unavailable {
+                persist_auth_notice(db, event, sink)?;
             } else {
-                Err(error)
+                let line = event.notice_line();
+                let mut persist = || {
+                    db.finish_source_scan(source_id, SourceStatus::Error, false)?;
+                    db.append_scan_notice(source_id, &line, false)?;
+                    Ok(())
+                };
+                if !recoverable {
+                    persist()?;
+                    return Err(error);
+                }
+                sink.notice(event, &mut persist)?;
             }
+            Ok(Pass1Stats {
+                errors_count: 1,
+                ..Pass1Stats::default()
+            })
         }
     }
 }

@@ -214,6 +214,7 @@ export interface ScanStatusDto {
   total: number;
   currentItem: string | null;
   recentErrors: IndexerErrorEvent[];
+  lastNoticeId: number;
 }
 
 export type IpcErrorCode =
@@ -265,6 +266,7 @@ export interface IndexerErrorEvent {
   message: string;
   path?: string;
   recoverable: boolean;
+  noticeId?: number;
 }
 
 export interface IndexerCompletedEvent {

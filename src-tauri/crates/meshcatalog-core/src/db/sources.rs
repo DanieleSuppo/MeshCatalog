@@ -245,11 +245,122 @@ impl Database {
         Ok(PathBuf::from(path))
     }
 
+    pub fn dismiss_scan_notices(
+        &self,
+        source_id: Option<i64>,
+        message: Option<&str>,
+    ) -> Result<(), IpcError> {
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let auth = IpcError::DropboxAuthRequired.to_string();
+            // last_error also carries Dropbox's durable reauthorization marker.
+            let filter = "(?1 IS NULL OR id=?1) AND last_error IS NOT NULL
+                AND NOT (kind='dropbox' AND status='unavailable' AND last_error=?2)";
+            if let Some(message) = message {
+                let selected = {
+                    let mut stmt =
+                        tx.prepare(&format!("SELECT id,last_error FROM sources WHERE {filter}"))?;
+                    let rows = stmt.query_map(params![source_id, auth], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                    })?;
+                    rows.collect::<Result<Vec<_>, _>>()?
+                };
+                for (id, current) in selected {
+                    let kept: Vec<_> = current
+                        .split('\n')
+                        .filter(|line| *line != message)
+                        .collect();
+                    let updated = kept.join("\n");
+                    if updated != current || current.is_empty() {
+                        tx.execute(
+                            "UPDATE sources SET last_error=?2 WHERE id=?1",
+                            params![id, (!updated.is_empty()).then_some(updated)],
+                        )?;
+                    }
+                }
+            } else {
+                tx.execute(
+                    &format!("UPDATE sources SET last_error=NULL WHERE {filter}"),
+                    params![source_id, auth],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    // Append against the current row rather than rewriting the pass's old snapshot.
+    // Returns (omitted, reset_omitted). An absent summary invalidates the caller's
+    // dedup history even when this append immediately recreates the summary.
+    pub(crate) fn append_scan_notice(
+        &self,
+        source_id: i64,
+        notice: &str,
+        already_omitted: bool,
+    ) -> Result<(bool, bool), IpcError> {
+        const OVERFLOW: &str = "Altri avvisi: ";
+        self.with_writer(|conn| {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let (protected, current): (bool, Option<String>) = tx.query_row(
+                "SELECT coalesce(kind='dropbox' AND status='unavailable' AND last_error=?2,0),last_error FROM sources WHERE id=?1",
+                params![source_id, IpcError::DropboxAuthRequired.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            ).optional()?.ok_or(IpcError::SourceNotFound)?;
+            if protected {
+                return Ok((false, true));
+            }
+            let mut rows: Vec<_> = current.as_deref().unwrap_or_default().lines().collect();
+            let overflow = rows.last().and_then(|row| row.strip_prefix(OVERFLOW))
+                .and_then(|count| count.parse::<usize>().ok());
+            let reset_omitted = overflow.is_none();
+            if !reset_omitted {
+                rows.pop();
+            }
+            if rows.contains(&notice) {
+                return Ok((false, reset_omitted));
+            }
+            let omitted = rows.len() >= crate::pipeline::RECENT_ERROR_LIMIT;
+            if omitted && already_omitted && !reset_omitted {
+                return Ok((true, false));
+            }
+            if !omitted {
+                rows.push(notice);
+            }
+            let count = overflow.unwrap_or_default().saturating_add(usize::from(omitted));
+            let summary = format!("{OVERFLOW}{count}");
+            if count > 0 {
+                rows.push(&summary);
+            }
+            tx.execute("UPDATE sources SET last_error=?2 WHERE id=?1", params![source_id, rows.join("\n")])?;
+            tx.commit()?;
+            Ok((omitted, reset_omitted))
+        })
+    }
+
+    pub(crate) fn finish_source_scan(
+        &self,
+        id: i64,
+        status: SourceStatus,
+        completed: bool,
+    ) -> Result<(), IpcError> {
+        self.update_source_status(id, status, None, completed)
+    }
+
     pub fn mark_source_status(
         &self,
         id: i64,
         status: SourceStatus,
         last_error: Option<&str>,
+        completed: bool,
+    ) -> Result<(), IpcError> {
+        self.update_source_status(id, status, Some(last_error), completed)
+    }
+
+    fn update_source_status(
+        &self,
+        id: i64,
+        status: SourceStatus,
+        last_error: Option<Option<&str>>,
         completed: bool,
     ) -> Result<(), IpcError> {
         let status = match status {
@@ -261,8 +372,13 @@ impl Database {
         self.with_writer(|conn| {
             let now = completed.then(|| unix_seconds(SystemTime::now()));
             if conn.execute(
-                "UPDATE sources SET status = ?2, last_error = ?3, last_scan_at = coalesce(?4, last_scan_at) WHERE id = ?1",
-                params![id, status, last_error, now],
+                // A scan retry (including cancellation) cannot reauthorize Dropbox.
+                "UPDATE sources SET status = CASE WHEN kind='dropbox' AND status='unavailable' AND last_error=?6
+                        THEN status ELSE ?2 END,
+                    last_error = CASE WHEN ?5 OR (kind='dropbox' AND status='unavailable' AND last_error=?6)
+                        THEN last_error ELSE ?3 END,
+                    last_scan_at = coalesce(?4, last_scan_at) WHERE id = ?1",
+                params![id, status, last_error.flatten(), now, last_error.is_none(), IpcError::DropboxAuthRequired.to_string()],
             )? == 0 {
                 return Err(IpcError::SourceNotFound);
             }

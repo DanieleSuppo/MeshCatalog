@@ -364,6 +364,8 @@ pub struct ScanStatusDto {
     pub total: u64,
     pub current_item: Option<String>,
     pub recent_errors: Vec<IndexerErrorEvent>,
+    #[serde(default)]
+    pub last_notice_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -427,6 +429,23 @@ pub struct IndexerErrorEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub recoverable: bool,
+    /// Assigned by the desktop scanner when it records the event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_id: Option<u64>,
+}
+
+impl IndexerErrorEvent {
+    /// A single persisted notice row and the IPC selector for this event.
+    pub fn notice_line(&self) -> String {
+        let line = match self.path.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => format!("{path}: {}", self.message),
+            None => self.message.clone(),
+        };
+        // Archive members can contain line breaks even on Windows.
+        line.replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

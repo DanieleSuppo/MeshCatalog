@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import * as ipc from './api/tauriClient';
 import { invalidateViewerMeshes } from './api/viewerMeshCache';
-import { useCatalogRead, userMessage } from './api/useCatalogRead';
+import { useCatalogRead, userMessage, type ReadFailure } from './api/useCatalogRead';
 import { CatalogGrid, EmptyCatalog } from './components/CatalogGrid';
 import { formatNumber, Icon, modelCountLabel } from './components/CatalogLabels';
 import { SourceSidebar } from './components/SourceSidebar';
@@ -9,8 +9,9 @@ import { DropboxFolderPickerModal } from './components/DropboxFolderPickerModal'
 import { InspectorPanel } from './components/InspectorPanel';
 import { QuickLookModal } from './components/QuickLookModal';
 import { isEmbeddedPreview, isImage, isMesh, isOnlineOnly } from './components/ViewerAsset';
+import { canonicalNoticeLine, type DismissTarget } from './components/ScanNoticeCenter';
 import { TopCommandBar } from './components/TopCommandBar';
-import type { FacetKey, FileCardDto, FolderTreeNode, IndexerProgressEvent, ModelCardDto, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
+import type { FacetKey, FileCardDto, FolderTreeNode, IndexerErrorEvent, IndexerProgressEvent, ModelCardDto, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
 
 function pathTo(nodes: FolderTreeNode[], id: number | null): FolderTreeNode[] {
   if (id === null) return [];
@@ -25,12 +26,24 @@ function pathTo(nodes: FolderTreeNode[], id: number | null): FolderTreeNode[] {
 function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
   const [status, setStatus] = useState<ScanStatusDto | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [liveErrors, setLiveErrors] = useState<IndexerErrorEvent[]>([]);
+  const [dismissError, setDismissError] = useState<string | null>(null);
   const generation = useRef(0);
+  // Reject late deliveries only up to the last confirmed dismissal for each selector.
+  const masks = useRef(new Map<string, number>());
+  const isMasked = useCallback(({ noticeId, sourceId, message, path }: IndexerErrorEvent) => {
+    if (noticeId == null) return false;
+    const line = canonicalNoticeLine(message, path);
+    return [[null, null], [sourceId, null], [null, line], [sourceId, line]]
+      .some(selector => (masks.current.get(JSON.stringify(selector)) ?? -1) >= noticeId);
+  }, []);
   const syncStatus = useCallback(async () => {
     const request = ++generation.current;
-    try { const next = await ipc.get_scan_status(); if (generation.current === request) setStatus(next); }
-    catch (e) { if (generation.current === request) setScanError(userMessage(e)); }
-  }, []);
+    try {
+      const next = await ipc.get_scan_status();
+      if (generation.current === request) setStatus({ ...next, recentErrors: next.recentErrors.filter(event => !isMasked(event)) });
+    } catch (e) { if (generation.current === request) setScanError(userMessage(e)); }
+  }, [isMasked]);
   useEffect(() => {
     let alive = true;
     let batchTimer: number | undefined, progressTimer: number | undefined;
@@ -41,8 +54,12 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
       progressTimer = undefined;
       if (!alive || !latest) return;
       const p = latest;
-      setStatus(prev => ({ isRunning: true, isPaused: p.isPaused ?? prev?.isPaused ?? false, activeSourceId: p.sourceId, pass: p.pass,
-        phaseLabel: p.phaseLabel, processed: p.processed, total: p.total, currentItem: p.currentItem, recentErrors: prev?.recentErrors ?? [] }));
+      setStatus(prev => {
+        const next = { isRunning: true, isPaused: p.isPaused ?? prev?.isPaused ?? false, activeSourceId: p.sourceId, pass: p.pass,
+          phaseLabel: p.phaseLabel, processed: p.processed, total: p.total, currentItem: p.currentItem,
+          recentErrors: prev?.recentErrors ?? [], lastNoticeId: prev?.lastNoticeId ?? 0 };
+        return next;
+      });
     };
     const subscriptions = [
       ipc.listenIndexer('indexer://progress', p => {
@@ -59,8 +76,11 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
         }, 300);
       }),
       ipc.listenIndexer('indexer://error', p => {
-        if (!alive) return;
-        setScanError(`${p.recoverable ? 'Avviso' : 'Errore'}: ${p.message}${p.path ? ` · ${p.path}` : ''}`);
+        if (!alive || isMasked(p)) return;
+        setLiveErrors(prev => {
+          const next = [...prev, p];
+          return next.length > 40 ? next.slice(-40) : next;
+        });
       }),
       ipc.listenIndexer('indexer://completed', () => {
         if (!alive) return;
@@ -73,7 +93,7 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
       .then(() => { if (alive) { void syncStatus(); refresh(); } })
       .catch(e => { if (alive) setScanError(userMessage(e)); });
     return () => { alive = false; ++generation.current; window.clearTimeout(batchTimer); window.clearTimeout(progressTimer); disposers.forEach(fn => fn()); };
-  }, [refresh, syncStatus]);
+  }, [refresh, syncStatus, isMasked]);
   const scan = async (sourceId?: number) => {
     setScanError(null);
     try { await ipc.start_index_scan(sourceId); await syncStatus(); refresh(); } catch (e) { setScanError(userMessage(e)); }
@@ -81,8 +101,38 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
   const control = async (action: () => Promise<void>) => {
     try { await action(); await syncStatus(); } catch (e) { setScanError(userMessage(e)); }
   };
-  return { status, scanError, scan, cancel: () => control(ipc.cancel_index_scan),
-    pause: () => control(ipc.pause_index_scan), resume: () => control(ipc.resume_index_scan) };
+  const dismissNotice = async (sourceId: number | null, message: string | null, onDismissed: () => void) => {
+    setDismissError(null);
+    try {
+      await ipc.dismiss_scan_notices(sourceId ?? undefined, message ?? undefined);
+      const request = ++generation.current;
+      const matches = (event: IndexerErrorEvent) => (sourceId === null || sourceId === event.sourceId)
+        && (message === null || message === canonicalNoticeLine(event.message, event.path));
+      const next = await ipc.get_scan_status().catch(error => {
+        if (generation.current === request) setScanError(userMessage(error));
+        return null;
+      });
+      // Matching entries still in the post-write snapshot arrived after the delete.
+      const baseline = next ? Math.min(next.lastNoticeId ?? 0, ...next.recentErrors
+        .filter(matches).map(event => (event.noticeId ?? Infinity) - 1))
+        : Math.max(status?.lastNoticeId ?? 0, ...liveErrors.map(event => event.noticeId ?? 0));
+      const key = JSON.stringify([sourceId, message]);
+      if (sourceId === null && message === null) {
+        for (const [selector, id] of masks.current) if (id <= baseline) masks.current.delete(selector);
+      }
+      masks.current.set(key, Math.max(masks.current.get(key) ?? 0, baseline));
+      const keep = (event: IndexerErrorEvent) => !isMasked(event) && !(event.noticeId == null && matches(event));
+      setLiveErrors(prev => prev.filter(keep));
+      setStatus(prev => {
+        const snapshot = next && generation.current === request ? next : prev;
+        return snapshot && { ...snapshot, recentErrors: snapshot.recentErrors.filter(keep) };
+      });
+      onDismissed();
+    } catch (e) { setDismissError(userMessage(e)); }
+  };
+  return { status, scanError, liveErrors, dismissError, scan, cancel: () => control(ipc.cancel_index_scan),
+    pause: () => control(ipc.pause_index_scan), resume: () => control(ipc.resume_index_scan),
+    dismissNotice, clearScanError: () => setScanError(null) };
 }
 
 export function App() {
@@ -156,7 +206,7 @@ export function App() {
   const clearFacets = () => setFacets({});
   const [navOpen, setNavOpen] = useState(false);
   const [busy, setBusy] = useState<number | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ message: string; retry: () => void } | null>(null);
   const heading = useRef<HTMLHeadingElement>(null);
   const opener = useRef<HTMLElement | null>(null);
   const sources = useCatalogRead(ipc.list_sources, revision);
@@ -218,12 +268,67 @@ export function App() {
   const load = useCallback(() => ipc.search_catalog(query), [query]);
   const catalog = useCatalogRead(load, revision);
   const page = catalog.value;
+  const [hiddenFailures, setHiddenFailures] = useState<ReadonlySet<ReadFailure>>(new Set());
+  const [hiddenRows, setHiddenRows] = useState<ReadonlySet<string>>(new Set());
+  const readers = [settings, account, sources, tree, taxonomy, catalog];
+  const visibleFailure = (failure?: ReadFailure) => failure && !hiddenFailures.has(failure) ? failure : undefined;
+  const failedRead = visibleFailure(sources.failure) ? sources : visibleFailure(tree.failure) ? tree : undefined;
+  const hideFailures = (...failures: (ReadFailure | undefined)[]) => setHiddenFailures(prev => new Set(
+    readers.flatMap(({ failure }) => failure && (prev.has(failure) || failures.includes(failure)) ? [failure] : []),
+  ));
+  const noticeSources = useMemo(() => (sources.value ?? []).map(source => ({
+    ...source,
+    lastError: source.lastError?.split('\n').filter(row => !hiddenRows.has(JSON.stringify([source.id, row]))).join('\n') || null,
+  })), [sources.value, hiddenRows]);
+  const dismissScanNotices = (sourceId: number | null, message: string | null) => {
+    void indexer.dismissNotice(sourceId, message, () => {
+      const selected = (id: number) => sourceId === null || sourceId === id;
+      // Hide stale rows (including the durable Dropbox marker). New events bypass this filter.
+      setHiddenRows(prev => {
+        const hidden = new Set(prev);
+        const hide = (id: number, row: string) => {
+          if (selected(id) && (message === null || message === row)) hidden.add(JSON.stringify([id, row]));
+        };
+        for (const source of sources.value ?? []) source.lastError?.split('\n').forEach(row => hide(source.id, row));
+        for (const event of [...indexer.liveErrors, ...(indexer.status?.recentErrors ?? [])]) {
+          hide(event.sourceId, canonicalNoticeLine(event.message, event.path));
+        }
+        return hidden;
+      });
+      sources.updateValue(current => current.map(source => {
+        if (!selected(source.id) || !source.lastError) return source;
+        const remaining = message === null ? null : source.lastError.split('\n').filter(line => line !== message).join('\n') || null;
+        return { ...source, lastError: remaining };
+      }));
+    });
+  };
+  const dismissTarget = ({ extraId, sourceId, message }: DismissTarget) => {
+    switch (extraId) {
+      case 'scan': indexer.clearScanError(); break;
+      case 'cloud-ram': if (cloudRamError) setCloudRamError(undefined); else hideFailures(settings.failure); break;
+      case 'reads': if (actionError) setActionError(null); else hideFailures(failedRead?.failure); break;
+      case 'dropbox': if (dropboxError) setDropboxError(undefined); else hideFailures(account.failure); break;
+      case 'taxonomy': hideFailures(taxonomy.failure); break;
+      case 'catalog': hideFailures(catalog.failure); break;
+      default: dismissScanNotices(sourceId, message);
+    }
+  };
+  const dismissAllTargets = () => {
+    hideFailures(...readers.map(({ failure }) => failure));
+    indexer.clearScanError();
+    setCloudRamError(undefined);
+    setActionError(null);
+    setDropboxError(undefined);
+    dismissScanNotices(null, null);
+  };
+  const retryCloudRam = cloudRamError ? () => void toggleCloudRam(!((cloudRamSaved ?? settings.value?.renderCloudStlInRam) ?? false))
+    : settings.retry;
   const addFolder = async () => {
     setActionError(null);
     try {
       const picked = await ipc.pick_local_folder();
       if (picked !== null) { const id = await ipc.add_local_source(picked); refresh(); await indexer.scan(id); }
-    } catch (e) { setActionError(userMessage(e)); setNavOpen(true); }
+    } catch (e) { setActionError({ message: userMessage(e), retry: () => void addFolder() }); setNavOpen(true); }
   };
   const removeSource = async (id: number) => {
     setBusy(id); setActionError(null);
@@ -232,7 +337,7 @@ export function App() {
       invalidateViewerMeshes(id);
       select(s => s?.item.sourceId === id ? null : s);
       refresh();
-    } catch (e) { setActionError(userMessage(e)); } finally { setBusy(null); }
+    } catch (e) { setActionError({ message: userMessage(e), retry: () => void removeSource(id) }); } finally { setBusy(null); }
   };
   const inspect = (modelId: number | null, itemId: number, item: FileCardDto | ModelCardDto) => {
     opener.current = document.activeElement as HTMLElement;
@@ -247,24 +352,29 @@ export function App() {
       viewMode={viewMode} onView={mode => { setView(mode); select(null); setQuickLook(false); }} searchText={searchText} onSearch={value => { setSearchText(value); select(null); setQuickLook(false); }}
       queryTimeMs={page?.queryTimeMs} hasSources={!!sources.value?.length} navOpen={navOpen} onToggleNav={() => setNavOpen(open => !open)}
       cloudRamEnabled={cloudRamSaved ?? settings.value?.renderCloudStlInRam} cloudRamBusy={cloudRamBusy || !settings.value}
-      cloudRamError={cloudRamError ?? settings.error} onToggleCloudRam={enabled => void toggleCloudRam(enabled)}
-      onRetryCloudRam={settings.error ? settings.retry : undefined} />
+      cloudRamError={cloudRamError} onToggleCloudRam={enabled => void toggleCloudRam(enabled)}
+      onRetryCloudRam={retryCloudRam}
+      sources={noticeSources} liveErrors={indexer.liveErrors} settingsError={visibleFailure(settings.failure)?.message}
+      actionError={actionError?.message ?? failedRead?.error} onRetryReads={actionError?.retry ?? failedRead?.retry}
+      dropboxError={dropboxError ?? visibleFailure(account.failure)?.message}
+      taxonomyError={visibleFailure(taxonomy.failure)?.message} onRetryTaxonomy={taxonomy.retry}
+      catalogError={visibleFailure(catalog.failure)?.message} onRetryCatalog={catalog.retry} dismissError={indexer.dismissError}
+      onDismissNotice={dismissTarget} onDismissAll={dismissAllTargets}
+      onReauthDropbox={() => void updateDropboxAccount(true)} />
     <SourceSidebar sources={sources.value ?? []} tree={tree.value ?? []} activeFolderId={activeFolderId} activeSourceId={activeSourceId} activePath={trail}
-      filter={activeSourceFilter} onFilter={changeFilter} onNavigate={navigate} actionError={actionError || sources.error || tree.error || null}
+      filter={activeSourceFilter} onFilter={changeFilter} onNavigate={navigate}
       busySourceId={busy ?? (indexer.status?.activeSourceId ?? null)} onAddFolder={addFolder} onRemoveSource={removeSource} onScanSource={indexer.scan}
       taxonomyTags={taxonomy.value} facetCounts={page?.facetCounts} activeFacets={activeFacets} onToggleFacet={toggleFacet} onClearFacets={clearFacets}
-      taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry}
-      dropboxStatus={account.value} dropboxBusy={dropboxBusy} dropboxError={dropboxError ?? account.error}
+      dropboxStatus={account.value} dropboxBusy={dropboxBusy}
       onConnectDropbox={() => void updateDropboxAccount(true)} onDisconnectDropbox={() => void updateDropboxAccount(false)}
       onAddDropboxFolder={() => setDropboxPicker(true)}
-      loading={!sources.value && !sources.error} onRetry={sources.error || tree.error ? () => refresh() : undefined} />
+      loading={!sources.value && !sources.error} loadFailed={!!sources.failure} />
     <main className="catalog-main">
       <div className="catalog-heading">
         <nav className="breadcrumbs" aria-label="Percorso del catalogo"><button onClick={() => changeFilter(activeSourceFilter)}>Catalogo</button>{trail.slice(0, -1).map(n => <span key={n.id}><Icon name="arrow" /><button onClick={() => navigate(n.sourceId, n.id)}>{n.name}</button></span>)}</nav>
         <h1 ref={heading} tabIndex={-1}>{scope}</h1>
         <p role="status">{page ? `${modelCountLabel(page.totalModels)} · ${formatNumber(page.totalFiles)} file${hasActiveFacets ? ' con i filtri attivi' : text ? ' nella ricerca' : ''}` : catalog.error ? 'Conteggi non disponibili' : 'Lettura del catalogo…'}</p>
       </div>
-      {catalog.error && <div className="notice" role="alert">{catalog.error} <button onClick={catalog.retry}>Riprova</button></div>}
       {hasContent ? <CatalogGrid query={query} firstPage={page} revision={revision} selectedItemId={selection?.itemId ?? null} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect} />
         : page && !catalog.error ? <EmptyCatalog title={isFiltered ? 'Nessun risultato' : firstRun ? 'Il catalogo è vuoto' : 'Nessun elemento indicizzato'}>
           <p>{hasActiveFacets ? 'Prova a rimuovere un filtro per ampliare i risultati.' : text ? 'Prova un altro titolo, percorso o formato.' : firstRun ? 'Aggiungi la prima cartella dei modelli. I file originali restano sul disco, in sola lettura.' : 'Avvia una scansione o scegli un’altra cartella.'}</p>

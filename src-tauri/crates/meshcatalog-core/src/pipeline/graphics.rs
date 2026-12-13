@@ -8,12 +8,13 @@ use std::{
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    dropbox::RemoteContent, run, FinishOutcome, IndexerProgressEvent, Inventory, Pass1Stats,
-    PipelineSink, BATCH_SIZE,
+    archive_notice_path,
+    dropbox::{persist_auth_notice, RemoteContent},
+    run, IndexerProgressEvent, Inventory, Notices, Pass1Stats, PipelineSink, BATCH_SIZE,
 };
 use crate::{
     archive::remote_zip::RemoteZip,
-    contracts::{IndexerBatchUpdatedEvent, IndexerErrorEvent, IndexerPass, SourceStatus},
+    contracts::{IndexerBatchUpdatedEvent, IndexerErrorEvent, IndexerPass},
     db::{
         assets::CatalogAsset,
         writer::{
@@ -180,27 +181,12 @@ pub fn run_graphics_scan(
         true,
         |inventory, root, grouped| {
             let coverage = grouped.coverage;
-            let mut outcome = inventory.finish(root, inspector, control, grouped)?;
+            let outcome = inventory.finish(root, inspector, control, grouped)?;
             if !outcome.unavailable && control.wait() {
-                inventory.previews(
-                    root,
-                    graphics.cache,
-                    coverage,
-                    inspector,
-                    control,
-                    &mut outcome,
-                )?;
-                run_geometry(
-                    inventory,
-                    root,
-                    coverage,
-                    inspector,
-                    control,
-                    &graphics,
-                    &mut outcome,
-                )?;
+                inventory.previews(root, graphics.cache, coverage, inspector, control)?;
+                run_geometry(inventory, root, coverage, inspector, control, &graphics)?;
                 if !coverage.incomplete && !cancel.is_cancelled() {
-                    inventory.prune_cache(graphics.cache, &mut outcome)?;
+                    inventory.prune_cache(graphics.cache)?;
                 }
             }
             Ok(outcome)
@@ -230,17 +216,10 @@ pub fn run_pending_passes(
         stats: Pass1Stats::default(),
         current_item: String::new(),
         graphics_scan: true,
+        notices: Notices::default(),
     };
     let coverage = WalkCoverage::default();
-    let mut outcome = FinishOutcome::default();
-    inventory.previews(
-        &root,
-        graphics.cache,
-        &coverage,
-        inspector,
-        control,
-        &mut outcome,
-    )?;
+    inventory.previews(&root, graphics.cache, &coverage, inspector, control)?;
     run_geometry(
         &mut inventory,
         &root,
@@ -248,7 +227,6 @@ pub fn run_pending_passes(
         inspector,
         control,
         &graphics,
-        &mut outcome,
     )?;
     inventory.stats.cancelled = cancel.is_cancelled();
     Ok(inventory.stats)
@@ -261,7 +239,6 @@ fn run_geometry<S: PipelineSink>(
     inspector: &impl EntryMetadataInspector,
     control: FlowControl<'_>,
     graphics: &GraphicsPasses<'_>,
-    outcome: &mut FinishOutcome,
 ) -> Result<(), IpcError> {
     let assets: Vec<_> = inventory
         .db
@@ -323,7 +300,9 @@ fn run_geometry<S: PipelineSink>(
             geometry_written = true;
             visible |= new_thumb;
             if let Some(issue) = issue {
-                inventory.report_error(root, &asset.local_path, issue, outcome);
+                let path = archive_notice_path(&asset)
+                    .unwrap_or_else(|| root.join(&asset.local_path).to_string_lossy().into_owned());
+                inventory.report_error(path, issue)?;
             }
             changed.extend(asset.model_id);
             unreported += 1;
@@ -398,6 +377,7 @@ pub fn run_dropbox_pass3(
     let models = assets.chunk_by(|a, b| a.model_id == b.model_id);
     let total = models.clone().count() as u64;
     let mut changed = false;
+    let mut notices = Notices::default();
     for (processed, assets) in models.enumerate() {
         if !content.ready() {
             break;
@@ -436,6 +416,8 @@ pub fn run_dropbox_pass3(
             if !content.enabled() {
                 break;
             }
+            let notice_path =
+                archive_notice_path(asset).unwrap_or_else(|| asset.local_path.clone());
             let (result, guard) = match input {
                 Ok((mesh, key)) => {
                     let guard = db.lock_thumbnail_writes()?;
@@ -449,19 +431,17 @@ pub fn run_dropbox_pass3(
                     | IpcError::DropboxNetworkError
                     | IpcError::DropboxRateLimited),
                 )) => {
-                    sink.error(IndexerErrorEvent {
+                    let event = IndexerErrorEvent {
                         source_id,
                         message: err.to_string(),
-                        path: Some(item),
+                        path: Some(notice_path),
                         recoverable: true,
-                    });
+                        notice_id: None,
+                    };
                     if matches!(err, IpcError::DropboxAuthRequired) {
-                        db.mark_source_status(
-                            source_id,
-                            SourceStatus::Unavailable,
-                            Some(&err.to_string()),
-                            false,
-                        )?;
+                        persist_auth_notice(db, event, sink)?;
+                    } else {
+                        notices.report(db, event, sink)?;
                     }
                     break;
                 }
@@ -482,12 +462,17 @@ pub fn run_dropbox_pass3(
             write_geometry(db, asset, result)?;
             drop(guard);
             if let Some(message) = warning {
-                sink.error(IndexerErrorEvent {
-                    source_id,
-                    message,
-                    path: Some(item.clone()),
-                    recoverable: true,
-                });
+                notices.report(
+                    db,
+                    IndexerErrorEvent {
+                        source_id,
+                        message,
+                        path: Some(notice_path),
+                        recoverable: true,
+                        notice_id: None,
+                    },
+                    sink,
+                )?;
             }
         }
         changed = true;

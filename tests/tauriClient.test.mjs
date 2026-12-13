@@ -15,6 +15,7 @@ before(async () => {
         calls.push([command, args]);
         if (command === 'plugin:event|listen') return 42;
         if (command === 'list_sources') return [{ id: 1 }];
+        if (command === 'dismiss_scan_notices') return;
         if (['list_taxonomy_tags', 'override_model_tag', 'get_dropbox_account_status', 'connect_dropbox_oauth',
           'disconnect_dropbox_account', 'browse_dropbox_folders', 'add_dropbox_source', 'get_indexer_settings',
           'set_cloud_ram_render_enabled', 'cancel_viewer_fetch'].includes(command)) return catalogFixture(command, args);
@@ -110,6 +111,19 @@ test('Dropbox errors have actionable Italian messages', async () => {
   })) {
     assert.match(userMessage({ code, message: 'Unexpected Dropbox error' }), message);
   }
+});
+
+test('scan notice dismissal returns void and sends the canonical selector', async () => {
+  assert.equal(await client.dismiss_scan_notices(), undefined);
+  await client.dismiss_scan_notices(1);
+  await client.dismiss_scan_notices(1, 'Pack.zip: header illeggibile');
+  await client.dismiss_scan_notices(undefined, 'Altri avvisi: 2');
+  assert.deepEqual(calls.splice(0), [
+    ['dismiss_scan_notices', {}],
+    ['dismiss_scan_notices', { sourceId: 1 }],
+    ['dismiss_scan_notices', { sourceId: 1, message: 'Pack.zip: header illeggibile' }],
+    ['dismiss_scan_notices', { message: 'Altri avvisi: 2' }],
+  ]);
 });
 
 test('viewer and queue commands use camelCase parameters', async () => {

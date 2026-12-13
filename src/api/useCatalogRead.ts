@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { IpcError } from '../types/catalog';
 
 export function userMessage(error: unknown): string {
@@ -30,16 +30,34 @@ export function userMessage(error: unknown): string {
   return 'Operazione non riuscita. Riprova.';
 }
 
+export interface ReadFailure { message: string }
+
 // A new scope never displays the previous scope. A background refresh keeps the current view in place.
 export function useCatalogRead<T>(load: () => Promise<T>, revision: number) {
-  const [snapshot, setSnapshot] = useState<{ load: typeof load; value?: T; error?: string }>();
+  const [snapshot, setSnapshot] = useState<{ load: typeof load; value?: T; failure?: ReadFailure }>();
   const [attempt, setAttempt] = useState(0);
+  const invalidation = useRef(0);
+  const retry = useCallback(() => {
+    ++invalidation.current;
+    setAttempt(n => n + 1);
+  }, []);
+  // After a successful write keep the patched view while reading back the committed value.
+  const updateValue = useCallback((update: (value: T) => T) => {
+    retry();
+    setSnapshot(previous => previous?.load === load && previous.value !== undefined
+      ? { ...previous, value: update(previous.value) }
+      : previous);
+  }, [load, retry]);
   useEffect(() => {
     let current = true;
-    load().then(value => { if (current) setSnapshot({ load, value }); }, error => {
-      if (current) setSnapshot(previous => ({ load, value: previous?.load === load ? previous.value : undefined, error: userMessage(error) }));
+    const request = invalidation.current;
+    const isCurrent = () => current && request === invalidation.current;
+    load().then(value => { if (isCurrent()) setSnapshot({ load, value }); }, error => {
+      if (isCurrent()) setSnapshot(previous => ({ load, value: previous?.load === load ? previous.value : undefined,
+        failure: { message: userMessage(error) } }));
     });
     return () => { current = false; };
   }, [load, revision, attempt]);
-  return { ...(snapshot?.load === load ? snapshot : {}), retry: () => setAttempt(n => n + 1) };
+  const result = snapshot?.load === load ? snapshot : undefined;
+  return { value: result?.value, failure: result?.failure, error: result?.failure?.message, retry, updateValue };
 }

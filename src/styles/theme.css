@@ -14,6 +14,9 @@
   --accent: #c5dbaf;
   --active: #303b30;
   --warning: #f0c193;
+  --danger: #ef9a9a;
+  --notice-background: #1e242b;
+  --notice-border: #323b45;
   --rail: 216px;
   --inspector: 246px;
   --gutter: 24px;
@@ -72,7 +75,22 @@ progress { width: 64px; height: 5px; }
 .query-time { margin-left: auto; white-space: nowrap; }
 .query-time .number { color: var(--studio-text); margin-left: 4px; }
 .current-item { flex: 0 1 auto; }
-.scan-notice { padding: 6px var(--gutter); font-size: .8125rem; max-height: 5rem; overflow: auto; border-top: 1px solid var(--studio-border); }
+.scan-notice-center { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-top: 1px solid var(--studio-border); background: var(--notice-background); font-size: .8125rem; }
+.scan-notice-center:empty { display: none; }
+.scan-notice-row { display: flex; align-items: center; gap: 8px; padding: 6px var(--gutter); min-width: 0; }
+.scan-notice-center > .scan-notice-row:only-child { grid-column: 1 / -1; }
+.scan-notice-center > .scan-notice-row:not(:has(~ .scan-notice-drawer)) :is(.break-path, .notice-text, .notice-source) { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.notice-badge { flex-shrink: 0; padding: 1px 6px; border: 1px solid var(--control-edge); border-radius: 4px; font-size: .6875rem; font-weight: 650; letter-spacing: .02em; }
+.notice-badge[data-tone='warn'] { color: var(--warning); border-color: var(--warning); }
+.notice-badge[data-tone='error'] { color: var(--danger); border-color: var(--danger); }
+.notice-source { overflow-wrap: anywhere; color: var(--muted); font-size: .75rem; }
+.notice-text { min-width: 0; overflow-wrap: anywhere; }
+.scan-notice-row button { padding: 1px 8px; font-size: inherit; flex-shrink: 0; }
+.scan-notice-controls { display: flex; gap: 6px; padding-right: var(--gutter); }
+.scan-notice-controls button { padding: 1px 8px; font-size: .75rem; }
+.scan-notice-drawer { grid-column: 1 / -1; max-height: 12rem; overflow: auto; margin: 0; border-top: 1px solid var(--notice-border); }
+.scan-notice-drawer li + li { border-top: 1px solid var(--notice-border); }
+.scan-notice-center > .notice { grid-column: 1 / -1; margin: 0; padding: 6px var(--gutter); }
 .nav-trigger { display: none; }
 .source-sidebar, .inspector { background: var(--studio-surface); min-width: 0; min-height: 0; }
 .source-sidebar { grid-area: sidebar; border-right: 1px solid var(--studio-border); padding: 20px 14px 14px; display: flex; flex-direction: column; overflow-y: auto; }

@@ -130,9 +130,17 @@ fn search_requires_the_nullable_folder_id() {
 fn status_and_events_use_numeric_passes_and_omit_optional_paths() {
     assert_wire::<ScanStatusDto>(json!({
         "isRunning": true, "isPaused": true, "activeSourceId": 1, "pass": 3, "phaseLabel": "Geometry",
-        "processed": 0, "total": 2, "currentItem": null,
-        "recentErrors": [{ "sourceId": 1, "message": "Unreadable archive", "recoverable": true }]
+        "processed": 0, "total": 2, "currentItem": null, "lastNoticeId": 9,
+        "recentErrors": [{ "sourceId": 1, "message": "Unreadable archive", "recoverable": true, "noticeId": 9 }]
     }));
+    assert_wire::<IndexerErrorEvent>(
+        json!({"sourceId": 1, "message": "Legacy", "recoverable": true}),
+    );
+    let legacy: ScanStatusDto = serde_json::from_value(json!({
+        "isRunning": false, "processed": 0, "total": 0, "recentErrors": []
+    }))
+    .unwrap();
+    assert_eq!(legacy.last_notice_id, 0);
     assert_wire::<IndexerProgressEvent>(json!({
         "sourceId": 1, "pass": 3, "phaseLabel": "Geometry", "processed": 1, "total": 2, "currentItem": "Pack"
     }));

@@ -149,6 +149,7 @@ pub fn run() {
             commands::resume_index_scan,
             commands::cancel_index_scan,
             commands::get_scan_status,
+            commands::dismiss_scan_notices,
             commands::get_folder_tree,
             commands::search_catalog,
             commands::list_taxonomy_tags,

@@ -22,14 +22,12 @@ use meshcatalog_core::{
         run_dropbox_pass1, run_dropbox_pass2, run_dropbox_pass3, run_graphics_scan,
         run_pending_passes, run_pending_taxonomy, GraphicsPasses, Pass1Stats, PauseGate,
         PipelineSink, DROPBOX_GEOMETRY_LABEL, DROPBOX_INVENTORY_LABEL, GRAPHICS_INVENTORY_LABEL,
-        TAXONOMY_LABEL,
+        RECENT_ERROR_LIMIT, TAXONOMY_LABEL,
     },
     scanner::attr_guard::OsMetadataInspector,
     thumbs::renderer::MeshThumbnailRenderer,
 };
 use tokio_util::sync::CancellationToken;
-
-const RECENT_ERROR_LIMIT: usize = 20;
 
 #[derive(Clone)]
 pub(crate) struct ScannerService(Arc<Service>);
@@ -52,6 +50,7 @@ struct Service {
 struct ScanState {
     active: BTreeMap<i64, ActiveSource>,
     recent_errors: VecDeque<IndexerErrorEvent>,
+    last_notice_id: u64,
 }
 
 struct ActiveSource {
@@ -448,6 +447,20 @@ impl ScannerService {
         } else {
             self.0.db.remove_source(source_id)?;
         }
+        // SQLite can reuse the deleted source's ID.
+        self.state().dismiss_notices(Some(source_id), None);
+        Ok(())
+    }
+
+    pub(crate) fn dismiss_scan_notices(
+        &self,
+        source_id: Option<i64>,
+        message: Option<&str>,
+    ) -> Result<(), IpcError> {
+        let _gate = self.source_gate();
+        let mut state = self.state();
+        self.0.db.dismiss_scan_notices(source_id, message)?;
+        state.dismiss_notices(source_id, message);
         Ok(())
     }
 
@@ -474,6 +487,7 @@ impl ScannerService {
                 .filter(|p| !p.current_item.is_empty())
                 .map(|p| p.current_item.clone()),
             recent_errors: state.recent_errors.iter().cloned().collect(),
+            last_notice_id: state.last_notice_id,
         }
     }
 
@@ -498,6 +512,22 @@ impl Drop for OAuthReservation<'_> {
 }
 
 impl ScanState {
+    fn dismiss_notices(&mut self, source_id: Option<i64>, message: Option<&str>) {
+        self.recent_errors.retain(|event| {
+            !source_id.is_none_or(|id| id == event.source_id)
+                || !message.is_none_or(|message| message == event.notice_line())
+        });
+    }
+
+    fn record_error(&mut self, event: &mut IndexerErrorEvent) {
+        self.last_notice_id += 1;
+        event.notice_id = Some(self.last_notice_id);
+        if self.recent_errors.len() == RECENT_ERROR_LIMIT {
+            self.recent_errors.pop_front();
+        }
+        self.recent_errors.push_back(event.clone());
+    }
+
     fn reservation(
         &mut self,
         id: i64,
@@ -643,6 +673,7 @@ impl Job {
                     message: error.to_string(),
                     path: None,
                     recoverable: false,
+                    notice_id: None,
                 }),
             }
             {
@@ -696,16 +727,27 @@ impl<F: FnMut(ScanEvent)> PipelineSink for EventSink<F> {
         (self.emit)(ScanEvent::BatchUpdated(event));
     }
 
-    fn error(&mut self, event: IndexerErrorEvent) {
+    fn error(&mut self, mut event: IndexerErrorEvent) {
+        self.service.state().record_error(&mut event);
         self.completed.errors_count += 1;
-        {
-            let mut state = self.service.state();
-            if state.recent_errors.len() == RECENT_ERROR_LIMIT {
-                state.recent_errors.pop_front();
-            }
-            state.recent_errors.push_back(event.clone());
-        }
         (self.emit)(ScanEvent::Error(event));
+    }
+
+    fn notice(
+        &mut self,
+        mut event: IndexerErrorEvent,
+        persist: &mut dyn FnMut() -> Result<(), IpcError>,
+    ) -> Result<(), IpcError> {
+        {
+            // Same lock order as dismiss: ScanState, then SQLite. Never hold
+            // either during an emit; the consumer can read ScanState again.
+            let mut state = self.service.state();
+            persist()?;
+            state.record_error(&mut event);
+        }
+        self.completed.errors_count += 1;
+        (self.emit)(ScanEvent::Error(event));
+        Ok(())
     }
 }
 
@@ -723,6 +765,62 @@ mod tests {
             None,
             ConfigStore::new(root),
         )
+    }
+
+    #[test]
+    fn dismiss_clears_live_and_persisted_notices_without_hiding_a_new_identical_event() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = Arc::new(Database::open(&root.join("catalog.db")).unwrap());
+        let source = db.add_local_source(&root, None).unwrap();
+        let service = test_service(&db, &root);
+        let mut sink = EventSink {
+            service: service.clone(),
+            emit: |_| (),
+            completed: IndexerCompletedEvent {
+                source_id: Some(source),
+                cancelled: false,
+                duration_ms: 0,
+                models_indexed: 0,
+                files_indexed: 0,
+                errors_count: 0,
+            },
+        };
+        let event: IndexerErrorEvent = serde_json::from_value(serde_json::json!({
+            "sourceId": source, "message": "bad%\nmesh", "path": "box.zip/part.stl", "recoverable": true
+        })).unwrap();
+        let selector = event.notice_line();
+        assert_eq!(selector, "box.zip/part.stl: bad%25%0Amesh");
+        let mut persist = || {
+            db.mark_source_status(
+                source,
+                meshcatalog_core::contracts::SourceStatus::Idle,
+                Some(&selector),
+                false,
+            )
+        };
+        sink.notice(event.clone(), &mut persist).unwrap();
+        let before = service.status();
+        service
+            .dismiss_scan_notices(Some(source), Some(&event.message))
+            .unwrap();
+        assert_eq!(service.status().recent_errors.len(), 1);
+        service
+            .dismiss_scan_notices(Some(source), Some(&selector))
+            .unwrap();
+        let cleared = service.status();
+        assert!(cleared.recent_errors.is_empty());
+        assert_eq!(cleared.last_notice_id, before.last_notice_id);
+        assert_eq!(db.list_sources().unwrap()[0].last_error, None);
+        sink.notice(event, &mut persist).unwrap();
+        let after = service.status();
+        assert!(after.last_notice_id > cleared.last_notice_id);
+        assert_eq!(after.recent_errors[0].notice_id, Some(after.last_notice_id));
+        assert_eq!(after.recent_errors[0].notice_line(), selector);
+        assert_eq!(
+            db.list_sources().unwrap()[0].last_error.as_deref(),
+            Some(selector.as_str())
+        );
     }
 
     #[test]

@@ -174,6 +174,94 @@ fn png(width: u32, height: u32) -> Vec<u8> {
 }
 
 #[test]
+fn pass2_keeps_twenty_distinct_rows_and_reports_each_failed_entry_live() {
+    use meshcatalog_core::pipeline::RECENT_ERROR_LIMIT;
+    let app = tempfile::tempdir().unwrap();
+    let root = app.path().canonicalize().unwrap();
+    let db = Database::open(&root.join("catalog.db")).unwrap();
+    let cache = initialize_cache(&root).unwrap();
+    let client = Arc::new(MockDropboxClient::default());
+    let connector = DropboxConnector::new(client.clone(), Arc::new(InMemorySecretStore::default()));
+    connector
+        .save_authorization(
+            &db,
+            &DropboxSession {
+                account_id: "account".into(),
+                account_email: "account@example.test".into(),
+                access_token: "access".into(),
+                refresh_token: "refresh".into(),
+                expires_at_unix: u64::MAX,
+            },
+        )
+        .unwrap();
+    let source = connector.add_source(&db, "/Remote", None).unwrap();
+    let paths = ["/Remote/A-broken.zip", "/Remote/B-parts.zip"];
+    let names: Vec<_> = (0..RECENT_ERROR_LIMIT + 2)
+        .map(|i| format!("covers/img{i:02}.png"))
+        .collect();
+    let entries: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), &b"abc"[..], CompressionMethod::Stored))
+        .collect();
+    let mut broken = archive(&entries);
+    // Damage stored payloads, leaving the central directory and local headers intact.
+    let offsets: Vec<_> = broken
+        .windows(3)
+        .enumerate()
+        .filter_map(|(i, bytes)| (bytes == b"abc").then_some(i))
+        .collect();
+    assert_eq!(offsets.len(), names.len());
+    for i in offsets {
+        broken[i] = b'x';
+    }
+    let invalid_header = vec![0; 32];
+    let size = broken.len() as u64;
+    client.ranges.lock().unwrap().extend([
+        (
+            paths[0].into(),
+            Box::new(InMemoryRangeReader::new(invalid_header, 0)) as Box<dyn RemoteRangeReader>,
+        ),
+        (
+            paths[1].into(),
+            Box::new(InMemoryRangeReader::new(broken, 0)),
+        ),
+    ]);
+    client.pages.lock().unwrap().push_back(Ok(DropboxListPage {
+        entries: vec![
+            file(paths[0], 32, &"a".repeat(64)),
+            file(paths[1], size, &"b".repeat(64)),
+        ],
+        cursor: "cursor".into(),
+        has_more: false,
+    }));
+    let cancel = CancellationToken::new();
+    let pause = PauseGate::default();
+    let mut sink = Sink::default();
+    run_dropbox_pass1(&db, source, &connector, &cancel, &pause, &mut sink).unwrap();
+    run_dropbox_pass2(&db, source, &connector, &cache, &cancel, &pause, &mut sink).unwrap();
+    assert_eq!(sink.errors.len(), names.len() + 1);
+    assert!(sink
+        .errors
+        .iter()
+        .any(|e| e.path.as_deref() == Some("A-broken.zip")));
+    for name in names {
+        assert!(sink
+            .errors
+            .iter()
+            .any(|e| e.path.as_deref() == Some(&format!("B-parts.zip/{name}"))));
+    }
+    let persisted = db.list_sources().unwrap().remove(0).last_error.unwrap();
+    let mut expected: Vec<_> = sink
+        .errors
+        .iter()
+        .take(RECENT_ERROR_LIMIT)
+        .map(IndexerErrorEvent::notice_line)
+        .collect();
+    expected.push("Altri avvisi: 3".into());
+    assert_eq!(persisted.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn pass3_shares_pass2_range_budget_after_database_reopen() {
     let app = tempfile::tempdir().unwrap();
     let root = app.path().canonicalize().unwrap();
@@ -428,6 +516,13 @@ fn pass2_indexes_and_caches_remote_assets_without_downloading_meshes() {
     run_dropbox_pass1(&db, source, &connector, &cancel, &pause, &mut sink).unwrap();
     run_dropbox_pass2(&db, source, &connector, &cache, &cancel, &pause, &mut sink).unwrap();
     assert_eq!(sink.errors.len(), 6);
+    let persisted = db.list_sources().unwrap().remove(0).last_error.unwrap();
+    let expected: Vec<_> = sink
+        .errors
+        .iter()
+        .map(|event| format!("{}: {}", event.path.as_deref().unwrap(), event.message))
+        .collect();
+    assert_eq!(persisted.lines().collect::<Vec<_>>(), expected);
     assert!(sink
         .errors
         .iter()
@@ -602,6 +697,7 @@ fn archive_recovery_keeps_members_and_persistent_range_charges() {
         ("zip", || IpcError::InternalError, 1, "cancel"),
         ("zip", || IpcError::InternalError, 1, "crash"),
         ("3mf", || IpcError::DropboxRateLimited, 1, "rate_limit"),
+        ("zip", || IpcError::DropboxAuthRequired, 0, "auth"),
     ] {
         let app = tempfile::tempdir().unwrap();
         let root = app.path().canonicalize().unwrap();
@@ -669,6 +765,20 @@ fn archive_recovery_keeps_members_and_persistent_range_charges() {
             run();
         }
         assert_eq!(reader.request_count(), after + 1);
+        if interruption == "auth" {
+            let notice = sink.errors.last().unwrap();
+            // Same marker consumed by the frontend, without the triggering archive path.
+            let marker = "Riautorizza Dropbox per accedere ai file remoti.";
+            assert_eq!(notice.path, None);
+            assert_eq!(notice.notice_line(), marker);
+            db.dismiss_scan_notices(Some(source), Some(marker)).unwrap();
+            assert_eq!(
+                db.list_sources().unwrap()[0].last_error.as_deref(),
+                Some(marker)
+            );
+            assert!(connector.status(&db).unwrap().needs_reauth);
+            continue;
+        }
         let state = |db: &Database| {
             db.with_reader(|c| {
                 Ok(c.query_row(

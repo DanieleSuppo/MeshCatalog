@@ -125,6 +125,57 @@ fn phase_three_skips_large_missing_adapter_and_nonresident_assets_without_retry(
 }
 
 #[test]
+fn local_pass3_keeps_archive_member_paths_and_caps_persisted_notices() {
+    use meshcatalog_core::pipeline::RECENT_ERROR_LIMIT;
+    use std::io::{Cursor, Write};
+    use zip::{write::SimpleFileOptions, ZipWriter};
+
+    let fixture = Fixture::new();
+    let cache = initialize_cache(&fixture.root.with_file_name("app")).unwrap();
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..RECENT_ERROR_LIMIT + 2 {
+        zip.start_file(format!("parts/{i:02}.stl"), SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"broken").unwrap();
+    }
+    fixture.file("Box.zip", &zip.finish().unwrap().into_inner());
+    let mut events = Events::default();
+    run_graphics_scan(
+        &fixture.db,
+        fixture.source,
+        &OsMetadataInspector,
+        &CancellationToken::new(),
+        &mut events,
+        GraphicsPasses {
+            cache: &cache,
+            renderer: &MockThumbnailRenderer,
+            gate: &PauseGate::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(events.errors.len(), RECENT_ERROR_LIMIT + 2);
+    assert!(events
+        .errors
+        .iter()
+        .all(|e| e.path.as_deref().unwrap().starts_with("Box.zip/parts/")));
+    let persisted = fixture
+        .db
+        .list_sources()
+        .unwrap()
+        .remove(0)
+        .last_error
+        .unwrap();
+    let mut expected: Vec<_> = events
+        .errors
+        .iter()
+        .take(RECENT_ERROR_LIMIT)
+        .map(|event| event.notice_line())
+        .collect();
+    expected.push("Altri avvisi: 2".into());
+    assert_eq!(persisted.lines().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 #[ignore = "requires a working native wgpu adapter"]
 fn headless_renderer_returns_four_rgba_views() {
     use meshcatalog_core::{

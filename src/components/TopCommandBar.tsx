@@ -1,5 +1,14 @@
-import type { ScanStatusDto, ViewMode } from '../types/catalog';
+import { useMemo } from 'react';
+import type { IndexerErrorEvent, ScanStatusDto, SourceDto, ViewMode } from '../types/catalog';
 import { formatNumber, Icon } from './CatalogLabels';
+import {
+  REAUTH_MARKER,
+  ScanNoticeCenter,
+  collectScanNotices,
+  type DismissTarget,
+  type ExtraNotice,
+  type ScanNotice,
+} from './ScanNoticeCenter';
 
 export interface TopCommandBarProps {
   status: ScanStatusDto | null;
@@ -21,14 +30,64 @@ export interface TopCommandBarProps {
   cloudRamError?: string;
   onToggleCloudRam?: (enabled: boolean) => void;
   onRetryCloudRam?: () => void;
+  sources?: SourceDto[];
+  liveErrors?: IndexerErrorEvent[];
+  settingsError?: string | null;
+  actionError?: string | null;
+  onRetryReads?: () => void;
+  dropboxError?: string | null;
+  taxonomyError?: string | null;
+  onRetryTaxonomy?: () => void;
+  catalogError?: string | null;
+  onRetryCatalog?: () => void;
+  dismissError?: string | null;
+  onDismissNotice?: (target: DismissTarget) => void;
+  onDismissAll?: () => void;
+  onReauthDropbox?: () => void;
 }
 
 export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPauseScan, onResumeScan, viewMode, onView, searchText, onSearch,
-  queryTimeMs, hasSources, navOpen, onToggleNav, cloudRamEnabled = false, cloudRamBusy, cloudRamError, onToggleCloudRam, onRetryCloudRam }: TopCommandBarProps) {
+  queryTimeMs, hasSources, navOpen, onToggleNav, cloudRamEnabled = false, cloudRamBusy, cloudRamError, onToggleCloudRam, onRetryCloudRam,
+  sources = [], liveErrors = [], settingsError, actionError, onRetryReads, dropboxError, taxonomyError, onRetryTaxonomy,
+  catalogError, onRetryCatalog, dismissError, onDismissNotice, onDismissAll, onReauthDropbox }: TopCommandBarProps) {
   const running = status?.isRunning;
   const paused = running && status.isPaused;
-  const lastIssue = status?.recentErrors.at(-1);
   const phase = status?.phaseLabel || 'Inventario';
+  const notices = useMemo<ScanNotice[]>(() => {
+    const scan = collectScanNotices({ live: liveErrors, recent: status?.recentErrors ?? [], sources }).map(notice =>
+      notice.canonical === REAUTH_MARKER && onReauthDropbox
+        ? { ...notice, onAction: onReauthDropbox }
+        : notice);
+    const extras: ExtraNotice[] = [];
+    if (scanError) extras.push({ id: 'scan', tone: 'error', message: scanError, retryLabel: 'Riprova', onRetry: onScanAll,
+      onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'scan' }) });
+    const cloudError = cloudRamError ?? settingsError ?? null;
+    if (cloudError) extras.push({ id: 'cloud-ram', tone: 'error', message: cloudError, retryLabel: 'Riprova', onRetry: onRetryCloudRam,
+      onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'cloud-ram' }) });
+    if (actionError) extras.push({ id: 'reads', tone: 'error', message: actionError, retryLabel: 'Riprova', onRetry: onRetryReads,
+      onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'reads' }) });
+    if (dropboxError) extras.push({ id: 'dropbox', tone: 'error', message: dropboxError,
+      onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'dropbox' }) });
+    if (taxonomyError) extras.push({ id: 'taxonomy', tone: 'error', message: `Filtri non disponibili: ${taxonomyError}`,
+      retryLabel: 'Riprova', onRetry: onRetryTaxonomy,
+      onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'taxonomy' }) });
+    if (catalogError) extras.push({ id: 'catalog', tone: 'error', message: catalogError, retryLabel: 'Riprova', onRetry: onRetryCatalog,
+      onDismiss: () => onDismissNotice?.({ sourceId: null, message: null, extraId: 'catalog' }) });
+    return [...scan, ...extras.map(extra => ({
+      key: `extra:${extra.id}`,
+      sourceId: null,
+      sourceName: extra.sourceLabel ?? null,
+      path: null,
+      message: extra.message,
+      canonical: null,
+      recoverable: extra.tone === 'warn',
+      retryLabel: extra.retryLabel,
+      onRetry: extra.onRetry,
+      onDismiss: extra.onDismiss,
+    }))];
+  }, [liveErrors, status, sources, scanError, cloudRamError, settingsError, actionError, dropboxError,
+    taxonomyError, catalogError, onScanAll, onRetryCloudRam, onRetryReads, onRetryTaxonomy, onRetryCatalog,
+    onDismissNotice, onReauthDropbox]);
   return <header className="command-area">
     <div className="top-command-bar">
       <div className="brand"><Icon name="catalog" /><span>MeshCatalog</span></div>
@@ -52,7 +111,6 @@ export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPa
         disabled={cloudRamBusy} onClick={() => onToggleCloudRam(!cloudRamEnabled)}>Genera render 3D in RAM per modelli Cloud privi di foto</button>}
       <span className="query-time">Query <span className="number">{queryTimeMs == null ? '—' : `${formatNumber(queryTimeMs)} ms`}</span></span>
     </div>
-    {cloudRamError && <div className="scan-notice" role="alert">{cloudRamError}{onRetryCloudRam && <> <button type="button" onClick={onRetryCloudRam}>Riprova</button></>}</div>}
-    {(scanError || lastIssue) && <div className="scan-notice" role="status">{scanError || `${lastIssue!.recoverable ? 'Avviso' : 'Errore'}: ${lastIssue!.message}${lastIssue!.path ? ` · ${lastIssue!.path}` : ''}`}</div>}
+    <ScanNoticeCenter notices={notices} dismissError={dismissError} onDismissNotice={onDismissNotice} onDismissAll={onDismissAll} />
   </header>;
 }

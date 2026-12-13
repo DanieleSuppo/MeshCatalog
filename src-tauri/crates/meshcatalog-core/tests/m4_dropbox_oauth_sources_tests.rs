@@ -237,6 +237,116 @@ fn account_and_sources_share_one_session_without_browse_writes() {
 
 #[derive(Default)]
 struct Sink(Vec<IndexerErrorEvent>);
+#[test]
+fn dismiss_scan_notices_matches_exact_rows_and_preserves_auth_after_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().canonicalize().unwrap().join("catalog.db");
+    let db = Database::open(&path).unwrap();
+    let store = Arc::new(InMemorySecretStore::default());
+    let client = Arc::new(MockDropboxClient::default());
+    let connector = DropboxConnector::new(client.clone(), store.clone());
+    connector
+        .save_authorization(
+            &db,
+            &DropboxSession {
+                account_id: "account".into(),
+                account_email: "account@example.test".into(),
+                access_token: "access".into(),
+                refresh_token: "refresh".into(),
+                expires_at_unix: u64::MAX,
+            },
+        )
+        .unwrap();
+    let auth = connector.add_source(&db, "/Auth", None).unwrap();
+    let first = connector.add_source(&db, "/First", None).unwrap();
+    let second = connector.add_source(&db, "/Second", None).unwrap();
+    let marker = IpcError::DropboxAuthRequired.to_string();
+    db.mark_source_status(
+        auth,
+        meshcatalog_core::contracts::SourceStatus::Unavailable,
+        Some(&marker),
+        false,
+    )
+    .unwrap();
+    for id in [first, second] {
+        db.mark_source_status(
+            id,
+            meshcatalog_core::contracts::SourceStatus::Idle,
+            Some("a.zip: same\nb.zip: same\nno path"),
+            false,
+        )
+        .unwrap();
+    }
+    let last = |db: &Database, id| {
+        db.list_sources()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.id == id)
+            .unwrap()
+            .last_error
+    };
+    db.dismiss_scan_notices(Some(first), Some("same")).unwrap();
+    assert_eq!(
+        last(&db, first).as_deref(),
+        Some("a.zip: same\nb.zip: same\nno path")
+    );
+    db.dismiss_scan_notices(Some(first), Some("a.zip: same"))
+        .unwrap();
+    assert_eq!(last(&db, first).as_deref(), Some("b.zip: same\nno path"));
+    assert_eq!(
+        last(&db, second).as_deref(),
+        Some("a.zip: same\nb.zip: same\nno path")
+    );
+    db.dismiss_scan_notices(None, Some("no path")).unwrap();
+    assert_eq!(last(&db, first).as_deref(), Some("b.zip: same"));
+    assert_eq!(
+        last(&db, second).as_deref(),
+        Some("a.zip: same\nb.zip: same")
+    );
+    db.dismiss_scan_notices(Some(first), None).unwrap();
+    assert_eq!(last(&db, first), None);
+    db.dismiss_scan_notices(Some(auth), Some(&marker)).unwrap();
+    assert_eq!(last(&db, auth).as_deref(), Some(marker.as_str()));
+    db.dismiss_scan_notices(None, None).unwrap();
+    assert_eq!(last(&db, second), None);
+
+    // Cancel after the scan has entered Pass 1, before the next page can commit.
+    let cancel = CancellationToken::new();
+    struct CancelAtStart<'a>(&'a CancellationToken);
+    impl PipelineSink for CancelAtStart<'_> {
+        fn progress(&mut self, _: IndexerProgressEvent) {
+            self.0.cancel();
+        }
+        fn batch_updated(&mut self, _: IndexerBatchUpdatedEvent) {
+            unreachable!();
+        }
+        fn error(&mut self, _: IndexerErrorEvent) {
+            unreachable!();
+        }
+    }
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(page(vec![], "cursor", false));
+    let result = run_dropbox_pass1(
+        &db,
+        auth,
+        &connector,
+        &cancel,
+        &PauseGate::default(),
+        &mut CancelAtStart(&cancel),
+    )
+    .unwrap();
+    assert!(result.cancelled);
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    let status = DropboxConnector::new(client, store).status(&db).unwrap();
+    assert!(status.needs_reauth);
+    assert!(!status.connected);
+    assert_eq!(last(&db, auth), Some(marker));
+}
+
 impl PipelineSink for Sink {
     fn progress(&mut self, e: IndexerProgressEvent) {
         assert_eq!(e.phase_label, DROPBOX_INVENTORY_LABEL);
@@ -246,6 +356,56 @@ impl PipelineSink for Sink {
         assert!(e.recoverable);
         self.0.push(e);
     }
+}
+
+#[test]
+fn pass1_failures_append_to_existing_notices() {
+    let (_app, db, client, connector) = fixture();
+    let source = connector.add_source(&db, "/Collection", None).unwrap();
+    db.mark_source_status(
+        source,
+        SourceStatus::Idle,
+        Some("Pack.zip: bad header"),
+        false,
+    )
+    .unwrap();
+    let mut sink = Sink::default();
+    let mut run = || {
+        run_dropbox_pass1(
+            &db,
+            source,
+            &connector,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut sink,
+        )
+    };
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(page(vec![], "", false));
+    assert_eq!(run().unwrap().errors_count, 1);
+    let network = IpcError::DropboxNetworkError.to_string();
+    let last = || db.list_sources().unwrap().remove(0);
+    assert_eq!(last().status, SourceStatus::Error);
+    assert_eq!(
+        last().last_error,
+        Some(format!("Pack.zip: bad header\n{network}"))
+    );
+    client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Err(IpcError::InternalError.into()));
+    assert!(matches!(run(), Err(IpcError::InternalError)));
+    assert_eq!(
+        last().last_error,
+        Some(format!(
+            "Pack.zip: bad header\n{network}\n{}",
+            IpcError::InternalError
+        ))
+    );
 }
 
 #[test]

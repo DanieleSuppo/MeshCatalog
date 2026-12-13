@@ -175,6 +175,16 @@ pub(crate) fn get_scan_status(state: State<'_, AppState>) -> ScanStatusDto {
 }
 
 #[tauri::command]
+pub(crate) async fn dismiss_scan_notices(
+    state: State<'_, AppState>,
+    source_id: Option<i64>,
+    message: Option<String>,
+) -> Result<(), IpcError> {
+    let scans = state.scans.clone();
+    blocking(move || scans.dismiss_scan_notices(source_id, message.as_deref())).await
+}
+
+#[tauri::command]
 pub(crate) async fn get_folder_tree(
     state: State<'_, AppState>,
     source_filter: SourceFilter,

@@ -25,7 +25,7 @@ const file = (id, relPath, modelId) => ({ id, sourceId: 1, folderId: 12, modelId
   mtimeUnix: 0, sizeBytes: 1024, thumbnail: null, geometry: null, storageState: modelId === null ? 'cloud_placeholder' : 'local_resident',
 });
 export const idle = { isRunning: false, isPaused: false, pass: null, currentItem: null, activeSourceId: null,
-  phaseLabel: null, processed: 0, total: 0, recentErrors: [] };
+  phaseLabel: null, processed: 0, total: 0, recentErrors: [], lastNoticeId: 0 };
 export function catalogFixture(command, args) {
   switch (command) {
     case 'list_sources': return [source];
@@ -54,6 +54,7 @@ export function catalogFixture(command, args) {
         queryTimeMs: 7.4, facetCounts: {} };
     }
     case 'pause_index_scan': case 'resume_index_scan': case 'cancel_index_scan': case 'start_index_scan': return;
+    case 'dismiss_scan_notices': return;
     default: throw new Error(`Unexpected IPC command: ${command}`);
   }
 }

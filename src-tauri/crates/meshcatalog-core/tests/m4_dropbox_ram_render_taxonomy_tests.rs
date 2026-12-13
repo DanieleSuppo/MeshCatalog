@@ -28,10 +28,10 @@ use tokio_util::sync::CancellationToken;
 use zip::{write::SimpleFileOptions, ZipWriter};
 
 #[derive(Default)]
-struct Sink(Vec<String>);
+struct Sink(Vec<IndexerErrorEvent>);
 impl PipelineSink for Sink {
     fn error(&mut self, err: IndexerErrorEvent) {
-        self.0.push(err.message);
+        self.0.push(err);
     }
     fn progress(&mut self, _: IndexerProgressEvent) {}
     fn batch_updated(&mut self, _: IndexerBatchUpdatedEvent) {}
@@ -291,6 +291,56 @@ fn opt_in_renders_one_uncovered_mesh_per_model_and_persists_only_sprites() {
         let path = e.unwrap().path();
         assert_ne!(path.extension().and_then(|ext| ext.to_str()), Some("stl"));
     }
+}
+
+#[test]
+fn pass3_persists_distinct_archive_member_notices_alongside_pass2_notices() {
+    let f = Fixture::new();
+    let pieces: &[(&str, &[u8])] = &[("parts/body.stl", b"broken")];
+    let one = f.zip("/Remote/One.zip", pieces, "one");
+    let two = f.zip("/Remote/Two.zip", pieces, "two");
+    let broken = file("/Remote/Broken.zip", 30, Some("broken"));
+    f.client
+        .missing_links
+        .lock()
+        .unwrap()
+        .insert("/Remote/Broken.zip".into());
+    f.inventory(f.source, vec![one, two, broken]);
+    let mut sink = Sink::default();
+    run_dropbox_pass2(
+        &f.db,
+        f.source,
+        &f.connector,
+        &f.cache,
+        &CancellationToken::new(),
+        &PauseGate::default(),
+        &mut sink,
+    )
+    .unwrap();
+    let _ = f.zip("/Remote/One.zip", pieces, "one");
+    let _ = f.zip("/Remote/Two.zip", pieces, "two");
+    render_cloud(&f, &AtomicBool::new(true), &mut sink);
+    assert_eq!(sink.0.len(), 3);
+    assert_eq!(sink.0[1].message, sink.0[2].message);
+    let persisted = f.db.list_sources().unwrap().remove(0).last_error.unwrap();
+    assert_eq!(
+        sink.0
+            .iter()
+            .filter_map(|event| event.path.as_deref())
+            .collect::<Vec<_>>(),
+        [
+            "Broken.zip",
+            "One.zip/parts/body.stl",
+            "Two.zip/parts/body.stl"
+        ]
+    );
+    assert_eq!(
+        persisted.lines().collect::<Vec<_>>(),
+        sink.0
+            .iter()
+            .map(IndexerErrorEvent::notice_line)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]

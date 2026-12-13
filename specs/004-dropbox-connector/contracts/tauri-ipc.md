@@ -79,6 +79,16 @@ export interface ModelDetailDto {
 | `set_cloud_ram_render_enabled` | `{ enabled: boolean }` | `Promise<IndexerSettingsDto>` | Persiste `renderCloudStlInRam` in `config.json` e aggiorna l'`AtomicBool` attivo. Se `enabled === false`, impedisce l'avvio di nuovi download Passata 3 su Dropbox; se `enabled === true` su sorgenti Dropbox già indicizzate, accoda automaticamente in background Passata 3 per i soli modelli cloud scoperti (`hero_thumb_id IS NULL`). Gli archivi soggetti a SC-002 conservano il residuo Range delle passate precedenti; un residuo insufficiente genera un avviso recuperabile, senza fallback al viewer. |
 | `cancel_viewer_fetch` | `{ fileId: number }` | `Promise<void>` | Segnala il `CancellationToken` di un trasferimento on-demand `load_mesh_bytes_for_viewer` / `load_image_for_viewer` ancora in corso per `fileId` alla chiusura/cambio di Inspector o QuickLook (`FR-013`). |
 
+| `dismiss_scan_notices` | `{ sourceId?: number \| null, message?: string \| null }` | `Promise<void>` | Rimuove gli avvisi corrispondenti da `get_scan_status().recentErrors` e da `sources.last_error`. Filtri combinati in AND. |
+
+**Selettore canonico `message`:** confronto esatto, sensibile alle maiuscole, con una riga di `SourceDto.lastError` (`\n` separa le righe). Per un `indexer://error`, costruire `path + ": " + message` se `path` è presente e non vuoto, altrimenti usare `message`. Nel risultato sostituire, nell'ordine, `%` con `%25`, CR con `%0D` e LF con `%0A`. Una riga già letta da `lastError` va passata invariata, incluso `Altri avvisi: N`.
+
+- `{ sourceId, message }`: solo gli avvisi corrispondenti della sorgente.
+- `{ sourceId }`: tutti gli avvisi della sorgente.
+- `{ message }`: gli avvisi corrispondenti di tutte le sorgenti.
+- `{}` (o entrambi `null`): tutti gli avvisi. Se non rimangono righe, `lastError` diventa `null`.
+- Il marker di riautorizzazione persistito per una sorgente Dropbox `unavailable` non viene rimosso, neanche da `{}`. `needsReauth` resta vero dopo il riavvio. Il centro avvisi nasconde il marker per la sessione dopo la chiusura; solo un nuovo evento di riautorizzazione riapre l’avviso. L’azione resta disponibile nella barra laterale.
+
 ### 2.2 Comandi Esistenti Estesi in M4
 
 | Comando | Estensione M4 | Comportamento / Invarianti |
@@ -136,8 +146,12 @@ export type IpcErrorCode =
 
 ## 4. Eventi Asincroni Backend $\rightarrow$ Frontend (`listen`)
 
-I canali M1–M3 (`indexer://progress`, `indexer://batch_updated`, `indexer://error`, `indexer://completed`) restano invariati nella firma e vengono usati uniformemente anche dalle sorgenti `dropbox`:
+I canali M1–M3 (`indexer://progress`, `indexer://batch_updated`, `indexer://error`, `indexer://completed`) mantengono nomi e campi esistenti e vengono usati uniformemente anche dalle sorgenti `dropbox`:
 - Passata 1 Dropbox: `phaseLabel = "Passata 1/3 — Sincronizzazione Dropbox"` (`pass = 1`).
 - Passata 2 Dropbox: `phaseLabel = "Passata 2/3 — Analisi archivi cloud e copertine"` (`pass = 2`), seguita da `"Passata 2/3 — Classificazione automatica"`.
 - Passata 3 Dropbox (solo con `renderCloudStlInRam === true`): `phaseLabel = "Passata 3/3 — Rendering RAM modelli cloud"` (`pass = 3`).
 - Errori non bloccanti (rate limit, rete assente, archivio remoto cifrato/corrotto, sessione scaduta): emessi su `indexer://error` con `recoverable: true` e associati a `sourceId` senza interrompere le altre sorgenti né cancellare il catalogo.
+- Passata 2 Dropbox: per un errore di lettura dell'header o della directory, `path` identifica solo l'archivio. Per un errore di estrazione, `path` include la voce, ad es. `Pack.zip/cover.png`. Passata 3, locale o Dropbox: le voci d'archivio usano lo stesso formato, ad es. `Pack.zip/parts/body.stl`. Il backend conserva fino a 20 righe distinte per sorgente, più un eventuale `Altri avvisi: N`. Gli eventi live includono anche gli avvisi oltre il limite; `recentErrors` contiene al massimo gli ultimi 20 eventi.
+- Il backend desktop assegna `noticeId: number` crescente per processo a ogni `indexer://error` e lo mantiene in `recentErrors`. `get_scan_status` include `lastNoticeId: number` (0 prima del primo evento), anche se `recentErrors` è vuoto. Un nuovo evento identico ha un nuovo ID; `noticeId` non è il selettore di rimozione.
+- La riautorizzazione Dropbox è un avviso di sorgente (`path: null`), anche se rilevata durante la lettura di un file.
+- Dopo `dismiss_scan_notices`, scartare i risultati dei refresh avviati prima della conferma e rileggere `list_sources` e `get_scan_status`. Usare `lastNoticeId` dello stato riletto per ignorare consegne tardive corrispondenti al selettore, senza oscurare nuove occorrenze già presenti in `recentErrors`. Conservare gli eventi più recenti. Rimuovere anche gli eventi senza ID già ricevuti che corrispondono al selettore.

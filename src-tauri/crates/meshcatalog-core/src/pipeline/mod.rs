@@ -40,6 +40,7 @@ use crate::{
 };
 
 const BATCH_SIZE: usize = 500;
+pub const RECENT_ERROR_LIMIT: usize = 20;
 pub const INVENTORY_LABEL: &str = "Passata 1/2 — Inventario cartelle";
 pub const GRAPHICS_INVENTORY_LABEL: &str = "Passata 1/3 — Inventario cartelle";
 const METADATA_LABEL: &str = "Passata 2/2 — Analisi ZIP e impronte";
@@ -49,6 +50,17 @@ pub trait PipelineSink {
     fn progress(&mut self, event: IndexerProgressEvent);
     fn batch_updated(&mut self, event: IndexerBatchUpdatedEvent);
     fn error(&mut self, event: IndexerErrorEvent);
+
+    /// Persist before notifying listeners. Stateful sinks can serialize both updates with dismiss.
+    fn notice(
+        &mut self,
+        event: IndexerErrorEvent,
+        persist: &mut dyn FnMut() -> Result<(), IpcError>,
+    ) -> Result<(), IpcError> {
+        persist()?;
+        self.error(event);
+        Ok(())
+    }
 }
 
 #[derive(Debug, Default)]
@@ -114,7 +126,7 @@ pub fn run_scan_with_previews(
         false,
         |inventory, root, grouped| {
             let coverage = grouped.coverage;
-            let mut outcome =
+            let outcome =
                 inventory.finish(root, inspector, FlowControl::unpaused(cancel), grouped)?;
             if !outcome.unavailable && !cancel.is_cancelled() {
                 inventory.previews(
@@ -123,10 +135,9 @@ pub fn run_scan_with_previews(
                     coverage,
                     inspector,
                     FlowControl::unpaused(cancel),
-                    &mut outcome,
                 )?;
                 if !coverage.incomplete && !cancel.is_cancelled() {
-                    inventory.prune_cache(cache, &mut outcome)?;
+                    inventory.prune_cache(cache)?;
                 }
             }
             Ok(outcome)
@@ -156,7 +167,7 @@ fn run<S: PipelineSink>(
         });
     }
     let history = scan_history(db, source_id)?;
-    db.mark_source_status(source_id, SourceStatus::Scanning, None, false)?;
+    db.finish_source_scan(source_id, SourceStatus::Scanning, false)?;
     let mut inventory = Inventory {
         db,
         source_id,
@@ -166,14 +177,13 @@ fn run<S: PipelineSink>(
         stats: Pass1Stats::default(),
         current_item: String::new(),
         graphics_scan,
+        notices: Notices::default(),
     };
     inventory.progress(0);
     let mut unavailable = false;
     let mut coverage = WalkCoverage::default();
     let mut opaque = false;
     let mut walk_failed = false;
-    let mut walk_notices = Notices::default();
-    let mut metadata_notices = Notices::default();
     let result = walk_inventory(&root, inspector, cancel, |entry| {
         if !control.wait() {
             return Ok(());
@@ -191,7 +201,11 @@ fn run<S: PipelineSink>(
                     } => {
                         coverage.exclude(rel_path);
                         coverage.incomplete = true;
-                        opaque = true;
+                        if !opaque {
+                            opaque = true;
+                            inventory.notices.record(db, source_id,
+                                "Scansione parziale: cartelle Online-Only non enumerate; storico conservato.")?;
+                        }
                     }
                     InventoryEntry::UnobservedLink { rel_path } => {
                         coverage.exclude_link(rel_path);
@@ -224,13 +238,13 @@ fn run<S: PipelineSink>(
                     issue.error.to_string()
                 };
                 inventory.stats.errors_count += 1;
-                inventory.sink.error(IndexerErrorEvent {
+                inventory.notices.report(db, IndexerErrorEvent {
                     source_id,
-                    message: message.clone(),
+                    message,
                     path: Some(issue.path.to_string_lossy().into_owned()),
                     recoverable: true,
-                });
-                walk_notices.push(format!("{}: {message}", issue.path.display()));
+                    notice_id: None,
+                }, inventory.sink)?;
             }
         }
         Ok(())
@@ -267,19 +281,23 @@ fn run<S: PipelineSink>(
                     };
                     let outcome = finish(&mut inventory, &root, grouped)?;
                     unavailable = outcome.unavailable;
-                    metadata_notices = outcome.notices;
                 }
             }
         }
         Ok(())
     });
     if let Err(error) = result {
-        let _ = db.mark_source_status(
+        let event = IndexerErrorEvent {
             source_id,
-            SourceStatus::Error,
-            Some(&error.to_string()),
-            false,
-        );
+            message: error.to_string(),
+            path: None,
+            recoverable: false,
+            notice_id: None,
+        };
+        let _ = db.finish_source_scan(source_id, SourceStatus::Error, false);
+        let _ = inventory
+            .notices
+            .record(db, source_id, &event.notice_line());
         return Err(error);
     }
     inventory.stats.cancelled = cancel.is_cancelled();
@@ -291,15 +309,7 @@ fn run<S: PipelineSink>(
         SourceStatus::Idle
     };
     let completed = !inventory.stats.cancelled && !unavailable && !walk_failed;
-    let mut notices = walk_notices.into_messages();
-    if opaque {
-        notices.push(
-            "Scansione parziale: cartelle Online-Only non enumerate; storico conservato.".into(),
-        );
-    }
-    notices.extend(metadata_notices.into_messages());
-    let last_error = (!notices.is_empty()).then(|| notices.join("\n"));
-    db.mark_source_status(source_id, status, last_error.as_deref(), completed)?;
+    db.finish_source_scan(source_id, status, completed)?;
     Ok(inventory.stats)
 }
 
@@ -313,31 +323,130 @@ struct GroupedInventory<'a> {
 #[derive(Default)]
 struct FinishOutcome {
     unavailable: bool,
-    notices: Notices,
 }
 
 #[derive(Default)]
 struct Notices {
-    messages: Vec<String>,
-    omitted: usize,
+    // SQLite keeps at most RECENT_ERROR_LIMIT rows plus the summary. Track omitted
+    // keys here so repeated reports do not inflate the summary during this pass.
+    omitted: BTreeSet<String>,
 }
 
 impl Notices {
-    fn push(&mut self, message: String) {
-        if self.messages.len() < 4 {
-            self.messages.push(message);
-        } else {
-            self.omitted += 1;
+    fn record(&mut self, db: &Database, source_id: i64, line: &str) -> Result<(), IpcError> {
+        let (omitted, reset) =
+            db.append_scan_notice(source_id, line, self.omitted.contains(line))?;
+        if reset {
+            self.omitted.clear();
         }
+        if omitted {
+            self.omitted.insert(line.to_owned());
+        } else {
+            self.omitted.remove(line);
+        }
+        Ok(())
     }
 
-    fn into_messages(mut self) -> Vec<String> {
-        if self.omitted > 0 {
-            self.messages
-                .push(format!("Altri avvisi: {}", self.omitted));
-        }
-        self.messages
+    fn report(
+        &mut self,
+        db: &Database,
+        event: IndexerErrorEvent,
+        sink: &mut impl PipelineSink,
+    ) -> Result<(), IpcError> {
+        let source_id = event.source_id;
+        let line = event.notice_line();
+        sink.notice(event, &mut || self.record(db, source_id, &line))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn local_hard_failure_preserves_existing_notices() {
+    use crate::scanner::attr_guard::OsMetadataInspector;
+
+    struct Sink;
+    impl PipelineSink for Sink {
+        fn progress(&mut self, _: IndexerProgressEvent) {}
+        fn batch_updated(&mut self, _: IndexerBatchUpdatedEvent) {}
+        fn error(&mut self, _: IndexerErrorEvent) {}
+    }
+
+    let user = tempfile::tempdir().unwrap();
+    let app = tempfile::tempdir().unwrap();
+    let db = Database::open(&app.path().join("catalog.db")).unwrap();
+    let id = db.add_local_source(user.path(), None).unwrap();
+    db.mark_source_status(id, SourceStatus::Idle, Some("pack.zip: bad header"), false)
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let result = run(
+        &db,
+        id,
+        &OsMetadataInspector,
+        FlowControl::unpaused(&cancel),
+        &mut Sink,
+        false,
+        |_, _, _| Err(IpcError::InternalError),
+    );
+    assert!(matches!(result, Err(IpcError::InternalError)));
+    let source = &db.list_sources().unwrap()[0];
+    assert_eq!(source.status, SourceStatus::Error);
+    assert_eq!(
+        source.last_error,
+        Some(format!("pack.zip: bad header\n{}", IpcError::InternalError))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn dismissed_overflow_does_not_suppress_new_identical_warnings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = Database::open(&tmp.path().join("catalog.db")).unwrap();
+    let source = db.add_dropbox_source("account", "/Remote", None).unwrap();
+    let mut notices = Notices::default();
+    for i in 0..RECENT_ERROR_LIMIT {
+        notices
+            .record(&db, source, &format!("file{i}: warning"))
+            .unwrap();
+    }
+    let summary = || {
+        db.list_sources()
+            .unwrap()
+            .remove(0)
+            .last_error
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_owned()
+    };
+    for line in ["omitted-a", "omitted-b", "omitted-a"] {
+        notices.record(&db, source, line).unwrap();
+    }
+    assert_eq!(summary(), "Altri avvisi: 2");
+    db.dismiss_scan_notices(Some(source), Some("Altri avvisi: 2"))
+        .unwrap();
+    for line in ["omitted-c", "omitted-a", "omitted-a"] {
+        notices.record(&db, source, line).unwrap();
+    }
+    assert_eq!(summary(), "Altri avvisi: 2");
+    db.dismiss_scan_notices(Some(source), None).unwrap();
+    notices.record(&db, source, "omitted-a").unwrap();
+    db.finish_source_scan(source, SourceStatus::Idle, true)
+        .unwrap();
+    assert_eq!(
+        db.list_sources().unwrap()[0].last_error.as_deref(),
+        Some("omitted-a")
+    );
+}
+
+fn archive_member_path(container: &str, member: &str) -> String {
+    format!("{container}/{member}")
+}
+
+fn archive_notice_path(asset: &crate::db::assets::CatalogAsset) -> Option<String> {
+    asset
+        .is_archive_entry()
+        .then(|| archive_member_path(&asset.local_path, &asset.rel_path))
 }
 
 struct Inventory<'a, S> {
@@ -349,6 +458,7 @@ struct Inventory<'a, S> {
     stats: Pass1Stats,
     current_item: String,
     graphics_scan: bool,
+    notices: Notices,
 }
 
 impl<S: PipelineSink> Inventory<'_, S> {
@@ -435,7 +545,10 @@ impl<S: PipelineSink> Inventory<'_, S> {
                         break;
                     }
                     if let Some(error) = error {
-                        self.report_error(root, result.path, error, &mut outcome);
+                        self.report_error(
+                            root.join(result.path).to_string_lossy().into_owned(),
+                            error,
+                        )?;
                     }
                     processed += 1;
                     self.metadata_progress(processed, total, result.path);
@@ -457,11 +570,9 @@ impl<S: PipelineSink> Inventory<'_, S> {
                 check_source_directory(root, inspector).and_then(|()| fs::read_dir(root))
             {
                 self.report_error(
-                    root,
-                    "",
+                    root.to_string_lossy().into_owned(),
                     format!("Sorgente non accessibile: {error}"),
-                    &mut outcome,
-                );
+                )?;
                 outcome.unavailable = true;
             } else if !cancel.is_cancelled() {
                 self.sink.batch_updated(finish_scan(
@@ -485,7 +596,6 @@ impl<S: PipelineSink> Inventory<'_, S> {
         coverage: &WalkCoverage,
         inspector: &impl EntryMetadataInspector,
         control: FlowControl<'_>,
-        outcome: &mut FinishOutcome,
     ) -> Result<(), IpcError> {
         let assets: Vec<_> = self
             .db
@@ -506,7 +616,10 @@ impl<S: PipelineSink> Inventory<'_, S> {
                 };
                 let preview = extract_preview(self.db, cache, root, &asset, inspector);
                 if let Err(CheckedReadError::Other(err)) = &preview {
-                    self.report_error(root, &asset.local_path, err.to_string(), outcome);
+                    let path = archive_notice_path(&asset).unwrap_or_else(|| {
+                        root.join(&asset.local_path).to_string_lossy().into_owned()
+                    });
+                    self.report_error(path, err.to_string())?;
                 }
                 self.sink.progress(IndexerProgressEvent {
                     source_id: self.source_id,
@@ -572,34 +685,32 @@ impl<S: PipelineSink> Inventory<'_, S> {
         Ok(())
     }
 
-    fn prune_cache(&mut self, cache: &Path, outcome: &mut FinishOutcome) -> Result<(), IpcError> {
+    fn prune_cache(&mut self, cache: &Path) -> Result<(), IpcError> {
+        let mut result = Ok(());
         prune_orphan_cache(self.db, cache, |relative, error| {
-            self.report_error(
-                cache,
-                relative,
-                format!("Impossibile rimuovere la miniatura dalla cache: {error}"),
-                outcome,
-            );
-        })
+            if result.is_ok() {
+                result = self.report_error(
+                    cache.join(relative).to_string_lossy().into_owned(),
+                    format!("Impossibile rimuovere la miniatura dalla cache: {error}"),
+                );
+            }
+        })?;
+        result
     }
 
-    fn report_error(
-        &mut self,
-        root: &Path,
-        path: &str,
-        message: String,
-        outcome: &mut FinishOutcome,
-    ) {
+    fn report_error(&mut self, path: String, message: String) -> Result<(), IpcError> {
         self.stats.errors_count += 1;
-        self.sink.error(IndexerErrorEvent {
-            source_id: self.source_id,
-            message: message.clone(),
-            path: Some(root.join(path).to_string_lossy().into_owned()),
-            recoverable: true,
-        });
-        outcome
-            .notices
-            .push(format!("{}: {message}", root.join(path).display()));
+        self.notices.report(
+            self.db,
+            IndexerErrorEvent {
+                source_id: self.source_id,
+                message,
+                path: Some(path),
+                recoverable: true,
+                notice_id: None,
+            },
+            self.sink,
+        )
     }
 
     fn metadata_progress(&mut self, processed: u64, total: u64, path: &str) {

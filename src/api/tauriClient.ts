@@ -39,6 +39,11 @@ export const start_index_scan = (sourceId?: number) =>
 export const cancel_index_scan = (sourceId?: number) =>
   invoke<void>('cancel_index_scan', sourceId === undefined ? undefined : { sourceId });
 export const get_scan_status = () => invoke<ScanStatusDto>('get_scan_status');
+export const dismiss_scan_notices = (sourceId?: number | null, message?: string | null) =>
+  invoke<void>('dismiss_scan_notices', {
+    ...(sourceId === undefined ? {} : { sourceId }),
+    ...(message === undefined ? {} : { message }),
+  });
 export const get_folder_tree = (sourceFilter: SourceFilter) =>
   invoke<FolderTreeNode[]>('get_folder_tree', { sourceFilter });
 export const search_catalog = (query: SearchQuery) => invoke<SearchResultPage>('search_catalog', { query });
