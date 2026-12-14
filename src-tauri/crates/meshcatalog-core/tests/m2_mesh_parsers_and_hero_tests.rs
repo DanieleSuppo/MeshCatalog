@@ -29,6 +29,31 @@ fn stl_binary_and_ascii_are_normalized_and_budgeted_before_allocation() {
             Err(MeshError::TriangleLimit(_))
         ));
     }
+    binary[..6].copy_from_slice(b"solid ");
+    binary[80] = 3;
+    let valid = binary[84..].to_vec();
+    binary.extend_from_slice(&valid);
+    binary.extend_from_slice(&valid);
+    binary.extend_from_slice(&[0; 64]);
+    binary[146..150].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(parse_mesh("stl", &binary, 3).unwrap().triangle_count(), 2);
+    assert!(matches!(
+        parse_mesh("stl", &binary, 2),
+        Err(MeshError::TriangleLimit(3))
+    ));
+    binary[84..134].fill(0);
+    binary[196..200].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert!(matches!(
+        parse_mesh("stl", &binary, 3),
+        Err(MeshError::Corrupt)
+    ));
+    let ascii = "SOLID test\nFacet\t NORMAL 0 0 1\nOuter  LOOP\nVertex 0 0 0\nVERTEX 1 0 0\nvertex 0 1 0\nENDLOOP\nEndFacet\nENDSOLID\n# footer";
+    assert_eq!(
+        parse_mesh("stl", ascii.as_bytes(), 1)
+            .unwrap()
+            .triangle_count(),
+        1
+    );
     binary[80] = 255;
     assert!(parse_mesh("stl", &binary, 10).is_err());
     assert!(parse_mesh("stl", b"solid empty\nendsolid empty", 10).is_err());
@@ -118,7 +143,7 @@ fn three_mf_reads_cross_part_components_and_applies_build_transforms() {
 }
 
 #[test]
-fn three_mf_counts_triangles_in_uninstantiated_parts_before_expansion() {
+fn three_mf_ignores_parts_outside_the_build() {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     zip.start_file("3D/3dmodel.model", SimpleFileOptions::default())
         .unwrap();
@@ -137,7 +162,7 @@ fn three_mf_counts_triangles_in_uninstantiated_parts_before_expansion() {
     let archive = zip.finish().unwrap().into_inner();
     assert!(matches!(
         parse_mesh("3mf", &archive, 1),
-        Err(MeshError::TriangleLimit(2))
+        Err(MeshError::Unsupported)
     ));
 }
 

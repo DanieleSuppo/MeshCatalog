@@ -18,7 +18,7 @@ use crate::{
     dropbox::account::DropboxConnector,
     error::IpcError,
     scanner::attr_guard::EntryMetadataInspector,
-    thumbs::extractors::{extract_viewer_png, lychee_preview, plate, plate_number},
+    thumbs::extractors::{extract_viewer_png, lychee_preview, plate, preview_format, preview_rank},
 };
 
 const DIRECT_MESH_BYTES: u64 = 1 << 30;
@@ -217,16 +217,18 @@ pub fn load_image_bytes(
     let remote = file.storage == "dropbox_remote";
     let embedded = matches!(file.ext.as_str(), "3mf" | "lys");
     let format = if embedded {
-        ImageFormat::Png
+        None
     } else {
-        ImageFormat::from_extension(&file.ext)
-            .filter(|format| {
-                matches!(
-                    format,
-                    ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
-                )
-            })
-            .ok_or(IpcError::UnsupportedViewerFormat)?
+        Some(
+            ImageFormat::from_extension(&file.ext)
+                .filter(|format| {
+                    matches!(
+                        format,
+                        ImageFormat::Jpeg | ImageFormat::Png | ImageFormat::WebP
+                    )
+                })
+                .ok_or(IpcError::UnsupportedViewerFormat)?,
+        )
     };
     if (remote || !embedded) && file.size > MAX_IMAGE_BYTES {
         return Err(IpcError::MeshTooLargeBlocked);
@@ -241,8 +243,8 @@ pub fn load_image_bytes(
             let entries = zip.inspect().map_err(remote_zip_error)?;
             let entry = entries
                 .iter()
-                .filter_map(|entry| plate_number(&entry.path).map(|n| (n, entry)))
-                .min_by_key(|(n, _)| (*n != 1, *n))
+                .filter_map(|entry| preview_rank(&entry.path).map(|rank| (rank, entry)))
+                .min_by_key(|(rank, _)| *rank)
                 .map(|(_, entry)| entry)
                 .ok_or(IpcError::UnsupportedViewerFormat)?;
             if entry.size > MAX_IMAGE_BYTES {
@@ -272,6 +274,10 @@ pub fn load_image_bytes(
     if bytes.len() as u64 > MAX_IMAGE_BYTES {
         return Err(IpcError::MeshTooLargeBlocked);
     }
+    let format = match format {
+        Some(format) => format,
+        None => preview_format(&bytes)?,
+    };
     let (w, h) = ImageReader::with_format(Cursor::new(&bytes), format)
         .into_dimensions()
         .map_err(|_| IpcError::CorruptMeshOrAsset)?;

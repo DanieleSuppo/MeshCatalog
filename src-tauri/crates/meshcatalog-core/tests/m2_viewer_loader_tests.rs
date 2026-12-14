@@ -225,6 +225,14 @@ fn sliced_three_mf_preserves_plates_and_skips_geometry_but_not_regular_corruptio
     f.file("broken.3mf", &corrupt);
     f.file("rootless.3mf", &named);
     f.file(
+        "standard.3mf",
+        &archive(&[("Metadata/thumbnail.png", &plate)]),
+    );
+    f.file(
+        "bambu.3mf",
+        &archive(&[("/Auxiliaries/.thumbnails/thumbnail_3mf.png", &plate)]),
+    );
+    f.file(
         "pack.zip",
         &archive(&[
             ("inside/nested.3mf", &structural),
@@ -250,6 +258,8 @@ fn sliced_three_mf_preserves_plates_and_skips_geometry_but_not_regular_corruptio
     for name in [
         "direct.Gcode.3MF",
         "rootless.3mf",
+        "standard.3mf",
+        "bambu.3mf",
         "structural.3mf",
         "nested.3mf",
         "named.GCODE.3mf",

@@ -11,8 +11,8 @@ use crate::{
     dropbox::{account::DropboxConnector, DropboxError, DropboxResult, RemoteRangeReader},
     scanner::grouping::is_image,
     thumbs::extractors::{
-        ignored_name, plate_number, remote_preview, remote_thumbnail, Preview, IMAGE_LIMIT,
-        LYCHEE_LIMIT,
+        ignored_name, preview_rank, remote_preview, remote_thumbnail, Preview, PreviewRank,
+        IMAGE_LIMIT, LYCHEE_LIMIT,
     },
 };
 use std::{
@@ -422,11 +422,11 @@ fn inspect_archive(
     if asset.ext == "3mf" {
         let mut plates: Vec<_> = entries
             .iter()
-            .filter_map(|entry| plate_number(&entry.path).map(|number| (number, entry)))
+            .filter_map(|entry| preview_rank(&entry.path).map(|rank| (rank, entry)))
             .collect();
-        plates.sort_by_key(|(number, _)| (*number != 1, *number));
+        plates.sort_by_key(|(rank, _)| *rank);
         let mut preview = Ok(Preview::NotApplicable);
-        for (number, entry) in plates {
+        for (rank, entry) in plates {
             if !content.pause.wait(content.cancel) {
                 return Ok(());
             }
@@ -435,7 +435,8 @@ fn inspect_archive(
             }
             match zip.extract(entry, IMAGE_LIMIT) {
                 Ok(bytes) => {
-                    preview = remote_preview(db, cache, "3mf", &bytes, number == 1);
+                    preview =
+                        remote_preview(db, cache, "3mf", &bytes, rank == PreviewRank::FirstPlate);
                     if preview.is_ok() {
                         break;
                     }

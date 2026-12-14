@@ -77,6 +77,7 @@ before(async () => {
     }
     if (command === 'load_image_for_viewer') {
       if (imageErrors.has(args.fileId)) throw imageErrors.get(args.fileId);
+      if (args.fileId === 97) return new Uint8Array([0xff, 0xd8, 0xff, 0xe0]).buffer;
       return new Uint8Array([137, 80, 78, 71]).buffer;
     }
     const result = catalogFixture(command, args);
@@ -533,7 +534,7 @@ test('sliced .gcode.3mf hides 3D controls and opens 2D plate preview in QuickLoo
   await until(() => button('Apri QuickLook', $('#inspector')) && !button('Carica vista 3D', $('#inspector')), 'Inspector hides 3D button for sliced .gcode.3mf');
   button('Apri QuickLook', $('#inspector')).click();
   const image = await until(() => $('dialog img.viewer-image'), 'QuickLook loads 2D plate preview');
-  assert.match(image.getAttribute('src'), /^data:image\/png;base64,/);
+  assert.match(image.getAttribute('src'), /^data:image\/jpeg;base64,/);
   image.dispatchEvent(new window.Event('load'));
   await until(() => !image.hidden && $('dialog p.muted')?.textContent.includes('Piastra G-code affettata'), 'Shows neutral 2D plate caption');
   assert.equal($('dialog [role="alert"]'), null);

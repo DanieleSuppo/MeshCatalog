@@ -289,7 +289,7 @@ fn run_geometry<S: PipelineSink>(
             let _guard = inventory.db.lock_thumbnail_writes()?;
             compute_geometry(inventory.db, root, &asset, inspector, graphics)
                 .map(|result| {
-                    let saved = (result.thumb.is_some(), result.error.clone());
+                    let saved = (result.thumb.is_some(), geometry_warning(&result));
                     write_geometry(inventory.db, &asset, result)?;
                     Ok::<_, IpcError>(saved)
                 })
@@ -458,7 +458,7 @@ pub fn run_dropbox_pass3(
                     None,
                 ),
             };
-            let warning = result.error.clone();
+            let warning = geometry_warning(&result);
             write_geometry(db, asset, result)?;
             drop(guard);
             if let Some(message) = warning {
@@ -545,6 +545,13 @@ fn load_cloud_geometry(
         return Err(IpcError::CorruptMeshOrAsset.into());
     }
     parse(bytes)
+}
+
+fn geometry_warning(result: &GeometryWrite) -> Option<String> {
+    match result.state {
+        "skipped_size" | "skipped_triangles" => None,
+        _ => result.error.clone(),
+    }
 }
 
 fn oversized_geometry() -> GeometryWrite {

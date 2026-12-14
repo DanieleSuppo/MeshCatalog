@@ -191,6 +191,28 @@ fn render_cloud(f: &Fixture, enabled: &AtomicBool, sink: &mut impl PipelineSink)
 }
 
 #[test]
+fn standard_and_bambu_previews_are_extracted_before_cloud_rendering() {
+    for name in [
+        "Metadata/thumbnail.png",
+        "/Auxiliaries/.thumbnails/thumbnail_3mf.png",
+        "metadata/THUMBNAIL.jpeg",
+    ] {
+        let f = Fixture::new();
+        let mut image = Cursor::new(Vec::new());
+        DynamicImage::new_rgb8(96, 96)
+            .write_to(&mut image, ImageFormat::Jpeg)
+            .unwrap();
+        let entry = f.zip("/Remote/Test.3mf", &[(name, image.get_ref())], "preview");
+        f.inventory(f.source, vec![entry]);
+        f.metadata();
+        f.db.with_reader(|c| {
+            assert!(c.query_row("SELECT thumb_id IS NOT NULL AND preview_state='extracted' FROM files WHERE ext='3mf'", [], |row| row.get::<_,bool>(0))?);
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
 fn opt_in_renders_one_uncovered_mesh_per_model_and_persists_only_sprites() {
     let f = Fixture::new();
     let zip_path = "/Remote/Pack.zip";
@@ -365,7 +387,8 @@ fn triangle_limit_does_not_download_a_second_part_on_resume() {
     let mut sink = Sink::default();
     render_cloud(&f, &enabled, &mut sink);
     render_cloud(&f, &enabled, &mut sink);
-    assert_eq!(sink.0.len(), 1);
+    assert!(sink.0.is_empty());
+    assert!(f.db.list_sources().unwrap()[0].last_error.is_none());
     assert_eq!(
         f.client
             .calls

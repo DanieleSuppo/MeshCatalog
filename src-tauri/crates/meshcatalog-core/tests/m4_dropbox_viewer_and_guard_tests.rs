@@ -460,9 +460,25 @@ fn viewer_extracts_only_the_requested_zip_member_and_rejects_a_cancelled_result(
 
 #[test]
 fn loose_three_mf_reads_geometry_or_plate_without_reading_unrelated_asset() {
+    use image::ImageFormat::{Jpeg, Png, WebP};
+    for (path, format) in [
+        ("Metadata/plate_1.png", Png),
+        ("Metadata/thumbnail.png", Png),
+        ("/Auxiliaries/.thumbnails/thumbnail_3mf.png", WebP),
+        ("Metadata/thumbnail.jpg", Jpeg),
+    ] {
+        check_loose_three_mf(path, format);
+    }
+}
+
+fn check_loose_three_mf(path: &str, format: image::ImageFormat) {
     let f = Fixture::new();
     let (connector, client, source) = connect(&f);
-    let photo = png(80);
+    let mut image = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(80, 1)
+        .write_to(&mut image, format)
+        .unwrap();
+    let photo = image.into_inner();
     let geometry =
         br#"<model unit="millimeter"><resources><object id="1" type="model"><mesh><vertices>
       <vertex x="0" y="0" z="0"/><vertex x="2" y="0" z="0"/><vertex x="0" y="4" z="0"/>
@@ -472,7 +488,7 @@ fn loose_three_mf_reads_geometry_or_plate_without_reading_unrelated_asset() {
     for (name, data) in [
         ("3D/3dmodel.model", geometry.as_slice()),
         ("padding", &[0; 128 * 1024]),
-        ("Metadata/plate_1.png", photo.as_slice()),
+        (path, photo.as_slice()),
     ] {
         zip.start_file(
             name,

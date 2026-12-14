@@ -1,4 +1,5 @@
 use std::{
+    cell::OnceCell,
     collections::BTreeMap,
     io::{self, BufRead, BufReader, Cursor, Read},
 };
@@ -18,7 +19,7 @@ use super::{
 use crate::{
     archive::remote_zip::{CheckedEntry, RemoteZip, RemoteZipError},
     error::IpcError,
-    thumbs::extractors::plate_number,
+    thumbs::extractors::preview_rank,
 };
 
 #[cfg(test)]
@@ -31,7 +32,7 @@ const CORE: &[u8] = b"http://schemas.microsoft.com/3dmanufacturing/core/2015/02"
 const PRODUCTION: &[u8] = b"http://schemas.microsoft.com/3dmanufacturing/production/2015/06";
 const RELATIONSHIPS: &[u8] = b"http://schemas.openxmlformats.org/package/2006/relationships";
 const MAX_XML_BYTES: u64 = 16 * 1024 * 1024 * 1024;
-const MAX_XML_TOKEN: usize = 1024 * 1024;
+const MAX_XML_TOKEN: usize = 32 * 1024 * 1024;
 const MAX_XML_DEPTH: usize = 128;
 const MAX_INSTANCES: u64 = 2_000_000;
 
@@ -60,8 +61,10 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
             continue;
         }
         let entry = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
-        if entry.is_file() && entry.enclosed_name().is_some() {
-            catalog.add(entry.name(), index)?;
+        if entry.is_file() {
+            // OPC part names may be rooted. Package::add validates every segment;
+            // names are only lookup keys and are never extracted to disk.
+            catalog.add(entry.name().trim_start_matches('/'), index)?;
         }
     }
     parse_package(catalog, mesh, None, |&index, remaining, parse| {
@@ -158,8 +161,8 @@ fn extension(path: &str, ext: &str) -> bool {
 fn is_package_entry(name: &str) -> bool {
     extension(name, "model")
         || extension(name, "gcode")
-        || plate_number(name).is_some()
-        || name.eq_ignore_ascii_case(RELS)
+        || preview_rank(name).is_some()
+        || name.trim_start_matches('/').eq_ignore_ascii_case(RELS)
 }
 
 fn normalize_path(path: &str) -> MeshResult<String> {
@@ -206,7 +209,7 @@ fn part_reference(path: &str) -> MeshResult<String> {
 }
 
 struct Package<T> {
-    models: BTreeMap<String, T>,
+    models: BTreeMap<String, (T, OnceCell<Part>)>,
     rels: Option<T>,
     sliced: bool,
 }
@@ -227,14 +230,16 @@ impl<T> Package<T> {
             return Ok(()); // Never resolve an unsafe archive member.
         };
         if extension(&path, "model") {
-            if self.models.len() == 1024 || self.models.insert(path, entry).is_some() {
+            if self.models.len() == 1024
+                || self.models.insert(path, (entry, OnceCell::new())).is_some()
+            {
                 return Err(MeshError::Corrupt);
             }
         } else if path == RELS {
             if self.rels.replace(entry).is_some() {
                 return Err(MeshError::Corrupt);
             }
-        } else if extension(&path, "gcode") || plate_number(name).is_some() {
+        } else if extension(&path, "gcode") || preview_rank(name).is_some() {
             self.sliced = true;
         }
         Ok(())
@@ -272,82 +277,91 @@ fn parse_package<T, E: From<MeshError>>(
     } else {
         MeshError::Corrupt
     })?;
-    if !catalog.models.contains_key(&root) {
-        return Err(MeshError::Corrupt.into());
-    }
-    let mut parts = BTreeMap::new();
     let mut budget = GeometryBudget::new(mesh.limit);
-    for (path, entry) in catalog.models {
-        let mut part = None;
-        remaining -= read(&entry, remaining, &mut |input| {
-            part = Some(parse_part(input, cancel, &mut budget)?);
-            Ok(())
+    let load = |path: &str| -> Result<&Part, E> {
+        let (entry, cached) = catalog.models.get(path).ok_or(MeshError::Corrupt)?;
+        if let Some(part) = cached.get() {
+            return Ok(part);
+        }
+        remaining -= read(entry, remaining, &mut |input| {
+            let part = parse_part(input, cancel, &mut budget)?;
+            cached.set(part).map_err(|_| MeshError::Corrupt)
         })?;
-        parts.insert(path, part.ok_or(MeshError::Corrupt)?);
-    }
-    let mut traversal = Traversal {
-        parts: &parts,
-        stack: Vec::new(),
-        remaining: MAX_INSTANCES,
-        saw_triangle: false,
-        mesh,
+        Ok(cached.get().ok_or(MeshError::Corrupt)?)
     };
-    for item in &parts[&root].build {
-        traversal.append(&root, item, IDENTITY)?;
-    }
-    if !traversal.saw_triangle {
-        return Err(MeshError::Unsupported.into());
-    }
-    Ok(())
+    traverse(&root, load, mesh)
 }
 
-struct Traversal<'a> {
-    parts: &'a BTreeMap<String, Part>,
-    stack: Vec<(&'a str, u32)>,
-    remaining: u64,
-    saw_triangle: bool,
-    mesh: &'a mut MeshBuilder,
+struct Frame<'a> {
+    path: &'a str,
+    object: Option<u32>,
+    scale: f32,
+    matrix: Matrix,
+    children: std::slice::Iter<'a, Instance>,
 }
-impl<'a> Traversal<'a> {
-    fn append(
-        &mut self,
-        current: &'a str,
-        instance: &'a Instance,
-        parent: Matrix,
-    ) -> MeshResult<()> {
-        let path = instance.part.as_deref().unwrap_or(current);
-        if self.stack.len() >= 64
-            || self.stack.contains(&(path, instance.id))
-            || self.remaining == 0
-        {
-            return Err(MeshError::Corrupt);
-        }
-        self.remaining -= 1;
-        let part = self.parts.get(path).ok_or(MeshError::Corrupt)?;
-        let unit = self.parts[current].scale;
-        let object = part.objects.get(&instance.id).ok_or(MeshError::Corrupt)?;
+
+// Walk only the root build and reachable components. Keep one iterator per
+// ancestor rather than queuing an entire assembly or fetching unused parts.
+fn traverse<'a, E: From<MeshError>>(
+    root: &'a str,
+    mut load: impl FnMut(&str) -> Result<&'a Part, E>,
+    mesh: &mut MeshBuilder,
+) -> Result<(), E> {
+    let model = load(root)?;
+    let mut stack = vec![Frame {
+        path: root,
+        object: None,
+        scale: model.scale,
+        matrix: IDENTITY,
+        children: model.build.iter(),
+    }];
+    let mut remaining = MAX_INSTANCES;
+    let mut saw_triangle = false;
+    while let Some(frame) = stack.last_mut() {
+        let Some(instance) = frame.children.next() else {
+            stack.pop();
+            continue;
+        };
+        spend(&mut remaining)?;
+        let path = instance.part.as_deref().unwrap_or(frame.path);
         let mut local = instance.matrix;
         for coord in &mut local[3][..3] {
-            *coord *= unit;
+            *coord *= frame.scale;
         }
-        let matrix = multiply(parent, local);
-        self.mesh.budget(object.triangles.len() as u64)?;
-        self.saw_triangle |= !object.triangles.is_empty();
+        let matrix = multiply(frame.matrix, local);
+        if stack.len() > 64
+            || stack
+                .iter()
+                .any(|f| f.path == path && f.object == Some(instance.id))
+        {
+            return Err(MeshError::Corrupt.into());
+        }
+        let part = load(path)?;
+        let object = part.objects.get(&instance.id).ok_or(MeshError::Corrupt)?;
+        mesh.budget(object.triangles.len() as u64)?;
+        saw_triangle |= !object.triangles.is_empty();
         for indices in &object.triangles {
             let mut face = [[0.0; 3]; 3];
             for (&i, vertex) in indices.iter().zip(&mut face) {
                 let point = object.vertices.get(i).ok_or(MeshError::Corrupt)?;
                 *vertex = transform(matrix, point.map(|n| n * part.scale));
             }
-            self.mesh.push(face)?;
+            mesh.push(face)?;
         }
-        self.stack.push((path, instance.id));
-        for child in &object.components {
-            self.append(path, child, matrix)?;
+        if !object.components.is_empty() {
+            stack.push(Frame {
+                path,
+                object: Some(instance.id),
+                scale: part.scale,
+                matrix,
+                children: object.components.iter(),
+            });
         }
-        self.stack.pop();
-        Ok(())
     }
+    if !saw_triangle {
+        return Err(MeshError::Unsupported.into());
+    }
+    Ok(())
 }
 
 struct GeometryBudget {
@@ -411,6 +425,8 @@ fn parse_part(
                         .as_deref()
                         .unwrap_or("millimeter")
                         .trim()
+                        .to_ascii_lowercase()
+                        .as_str()
                     {
                         "millimeter" => 1.0,
                         "centimeter" => 10.0,
@@ -520,14 +536,16 @@ fn parse_relationships(
                 && name == b"Relationship"
                 && attribute(element, b"Type")?.is_some_and(|kind| kind.ends_with("/3dmodel"))
             {
-                if target.is_some()
-                    || attribute(element, b"TargetMode")?.is_some_and(|mode| mode != "Internal")
+                if attribute(element, b"TargetMode")?
+                    .is_some_and(|mode| !mode.eq_ignore_ascii_case("Internal"))
                 {
                     return Err(MeshError::Corrupt);
                 }
-                target = Some(part_reference(
-                    &attribute(element, b"Target")?.ok_or(MeshError::Corrupt)?,
-                )?);
+                let path =
+                    part_reference(&attribute(element, b"Target")?.ok_or(MeshError::Corrupt)?)?;
+                if target.is_none() || path.eq_ignore_ascii_case(ROOT) {
+                    target = Some(path);
+                }
             }
             Ok(())
         },
@@ -579,7 +597,7 @@ fn walk_xml<N: Default>(
     cancel: Option<&CancellationToken>,
     namespace: &[u8],
     root_name: &[u8],
-    mut visit: impl FnMut((&NamespaceResolver, bool), &[u8], &BytesStart<'_>, &[N]) -> MeshResult<N>,
+    mut visit: impl FnMut(&NamespaceResolver, &[u8], &BytesStart<'_>, &[N]) -> MeshResult<N>,
 ) -> MeshResult<()> {
     let mut reader = Reader::from_reader(XmlInput {
         input: BufReader::with_capacity(64 * 1024, input),
@@ -625,7 +643,15 @@ fn walk_xml<N: Default>(
                 let (ns, name) = resolver.resolve_element(element.name());
                 let namespaced = match ns {
                     ResolveResult::Unbound => Some(false),
-                    ResolveResult::Bound(ns) if ns.0.as_bytes() == namespace => Some(true),
+                    ResolveResult::Bound(ns)
+                        if ns.0.as_bytes() == namespace
+                            || (namespace == CORE
+                                && matches!(ns.0.as_bytes(),
+                        b"http://schemas.microsoft.com/3dmanufacturing/2013/01" |
+                        b"http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel")) =>
+                    {
+                        Some(true)
+                    }
                     _ => None,
                 };
                 if stack.is_empty() {
@@ -635,12 +661,7 @@ fn walk_xml<N: Default>(
                     root = Some(namespaced.ok_or(MeshError::Corrupt)?);
                 }
                 let node = if namespaced == root {
-                    visit(
-                        (&resolver, root == Some(true)),
-                        name.as_ref().as_bytes(),
-                        &element,
-                        &stack,
-                    )?
+                    visit(&resolver, name.as_ref().as_bytes(), &element, &stack)?
                 } else {
                     N::default()
                 };
@@ -698,10 +719,7 @@ fn number<T: std::str::FromStr>(element: &BytesStart<'_>, name: &[u8]) -> MeshRe
         .map_err(|_| MeshError::Corrupt)
 }
 
-fn instance(
-    element: &BytesStart<'_>,
-    (resolver, namespaced): (&NamespaceResolver, bool),
-) -> MeshResult<Instance> {
+fn instance(element: &BytesStart<'_>, resolver: &NamespaceResolver) -> MeshResult<Instance> {
     let mut matrix = IDENTITY;
     if let Some(value) = attribute(element, b"transform")? {
         let mut words = value.split_ascii_whitespace();
@@ -722,7 +740,7 @@ fn instance(
         }
     }
     let part = find_attribute(element, |key| {
-        if key.as_ref() == "path" || (!namespaced && key.as_ref() == "p:path") {
+        if key.as_ref() == "path" || key.as_ref() == "p:path" {
             return true;
         }
         let (ns, name) = resolver.resolve_attribute(key);

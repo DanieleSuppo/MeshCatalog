@@ -887,7 +887,7 @@ fn legacy_v7_schema_and_rows_survive_reopen_rescan_and_source_removal() {
         assert_eq!(expected.len(), 3); // DDL plus a historical exclusion and addition.
     });
     check_removal_and_rescan(f, |c| {
-        assert_eq!(legacy_rows(c, 10)?, expected);
+        assert_eq!(legacy_rows(c, 11)?, expected);
         Ok(())
     });
 }

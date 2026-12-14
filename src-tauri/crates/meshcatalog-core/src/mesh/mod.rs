@@ -164,8 +164,9 @@ impl MeshBuilder {
 
     fn push(&mut self, positions: [Vertex; 3]) -> MeshResult<()> {
         self.budget(1)?;
+        self.triangles += 1;
         if !positions.iter().flatten().all(|coord| coord.is_finite()) {
-            return Err(MeshError::Corrupt);
+            return Ok(());
         }
         let edge = |i: usize| {
             std::array::from_fn::<_, 3, _>(|j| {
@@ -183,7 +184,6 @@ impl MeshBuilder {
         if len == 0.0 {
             return Ok(());
         }
-        self.triangles += 1;
         if self.confirmation_count.is_some() {
             return Ok(());
         }

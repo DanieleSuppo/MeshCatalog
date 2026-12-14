@@ -71,7 +71,7 @@ fn database_reopens_without_losing_data_and_readers_cannot_write() {
     let db = Database::open(&path).unwrap();
     db.with_writer(|writer| {
         assert_eq!(writer.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
-        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 10)] {
+        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 11)] {
             assert_eq!(writer.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?, value);
         }
         assert_no_unresolved_table(writer)?;
@@ -380,7 +380,7 @@ fn upgrades_v6_without_rewriting_live_or_fingerprint_overrides() {
     drop(v6);
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 10);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 11);
         assert_no_unresolved_table(c)?;
         for (sql, expected) in [
             ("SELECT count(*) FROM model_tags WHERE model_id=11 AND tag_id=42 AND origin='user_override' AND is_excluded=1 AND evidence_json='{}'", 1),
@@ -456,7 +456,7 @@ fn upgrades_v7_additively_and_preserves_catalog_and_constraints() {
     for _ in 0..2 {
         let db = Database::open(&path).unwrap();
         db.with_reader(|c| {
-            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 10);
+            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 11);
             assert_no_unresolved_table(c)?;
             for sql in [
                 "SELECT count(*) FROM sources WHERE id=3 AND account_id IS NULL",
@@ -498,6 +498,46 @@ fn upgrades_v7_additively_and_preserves_catalog_and_constraints() {
 }
 
 #[test]
+fn upgrades_v10_requeue_failed_meshes_without_losing_other_notices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let db = Database::open(&path).unwrap();
+    db.with_writer(|c| {
+        c.execute_batch("PRAGMA user_version=10;
+            INSERT INTO sources(id,kind,name,root_uri,created_at,last_error)
+            VALUES(1,'dropbox','Cloud','dropbox://root',0,'a.stl: Geometria non valida.
+b.3MF: Il file è cambiato, è corrotto o non può essere letto.
+c.zip: Il file è cambiato, è corrotto o non può essere letto.
+d.ply: La mesh supera il limite di triangoli (3000001).
+e.stl: La mesh supera il limite automatico di 100 MiB.
+f.3mf: Il contenuto decompresso supera il limite di sicurezza.
+rete');
+            INSERT INTO models(id,source_id,container_kind,canonical_uri,display_title,raw_name,updated_at)
+            VALUES(1,1,'folder_pack','pack','pack','pack',0);
+            INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,index_pass,preview_state,geometry_state,pass3_error)
+            VALUES(1,1,'a','a','a.stl','stl','dropbox_remote',12,3,'not_applicable','failed','old'),
+                  (1,1,'b','b','b.3MF','3mf','dropbox_remote',12,3,'not_applicable','failed','old'),
+                  (1,1,'c','c','c.zip','zip','dropbox_remote',12,2,'failed','not_applicable',NULL),
+                  (1,1,'d','d','d.ply','ply','dropbox_remote',12,3,'not_applicable','skipped_triangles',NULL);
+            INSERT INTO files(model_id,source_id,parent_archive_id,uri,rel_path,filename,ext,storage_state,size_bytes,index_pass,preview_state,geometry_state)
+            SELECT 1,1,id,'nested','nested','nested.3mf','3mf','zip_entry',12,2,'not_applicable','failed' FROM files WHERE uri='c';
+            INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,index_pass,preview_state,geometry_state)
+            VALUES(1,1,'offline','offline','offline.3mf','3mf','cloud_placeholder',12,3,'not_applicable','not_applicable');")?;
+        Ok(())
+    }).unwrap();
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    db.with_reader(|c| {
+        assert_eq!(c.query_row("SELECT count(*) FROM files WHERE preview_state='pending' AND index_pass=1 AND uri IN ('b','c')",[], |r| r.get::<_,i64>(0))?, 2);
+        assert_eq!(c.query_row("SELECT count(*) FROM files WHERE geometry_state='pending' AND pass3_error IS NULL",[], |r| r.get::<_,i64>(0))?, 3);
+        assert_eq!(c.query_row("SELECT preview_state FROM files WHERE uri='nested'", [], |r| r.get::<_, String>(0))?, "not_applicable");
+        assert_eq!(c.query_row("SELECT preview_state FROM files WHERE uri='offline'", [], |r| r.get::<_, String>(0))?, "not_applicable");
+        assert_eq!(c.query_row("SELECT last_error FROM sources",[], |r| r.get::<_,String>(0))?, "c.zip: Il file è cambiato, è corrotto o non può essere letto.\nrete");
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn upgrades_v8_with_a_persistent_archive_revision_ledger() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.db");
@@ -516,7 +556,7 @@ fn upgrades_v8_with_a_persistent_archive_revision_ledger() {
     db.with_writer(|conn| {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-            10
+            11
         );
         assert_eq!(
             conn.query_row("SELECT cursor_token FROM sources WHERE id=1", [], |r| {
@@ -574,7 +614,7 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
 
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 10);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 11);
         assert_no_unresolved_table(c)?;
         for sql in [
             "SELECT count(*) FROM sources WHERE id=3 AND root_uri='local://test'",

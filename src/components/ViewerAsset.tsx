@@ -12,12 +12,6 @@ const meshExtensions = new Set(['stl', 'obj', 'ply', 'glb', '3mf']);
 const SLICED_CAPTION = 'Piastra G-code affettata · solo anteprima 2D (geometria 3D non presente nel file).';
 const LYCHEE_CAPTION = 'Scena Lychee Slicer · solo anteprima 2D.';
 
-function mime(ext: string) {
-  if (ext === 'jpg' || ext === 'jpeg') return 'image/jpeg';
-  if (ext === '3mf' || ext === 'lys') return 'image/png';
-  return ext === 'webp' || ext === 'png' ? `image/${ext}` : null;
-}
-
 export const isSliced3mf = (file: FileCardDto) => file.ext === '3mf' && /\.gcode\.3mf$/i.test(file.filename);
 export const isEmbeddedPreview = (file: FileCardDto) => isSliced3mf(file) || file.ext === 'lys';
 export const isMesh = (file: FileCardDto) => meshExtensions.has(file.ext) && !isSliced3mf(file);
@@ -125,8 +119,11 @@ function MeshViewer({ file, preview, onDropboxAuthRequired, onTerminalFailure }:
   </>;
 }
 
-function imageUrl(bytes: ArrayBuffer, type: string) {
+function imageUrl(bytes: ArrayBuffer) {
   const data = new Uint8Array(bytes);
+  // Rust validates the image as JPEG, WebP or PNG. A 3MF filename cannot tell us which.
+  const type = data[0] === 0xff && data[1] === 0xd8 ? 'image/jpeg'
+    : String.fromCharCode(...data.subarray(8, 12)) === 'WEBP' ? 'image/webp' : 'image/png';
   const encoded: string[] = [];
   const chunk = 3 * 8192; // All non-final chunks end on a base64 group boundary.
   for (let i = 0; i < data.length; i += chunk) {
@@ -153,7 +150,7 @@ function ImageViewer({ file, preview, caption, onDropboxAuthRequired, onTerminal
       fetching = remote;
       try {
         const bytes = await load_image_for_viewer(file.id, remote, sizeBytes);
-        if (current) setResult({ src: imageUrl(bytes, mime(file.ext)!) });
+        if (current) setResult({ src: imageUrl(bytes) });
       } catch (error) {
         if (!current) return;
         const problem = error as Partial<IpcError> | null;

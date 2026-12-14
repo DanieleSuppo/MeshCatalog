@@ -235,24 +235,39 @@ impl<'a> RemoteZip<'a> {
         let tail_offset = len.saturating_sub(TAIL);
         self.cache(tail_offset, len)?;
         let tail = self.read(tail_offset, len)?;
-        let eocd = (0..=tail.len().checked_sub(22).ok_or(CORRUPT)?)
+        let (eocd, locator) = (0..=tail.len().checked_sub(22).ok_or(CORRUPT)?)
             .rev()
-            .find(|&at| {
-                tail[at..].starts_with(b"PK\x05\x06")
-                    && usize::from(u16_at(&tail, at + 20)) == tail.len() - at - 22
+            .find_map(|at| {
+                let e = &tail[at..];
+                if !e.starts_with(b"PK\x05\x06") || usize::from(u16_at(e, 20)) > e.len() - 22 {
+                    return None;
+                }
+                let locator = at
+                    .checked_sub(20)
+                    .map(|p| &tail[p..at])
+                    .filter(|l| l.starts_with(b"PK\x06\x07"));
+                // OPC may replace every disk/count field with a Zip64 sentinel.
+                if locator.is_none() {
+                    let size = u64::from(u32_at(e, 12));
+                    let end = u64::from(u32_at(e, 16)) + size;
+                    let position = tail_offset + at as u64;
+                    if u16_at(e, 4) != 0
+                        || u16_at(e, 6) != 0
+                        || u16_at(e, 8) != u16_at(e, 10)
+                        || u64::from(u16_at(e, 10)) > size / 46
+                        || end > position
+                        || (size == 0 && end != position)
+                    {
+                        return None;
+                    }
+                }
+                Some((at, locator))
             })
             .ok_or(CORRUPT)?;
         let eocd_offset = tail_offset + eocd as u64;
         let e = &tail[eocd..];
-        if u16_at(e, 4) != 0 || u16_at(e, 6) != 0 || u16_at(e, 8) != u16_at(e, 10) {
-            return Err(CORRUPT);
-        }
-        let locator = eocd
-            .checked_sub(20)
-            .map(|p| &tail[p..eocd])
-            .filter(|l| l.starts_with(b"PK\x06\x07"));
         let (offset, size, count, directory_limit) = if let Some(locator) = locator {
-            if u32_at(locator, 4) != 0 || u32_at(locator, 16) != 1 {
+            if u32_at(locator, 4) != 0 || u32_at(locator, 16) > 1 {
                 return Err(CORRUPT);
             }
             let zip64 = u64_at(locator, 8);
@@ -264,6 +279,7 @@ impl<'a> RemoteZip<'a> {
             self.cache(zip64, end)?;
             let record = self.read(zip64, end)?;
             if !record.starts_with(b"PK\x06\x06")
+                || u64_at(&record, 4) < 44
                 || u64_at(&record, 4)
                     .checked_add(zip64)
                     .and_then(|v| v.checked_add(12))
@@ -379,13 +395,8 @@ impl<'a> RemoteZip<'a> {
         let result = if entry.method == 0 {
             parse_verified(&mut input, entry, parse)
         } else {
-            let mut decoder = DeflateDecoder::new(&mut input);
-            let result = parse_verified(&mut decoder, entry, parse);
-            if result.is_ok() && decoder.total_in() != entry.compressed_size {
-                Err(CORRUPT.into())
-            } else {
-                result
-            }
+            // OPC streams may include alignment bytes after BFINAL. Verify output, not padding.
+            parse_verified(&mut DeflateDecoder::new(&mut input), entry, parse)
         };
         match input.error {
             Some(error) => Err(error.into()),
@@ -440,14 +451,13 @@ impl<'a> RemoteZip<'a> {
             };
             Some((len, u32_at(&window, 14)))
         };
+        let mut verify_padding = false;
         let bytes = if method == 0 {
             decode(payload, expected, max_bytes)?
         } else {
             let mut decoder = DeflateDecoder::new(payload);
             let bytes = decode(&mut decoder, expected, max_bytes)?;
-            if decoder.total_in() != compressed_size {
-                return Err(CORRUPT);
-            }
+            verify_padding = expected.is_none() && decoder.total_in() < compressed_size;
             bytes
         };
         // Reuse padding that may be the beginning of another member; retain no raw payload.
@@ -455,7 +465,29 @@ impl<'a> RemoteZip<'a> {
             let bytes = window[payload_end..].to_vec();
             self.remember(Window { offset: end, bytes });
         }
+        if verify_padding {
+            // Stored member coordinates lack the directory CRC. Verify the
+            // descriptor after the payload before accepting alignment bytes.
+            let descriptor = self.read(end, end.saturating_add(24).min(limit))?;
+            verify_descriptor(&descriptor, compressed_size, &bytes)?;
+        }
         Ok(bytes)
+    }
+}
+
+fn verify_descriptor(data: &[u8], compressed: u64, bytes: &[u8]) -> Result<()> {
+    let crc = crc32fast::hash(bytes);
+    let size = bytes.len() as u64;
+    let matches = |d: &[u8]| {
+        d.len() >= 12
+            && u32_at(d, 0) == crc
+            && ((u64::from(u32_at(d, 4)) == compressed && u64::from(u32_at(d, 8)) == size)
+                || (d.len() >= 20 && u64_at(d, 4) == compressed && u64_at(d, 12) == size))
+    };
+    if matches(data) || data.strip_prefix(b"PK\x07\x08").is_some_and(matches) {
+        Ok(())
+    } else {
+        Err(CORRUPT)
     }
 }
 
@@ -679,7 +711,7 @@ fn parse_directory(
         let (header, rest) = cd.split_at_checked(46).ok_or(CORRUPT)?;
         if !header.starts_with(b"PK\x01\x02")
             || u16_at(header, 8) & 1 != 0
-            || u16_at(header, 34) != 0
+            || !matches!(u16_at(header, 34), 0 | u16::MAX)
         {
             return Err(CORRUPT);
         }
@@ -692,14 +724,23 @@ fn parse_directory(
         cd = rest.get(u16_at(header, 32) as usize..).ok_or(CORRUPT)?;
         let (size, compressed_size, offset) =
             (u32_at(header, 24), u32_at(header, 20), u32_at(header, 42));
-        let mut extra = if [size, compressed_size, offset].contains(&u32::MAX) {
-            zip64_extra(extra)?
+        let disk_sentinel = u16_at(header, 34) == u16::MAX;
+        let mut extra = zip64_extra(extra)?;
+        // Some writers emit the complete tuple even without 32-bit sentinels.
+        let (size, compressed_size, offset) = if extra.len() >= 24 {
+            let fields = (u64_at(extra, 0), u64_at(extra, 8), u64_at(extra, 16));
+            extra = &extra[24..];
+            fields
         } else {
-            &[]
+            (
+                zip64_value(&mut extra, size)?,
+                zip64_value(&mut extra, compressed_size)?,
+                zip64_value(&mut extra, offset)?,
+            )
         };
-        let size = zip64_value(&mut extra, size)?;
-        let compressed_size = zip64_value(&mut extra, compressed_size)?;
-        let offset = zip64_value(&mut extra, offset)?;
+        if disk_sentinel && extra.get(..4) != Some(&[0; 4]) {
+            return Err(CORRUPT);
+        }
         if size > i64::MAX as u64
             || offset
                 .checked_add(30)
@@ -708,6 +749,7 @@ fn parse_directory(
         {
             return Err(CORRUPT);
         }
+        let name = &name[name.iter().take_while(|&&byte| byte == b'/').count()..];
         let path = entry_name(name, u16_at(header, 8) & (1 << 11) != 0)?;
         let unix_type = u32_at(header, 38) >> 28;
         if (header[5] == 3 && !matches!(unix_type, 0 | 8))

@@ -97,13 +97,8 @@ pub(crate) fn extract_preview(
             let Some((png, first)) = read_three_mf_plate(root, asset, inspector)? else {
                 return Ok(Preview::NotApplicable);
             };
-            (
-                "3mf_plate",
-                "3mf_plate",
-                png,
-                ImageFormat::Png,
-                i64::from(first),
-            )
+            let format = preview_format(&png)?;
+            ("3mf_plate", "3mf_plate", png, format, i64::from(first))
         }
         "lys" => {
             if asset.size > LYCHEE_LIMIT {
@@ -134,11 +129,7 @@ pub(crate) fn extract_preview(
     cache_preview(db, cache, (origin, key), &bytes, format, rank).map_err(Into::into)
 }
 
-pub(crate) fn remote_thumbnail(
-    db: &Database,
-    cache: &Path,
-    bytes: &[u8],
-) -> Result<Preview, IpcError> {
+pub(crate) fn preview_format(bytes: &[u8]) -> Result<ImageFormat, IpcError> {
     let format = image::guess_format(bytes).map_err(corrupt)?;
     if !matches!(
         format,
@@ -146,6 +137,15 @@ pub(crate) fn remote_thumbnail(
     ) {
         return Err(IpcError::CorruptMeshOrAsset);
     }
+    Ok(format)
+}
+
+pub(crate) fn remote_thumbnail(
+    db: &Database,
+    cache: &Path,
+    bytes: &[u8],
+) -> Result<Preview, IpcError> {
+    let format = preview_format(bytes)?;
     cache_preview(
         db,
         cache,
@@ -168,7 +168,7 @@ pub(crate) fn remote_preview(
         "3mf" => (
             ("3mf_plate", "3mf_plate"),
             bytes,
-            ImageFormat::Png,
+            preview_format(bytes)?,
             i64::from(first_plate),
         ),
         "lys_png" => (("lys_preview", "lys_preview"), bytes, ImageFormat::Png, 0),
@@ -282,31 +282,77 @@ pub(crate) fn ignored_name(filename: &str) -> bool {
     })
 }
 
-pub(crate) fn plate_number(name: &str) -> Option<u32> {
-    name.strip_prefix("Metadata/plate_")?
-        .strip_suffix(".png")?
-        .parse()
-        .ok()
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PreviewRank {
+    FirstPlate,
+    Plate(u32),
+    Thumbnail(usize),
+}
+
+pub(crate) fn preview_rank(name: &str) -> Option<PreviewRank> {
+    let name = name.trim_start_matches('/');
+    const PREFIX: &str = "Metadata/plate_";
+    if let Some(number) = name
+        .split_at_checked(PREFIX.len())
+        .filter(|(prefix, _)| prefix.eq_ignore_ascii_case(PREFIX))
+        .and_then(|(_, suffix)| suffix.rsplit_once('.'))
+        .filter(|(_, ext)| ext.eq_ignore_ascii_case("png"))
+        .and_then(|(digits, _)| digits.parse::<u32>().ok())
+    {
+        return Some(if number == 1 {
+            PreviewRank::FirstPlate
+        } else {
+            PreviewRank::Plate(number)
+        });
+    }
+    [
+        "Auxiliaries/.thumbnails/thumbnail_3mf.png",
+        "Metadata/thumbnail.png",
+        "Metadata/thumbnail.jpg",
+        "Metadata/thumbnail.jpeg",
+        "Thumbnails/thumbnail.png",
+        "3D/Metadata/thumbnail.png",
+        "Auxiliaries/.thumbnails/thumbnail_middle.png",
+    ]
+    .iter()
+    .position(|path| name.eq_ignore_ascii_case(path))
+    .map(PreviewRank::Thumbnail)
+}
+
+#[test]
+fn three_mf_preview_order_is_numeric_then_vendor_priority() {
+    let names = [
+        "/METADATA/Plate_1.PNG",
+        "Metadata/plate_2.png",
+        "Metadata/plate_10.png",
+        "/Auxiliaries/.thumbnails/thumbnail_3mf.png",
+        "Metadata/thumbnail.png",
+        "Metadata/thumbnail.jpg",
+        "Metadata/thumbnail.jpeg",
+        "Thumbnails/thumbnail.png",
+        "3D/Metadata/thumbnail.png",
+        "Auxiliaries/.thumbnails/thumbnail_middle.png",
+    ];
+    let ranks = names.map(|name| preview_rank(name).unwrap());
+    assert!(ranks.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(preview_rank("Metadata/../thumbnail.png").is_none());
 }
 
 pub(crate) fn plate(reader: impl Read + Seek) -> Result<Option<(Vec<u8>, bool)>, IpcError> {
     let mut zip = ZipArchive::new(reader).map_err(corrupt)?;
-    let name = zip
+    let choice = zip
         .file_names()
-        .filter_map(|name| {
-            let num = plate_number(name)?;
-            Some((num != 1, num, name))
-        })
+        .filter_map(|name| Some((preview_rank(name)?, name)))
         .min()
-        .map(|(_, _, name)| name.to_owned());
-    let Some(name) = name else {
+        .map(|(rank, name)| (rank, name.to_owned()));
+    let Some((rank, name)) = choice else {
         return Ok(None);
     };
     let entry = zip.by_name(&name).map_err(corrupt)?;
     let size = entry.size();
     Ok(Some((
         read_bounded(entry, size, IMAGE_LIMIT)?,
-        name == "Metadata/plate_1.png",
+        rank == PreviewRank::FirstPlate,
     )))
 }
 
