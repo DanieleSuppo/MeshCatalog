@@ -95,7 +95,7 @@ pub(crate) fn write_dropbox_delta(
             }
         }
         let coverage = WalkCoverage::default();
-        let grouping = group(&entries, &coverage, &BTreeSet::new(), |path| {
+        let grouping = group(&entries, &coverage, |path| {
             history.get(path).is_some_and(|model| model.pack)
         });
         write_groups_in(&tx, source_id, &grouping, &entries, &history)?;

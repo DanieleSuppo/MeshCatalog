@@ -23,9 +23,8 @@ use crate::{
     },
     db::{
         writer::{
-            cached_analysis, finish_scan, legacy_root_children, refresh_source_folders,
-            scan_history, write_analysis, write_groups, write_inventory_batch, write_previews,
-            FileAnalysis, ModelHistory,
+            cached_analysis, finish_scan, refresh_source_folders, scan_history, write_analysis,
+            write_groups, write_inventory_batch, write_previews, FileAnalysis, ModelHistory,
         },
         Database,
     },
@@ -256,13 +255,7 @@ fn run<S: PipelineSink>(
             }
             if !cancel.is_cancelled() {
                 let recorded = std::mem::take(&mut inventory.recorded);
-                let legacy =
-                    if coverage.incomplete && history.get("").is_some_and(|model| model.pack) {
-                        legacy_root_children(db, source_id)?
-                    } else {
-                        BTreeSet::new()
-                    };
-                let grouping = group(&recorded, &coverage, &legacy, |path| {
+                let grouping = group(&recorded, &coverage, |path| {
                     history.get(path).is_some_and(|model| model.pack)
                 });
                 inventory.progress(inventory.stats.files_indexed);

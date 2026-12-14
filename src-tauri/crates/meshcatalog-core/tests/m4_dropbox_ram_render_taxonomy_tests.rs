@@ -220,7 +220,7 @@ fn opt_in_renders_one_uncovered_mesh_per_model_and_persists_only_sprites() {
         "plate",
     );
     let lychee = f.zip(
-        "/Remote/Lychee/scene.lys",
+        "/Remote/Resin_Figure/scene.lys",
         &[("preview.png", &cover)],
         "lychee",
     );
@@ -239,7 +239,7 @@ fn opt_in_renders_one_uncovered_mesh_per_model_and_persists_only_sprites() {
             plate,
             lychee,
             file(
-                "/Remote/Lychee/lychee_part.stl",
+                "/Remote/Resin_Figure/lychee_part.stl",
                 STL.len() as u64,
                 Some("lychee-mesh"),
             ),
@@ -532,6 +532,200 @@ fn range_zip_move_preserves_file_ids_previews_references_and_both_tag_edits() {
         assert_eq!(updated_uris, 4);
         Ok(())
     }).unwrap();
+    assert_eq!(
+        *f.client.calls.lock().unwrap(),
+        [Call::Continue("cursor".into())]
+    );
+}
+
+#[test]
+fn empty_dropbox_delta_repairs_historical_resin_category_pack() {
+    let f = Fixture::new();
+    let category = "/Remote/02 - Resina";
+    f.inventory(
+        f.source,
+        vec![
+            DropboxEntry::Folder(path(category)),
+            DropboxEntry::Folder(path("/Remote/02 - Resina/Collections")),
+        ],
+    );
+    let models = [
+        ("Elven_Knight.3mf", "a", "fantasy", Some(false)),
+        ("Space_Mech.3mf", "b", "scifi", Some(true)),
+        ("Zombie_Horror.3mf", "c", "horror", None),
+    ];
+    // Seed the historical grouping directly, so setup cannot depend on the current heuristic.
+    let pack_fingerprint = dropbox_fingerprint(
+        "folder_pack",
+        models.map(|(_, hash, ..)| (Some(hash.repeat(64)), 100)),
+    )
+    .unwrap();
+    let original_files = f.db.with_writer(|conn| {
+        let folder: i64 = conn.query_row("SELECT id FROM folders WHERE source_id=?1 AND rel_path='02 - Resina'", [f.source], |r| r.get(0))?;
+        let pack: i64 = conn.query_row(
+            "INSERT INTO models(source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,
+                                fingerprint,primary_ext,file_count,total_bytes,updated_at)
+             VALUES (?1,?2,'folder_pack',?3,'02 - Resina','02 - Resina',?4,'3mf',3,300,1)
+             RETURNING id", params![f.source, folder, format!("dropbox://{category}"), pack_fingerprint], |r| r.get(0))?;
+        conn.execute(
+            "INSERT INTO fingerprint_overrides(fingerprint,tag_id,updated_at)
+             SELECT ?1 || ':' || json_array(s.account_id,lower(s.root_uri)),t.id,1 FROM tags t CROSS JOIN sources s WHERE s.id=?2 AND t.facet='category' AND t.slug='miniature'", params![pack_fingerprint, f.source])?;
+        let mut files = Vec::new();
+        for (name, hash, _, override_value) in models {
+            let hash = hash.repeat(64);
+            let thumb: i64 = conn.query_row(
+                "INSERT INTO thumbnails(cache_key,rel_webp_path,origin,width,height,created_at)
+                 VALUES (?1,?1 || '.webp','3mf_plate',256,256,1) RETURNING id", [&hash], |r| r.get(0))?;
+            let rev = format!("rev-{name}");
+            let id: i64 = conn.query_row(
+                "INSERT INTO files(model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,
+                                   size_bytes,content_hash,dropbox_rev,thumb_id,index_pass,preview_state)
+                 VALUES (?1,?2,?3,?4,?5,?5,'3mf','dropbox_remote',100,?6,?7,?8,2,'extracted') RETURNING id",
+                params![pack, f.source, folder, format!("dropbox://{category}/{name}"), name, hash, rev, thumb], |r| r.get(0))?;
+            if let Some(excluded) = override_value {
+                assert_eq!(conn.execute(
+                    "INSERT INTO fingerprint_overrides(fingerprint,tag_id,is_excluded,updated_at)
+                     SELECT ?1 || ':' || json_array(s.account_id,lower(s.root_uri)),t.id,?2,2 FROM tags t CROSS JOIN sources s WHERE s.id=?3 AND t.facet='category' AND t.slug='functional'",
+                    params![format!("dropbox:{hash}"), excluded, f.source],
+                )?, 1);
+            }
+            files.push((id, thumb, hash, rev, 2_i64, "extracted".to_owned()));
+        }
+        conn.execute("UPDATE models SET primary_file_id=?2,hero_thumb_id=?3 WHERE id=?1", params![pack, files[0].0, files[0].1])?;
+        Ok(files)
+    }).unwrap();
+    let overrides = || {
+        f.db.with_reader(|conn| {
+            let mut query = conn.prepare(
+                "SELECT fingerprint,tag_id,is_excluded,updated_at FROM fingerprint_overrides
+                 ORDER BY fingerprint,tag_id",
+            )?;
+            let rows = query.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, bool>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+    };
+    let original_overrides = overrides();
+    assert_eq!(original_overrides.len(), 3);
+
+    f.client.calls.lock().unwrap().clear();
+    f.client
+        .pages
+        .lock()
+        .unwrap()
+        .push_back(Ok(DropboxListPage {
+            entries: vec![],
+            cursor: "empty-delta".into(),
+            has_more: false,
+        }));
+    let mut sink = Sink::default();
+    run_dropbox_pass1(
+        &f.db,
+        f.source,
+        &f.connector,
+        &CancellationToken::new(),
+        &PauseGate::default(),
+        &mut sink,
+    )
+    .unwrap();
+    assert!(sink.0.is_empty(), "{:?}", sink.0);
+    let cursor =
+        f.db.with_reader(|conn| {
+            Ok(conn.query_row(
+                "SELECT cursor_token FROM sources WHERE id=?1",
+                [f.source],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(cursor, "empty-delta");
+
+    let current_files = || {
+        f.db.with_reader(|conn| {
+            let mut query = conn.prepare(
+                "SELECT id,thumb_id,content_hash,dropbox_rev,index_pass,preview_state FROM files
+                 WHERE source_id=?1 ORDER BY filename",
+            )?;
+            let rows = query.query_map([f.source], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?;
+            Ok(rows.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap()
+    };
+    assert_eq!(current_files(), original_files);
+    f.db.with_reader(|conn| {
+        let mut query = conn.prepare(
+            "SELECT m.raw_name,m.container_kind,d.rel_path,f.id,m.hero_thumb_id
+             FROM models m LEFT JOIN folders d ON d.id=m.folder_id
+             LEFT JOIN files f ON f.model_id=m.id AND f.id=m.primary_file_id
+             WHERE m.source_id=?1 ORDER BY m.raw_name",
+        )?;
+        let rows = query.query_map([f.source], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+            ))
+        })?;
+        let actual = rows.collect::<Result<Vec<_>, _>>()?;
+        let expected = models
+            .iter()
+            .zip(&original_files)
+            .map(|(&(name, ..), file)| {
+                (
+                    name.into(),
+                    "single_file".into(),
+                    Some("02 - Resina".into()),
+                    Some(file.0),
+                    Some(file.1),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        Ok(())
+    })
+    .unwrap();
+
+    f.metadata();
+    assert_eq!(current_files(), original_files);
+    assert_eq!(overrides(), original_overrides);
+    for ((name, hash, theme, override_value), original) in models.into_iter().zip(&original_files) {
+        let (model, fingerprint, hero) = f.model(name);
+        assert_eq!(fingerprint, Some(format!("dropbox:{}", hash.repeat(64))));
+        assert_eq!(hero, Some(original.1));
+        let actual_themes: Vec<_> = f
+            .tags(model, "auto")
+            .into_iter()
+            .filter(|(facet, _, _)| facet == "theme")
+            .collect();
+        assert_eq!(
+            actual_themes,
+            [("theme".into(), theme.into(), false)],
+            "{name}"
+        );
+        let expected_overrides: Vec<_> = override_value
+            .into_iter()
+            .map(|excluded| ("category".into(), "functional".into(), excluded))
+            .collect();
+        assert_eq!(f.tags(model, "user_override"), expected_overrides, "{name}");
+    }
     assert_eq!(
         *f.client.calls.lock().unwrap(),
         [Call::Continue("cursor".into())]

@@ -13,6 +13,7 @@ use crate::{
 };
 
 const MIB: u64 = 1024 * 1024;
+const VIEWER_WINDOW: u64 = 16 * MIB;
 pub(crate) const MIN_BUDGET_ARCHIVE: u64 = 500_000_000;
 // Include the Zip64 locator even with the longest possible EOCD comment.
 const TAIL: u64 = 65_536 + 22 + 20;
@@ -48,6 +49,7 @@ pub struct RemoteZipEntry {
     pub method: u16,
     crc: u32,
     directory_offset: u64,
+    name_len: u16,
     pub(crate) has_backslash: bool,
 }
 
@@ -66,6 +68,7 @@ pub struct RemoteZip<'a> {
     reader: &'a dyn RemoteRangeReader,
     remaining: u64,
     windows: Vec<Window>,
+    stream_window: u64,
     charge: Option<&'a dyn Fn(u64) -> std::result::Result<bool, IpcError>>,
 }
 
@@ -77,7 +80,10 @@ impl<'a> RemoteZip<'a> {
         } else {
             u64::MAX
         };
-        Self::for_viewer(reader, remaining)
+        Self {
+            stream_window: MIB,
+            ..Self::for_viewer(reader, remaining)
+        }
     }
 
     pub(crate) fn for_viewer(reader: &'a dyn RemoteRangeReader, remaining: u64) -> Self {
@@ -85,6 +91,7 @@ impl<'a> RemoteZip<'a> {
             reader,
             remaining,
             windows: Vec::new(),
+            stream_window: VIEWER_WINDOW,
             charge: None,
         }
     }
@@ -315,6 +322,18 @@ impl<'a> RemoteZip<'a> {
         )
     }
 
+    // Stop at the cached ZIP tail rather than allocating a second window to join it
+    // to the last network response. The first read must include the fixed header.
+    fn stream_end(&self, start: u64, end: u64, minimum: u64) -> u64 {
+        let end = start.saturating_add(self.stream_window).min(end);
+        self.windows
+            .iter()
+            .find(|w| w.offset > start && w.offset < end)
+            .map_or(end, |w| {
+                w.offset.max(start.saturating_add(minimum)).min(end)
+            })
+    }
+
     /// Parse a directory member without retaining either compressed or decompressed payloads.
     pub(crate) fn stream_entry<T, E: From<RemoteZipError>>(
         &mut self,
@@ -328,20 +347,33 @@ impl<'a> RemoteZip<'a> {
             Some(entry.size),
             max_bytes,
         )?;
-        let header_end = entry.offset.checked_add(30).ok_or(CORRUPT)?;
-        let header = self.read(entry.offset, header_end)?;
-        let header_len = local_header_len(&header, entry.method)?;
+        // Automatic Pass 3 shares this reader and must not prefetch against its Range budget.
+        // For the viewer, include the header and filename in the first payload request.
+        let first_len = if self.stream_window == VIEWER_WINDOW {
+            30 + u64::from(entry.name_len) + entry.compressed_size
+        } else {
+            30
+        };
+        let first_end = entry
+            .offset
+            .checked_add(first_len)
+            .ok_or(CORRUPT)?
+            .min(entry.directory_offset);
+        let first_end = self.stream_end(entry.offset, first_end, 30);
+        let mut window = self.read(entry.offset, first_end)?.into_owned();
+        let header_len = local_header_len(&window, entry.method)?;
         let start = entry.offset.checked_add(header_len as u64).ok_or(CORRUPT)?;
         let end = start
             .checked_add(entry.compressed_size)
             .filter(|&end| end <= entry.directory_offset)
             .ok_or(CORRUPT)?;
+        window.truncate((end - entry.offset) as usize);
         let mut input = EntryRange {
             zip: self,
-            offset: start,
+            offset: first_end.max(start),
             end,
-            window: Vec::new(),
-            consumed: 0,
+            consumed: header_len.min(window.len()),
+            window,
             error: None,
         };
         let result = if entry.method == 0 {
@@ -473,7 +505,9 @@ impl Read for EntryRange<'_, '_> {
 impl BufRead for EntryRange<'_, '_> {
     fn fill_buf(&mut self) -> io::Result<&[u8]> {
         if self.consumed == self.window.len() && self.offset < self.end {
-            let next = self.offset.saturating_add(MIB).min(self.end);
+            // Release the previous allocation before fetching another full window.
+            self.window = Vec::new();
+            let next = self.zip.stream_end(self.offset, self.end, 0);
             self.window = match self.zip.read(self.offset, next) {
                 Ok(bytes) => bytes.into_owned(),
                 Err(error) => {
@@ -694,6 +728,7 @@ fn parse_directory(
             method: u16_at(header, 10),
             crc: u32_at(header, 16),
             directory_offset,
+            name_len: u16_at(header, 28),
             has_backslash: name.contains(&b'\\'),
         });
     }

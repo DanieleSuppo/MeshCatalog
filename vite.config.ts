@@ -1,14 +1,18 @@
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   clearScreen: false,
   plugins: [react()],
+  // Use Three's ESM sources so Rollup can split the lazy viewport without raising the size budget.
+  resolve: command === 'build' ? { alias: [{ find: /^three$/, replacement: 'three/src/Three.js' }] } : undefined,
   build: {
     rollupOptions: {
       output: {
         manualChunks(id) {
-          if (id.includes('/node_modules/three/')) return 'three';
+          if (!id.includes('/node_modules/three/src/')) return;
+          if (/\/src\/(materials|objects|geometries|lights|cameras|scenes)\//.test(id)) return 'three-core';
+          if (id.endsWith('/Three.js')) return 'three';
         },
       },
     },
@@ -21,4 +25,4 @@ export default defineConfig({
       ignored: ['**/src-tauri/**'],
     },
   },
-});
+}));

@@ -273,8 +273,9 @@ export function App() {
   const [viewerFailures, setViewerFailures] = useState<ReadonlyArray<{ key: string; sourceId: number; relPath: string; message: string }>>([]);
   const reportViewerFailure = useCallback((file: FileCardDto, message: string) => {
     const key = `viewer:${file.id}:${message}`;
+    const relPath = file.relPath === file.filename ? file.uri : file.relPath;
     setViewerFailures(prev => prev.some(entry => entry.key === key)
-      ? prev : [...prev, { key, sourceId: file.sourceId, relPath: file.relPath, message }]);
+      ? prev : [...prev, { key, sourceId: file.sourceId, relPath, message }]);
   }, []);
   const readers = [settings, account, sources, tree, taxonomy, catalog];
   const visibleFailure = (failure?: ReadFailure) => failure && !hiddenFailures.has(failure) ? failure : undefined;

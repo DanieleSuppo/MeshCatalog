@@ -112,6 +112,8 @@ before(async () => {
   server = await createSsrTestServer([{ name: 'test-viewport', enforce: 'pre', transform(source, id) {
       if (id.endsWith('/src/components/ThreeViewport.tsx')) return 'await globalThis.__viewportChunk;\n' + source
         .replace("import { Canvas } from '@react-three/fiber';", 'const Canvas = globalThis.__testCanvas;')
+        // The mocked Canvas never mounts controls. Avoid loading Drei's CJS copy of Three alongside ESM.
+        .replace("import { OrbitControls } from '@react-three/drei';", 'const OrbitControls = () => null;')
         .replace('new WebGLRenderer(', 'new globalThis.__testRenderer(');
   } }]);
   await server.ssrLoadModule('/src/main.tsx');
@@ -377,13 +379,14 @@ test('QuickLook keeps the thumbnail with a locally dismissible 3D error', async 
 
 test('Inspector routes 3D terminal failures to the notice center and restores 2D', async () => {
   meshTooLarge = true;
+  meshOverrides = { relPath: 'disco.stl', uri: 'dropbox:///3D/02 - Resina/disco.stl' };
   try {
     button('Modelli / Pack').click();
     (await until(() => button('Astrolabio 0', $('main')), 'Select pack')).click();
     (await until(() => button('Carica vista 3D', $('#inspector')), 'Open 3D')).click();
     const center = await until(() => $('.scan-notice-center'), 'Failure reaches the notice center');
     assert.match(center.textContent, /supera il limite/i);
-    assert.ok(center.textContent.includes('disco.stl'), 'Notice carries the file path');
+    assert.ok(center.textContent.includes('02 - Resina/disco.stl'), 'Notice identifies the containing directory');
     assert.ok(center.textContent.includes('Atelier'), 'Notice carries the source name');
     assert.ok(button('Carica vista 3D', $('#inspector')), 'Inspector restores the 2D toggle');
     assert.equal($('#inspector canvas'), null);
@@ -399,6 +402,7 @@ test('Inspector routes 3D terminal failures to the notice center and restores 2D
     (await until(() => button('Astrolabio 1', $('main')), 'Select another model')).click();
   } finally {
     meshTooLarge = false;
+    meshOverrides = {};
   }
 });
 

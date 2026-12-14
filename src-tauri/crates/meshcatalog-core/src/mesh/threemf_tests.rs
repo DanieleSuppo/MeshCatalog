@@ -27,7 +27,7 @@ impl RemoteRangeReader for Ranges {
         self.0.len() as u64
     }
     fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, IpcError> {
-        assert!(end - start < 1024 * 1024);
+        assert!(end - start < 16 * 1024 * 1024);
         Ok(self.0[start as usize..=end as usize].to_vec())
     }
 }
@@ -183,6 +183,38 @@ fn remote_zip_member_errors_distinguish_unsupported_compression_and_size() {
         remote_zip_error(zip.extract(&entries[0], 100).unwrap_err()),
         IpcError::UnsupportedViewerFormat
     ));
+}
+
+#[test]
+fn viewer_combines_local_header_and_payload_in_bounded_range_windows() {
+    struct Logged {
+        bytes: Ranges,
+        calls: std::sync::Mutex<Vec<(u64, u64)>>,
+    }
+    impl RemoteRangeReader for Logged {
+        fn content_len(&self) -> u64 {
+            self.bytes.content_len()
+        }
+        fn read_range(&self, start: u64, end: u64) -> Result<Vec<u8>, IpcError> {
+            self.calls.lock().unwrap().push((start, end));
+            self.bytes.read_range(start, end)
+        }
+    }
+    const WINDOW: u64 = 16 * 1024 * 1024;
+    let xml = format!(
+        "<model><metadata>{}</metadata>{GEOMETRY}{JOB}",
+        "x".repeat(WINDOW as usize + 1024 * 1024)
+    );
+    let reader = Logged {
+        bytes: Ranges(archive(&[(ROOT, &xml)])),
+        calls: Default::default(),
+    };
+    let mut zip = RemoteZip::for_viewer(&reader, reader.content_len());
+    parse_remote_three_mf(&mut zip, 1, &CancellationToken::new()).unwrap();
+    let calls = reader.calls.lock().unwrap();
+    assert_eq!(calls.len(), 3, "tail and two payload windows: {calls:?}");
+    assert_eq!(calls[1], (0, WINDOW - 1));
+    assert_eq!(calls[2], (WINDOW, calls[0].0 - 1));
 }
 
 #[test]

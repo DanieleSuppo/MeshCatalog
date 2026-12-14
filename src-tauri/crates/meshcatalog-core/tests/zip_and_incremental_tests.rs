@@ -606,7 +606,7 @@ fn partial_walk_finalizes_visible_moves_without_borrowing_hidden_ids_or_fingerpr
 }
 
 #[test]
-fn partial_root_preserves_its_direct_pack_and_keeps_technical_children_separate() {
+fn partial_root_preserves_unobserved_files_and_keeps_technical_children_separate() {
     struct DenyRootFile;
     impl EntryMetadataInspector for DenyRootFile {
         fn inspect(&self, path: &Path) -> io::Result<EntryMetadata> {
@@ -621,12 +621,23 @@ fn partial_root_preserves_its_direct_pack_and_keeps_technical_children_separate(
     f.file("cover.png", b"image");
     f.file("STL/head.stl", b"head");
     scan(&f, &OsMetadataInspector);
-    let pack = model(&f, "Test library");
-    assert!(pack.1.is_some());
+    let part = model(&f, "part.stl");
     scan(&f, &DenyRootFile);
-    assert_eq!(model(&f, "Test library"), pack);
-    assert_eq!(count(&f, "SELECT count(*) FROM models"), 2);
-    assert_eq!(f.db.get_model_detail(pack.0).unwrap().files.len(), 2);
+    assert_eq!(model(&f, "part.stl"), part);
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM models WHERE container_kind='single_file'"
+        ),
+        2
+    );
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM files WHERE model_id IS NULL AND filename='cover.png'"
+        ),
+        1
+    );
     assert_eq!(
         count(
             &f,
@@ -637,7 +648,7 @@ fn partial_root_preserves_its_direct_pack_and_keeps_technical_children_separate(
 }
 
 #[test]
-fn a_partial_walk_preserves_legacy_root_ownership_until_full_regrouping() {
+fn partial_walk_repairs_enumerated_legacy_root_and_top_level_technical_folder() {
     struct DenyReadme;
     impl EntryMetadataInspector for DenyReadme {
         fn inspect(&self, path: &Path) -> io::Result<EntryMetadata> {
@@ -654,32 +665,72 @@ fn a_partial_walk_preserves_legacy_root_ownership_until_full_regrouping() {
     scan(&f, &OsMetadataInspector);
     f.db.with_writer(|db| {
         // Reproduce ownership written by the pre-change root absorption rule.
-        db.execute_batch("UPDATE models SET canonical_uri=(SELECT root_uri FROM sources),
+        db.execute_batch("UPDATE files SET model_id=(SELECT min(id) FROM models),folder_id=(SELECT id FROM folders WHERE rel_path=''),rel_path='STL/' || filename;
+            DELETE FROM models WHERE id<>(SELECT min(id) FROM models);
+            UPDATE models SET canonical_uri=(SELECT root_uri FROM sources),container_kind='folder_pack',
                 folder_id=(SELECT id FROM folders WHERE rel_path=''),raw_name='Test library',display_title='Test library';
-            UPDATE files SET folder_id=(SELECT id FROM folders WHERE rel_path=''),rel_path='STL/' || filename;
             DELETE FROM folders WHERE rel_path='STL';")?;
         Ok(())
     }).unwrap();
-    let legacy = model(&f, "Test library");
     scan(&f, &DenyReadme);
-    assert_eq!(model(&f, "Test library"), legacy);
-    assert_eq!(f.db.get_model_detail(legacy.0).unwrap().files.len(), 2);
-    assert_eq!(count(&f, "SELECT count(*) FROM models"), 1);
+    for pass in 0..2 {
+        assert_eq!(count(&f, "SELECT count(*) FROM models"), 2);
+        assert_eq!(count(&f, "SELECT count(*) FROM models m JOIN folders d ON m.folder_id=d.id WHERE d.rel_path='STL' AND container_kind='single_file' AND raw_name IN ('head.stl','body.stl') AND m.file_count=1"), 2);
+        if pass == 0 {
+            scan(&f, &OsMetadataInspector);
+        }
+    }
+}
+
+#[test]
+fn partial_walk_splits_a_former_leaf_but_preserves_an_incomplete_model() {
+    let f = Fixture::new();
+    for path in [
+        "02 - Resina/frontline+team.3mf",
+        "02 - Resina/US+army+in+Middle+EAST+2.3mf",
+        "02 - Resina/viet+nam+era+soldier.3mf",
+        "Dragon_Boss/head.stl",
+        "Dragon_Boss/body.stl",
+        "Dragon_Boss/Presupported/base.stl",
+    ] {
+        f.file(path, path.as_bytes());
+    }
     scan(&f, &OsMetadataInspector);
-    assert_eq!(
-        count(
-            &f,
-            "SELECT count(*) FROM models WHERE raw_name='Test library'"
-        ),
-        0
-    );
-    assert_eq!(
-        f.db.get_model_detail(model(&f, "STL").0)
-            .unwrap()
-            .files
-            .len(),
-        2
-    );
+    let dragon = model(&f, "Dragon_Boss");
+    let category = model(&f, "02 - Resina");
+    f.db.with_writer(|db| {
+        db.execute_batch("INSERT INTO thumbnails(cache_key,rel_webp_path,origin,frame_count,width,height,created_at)
+            SELECT 'key'||id, id||'.webp','3mf_plate',1,256,256,0 FROM files WHERE ext='3mf';
+            UPDATE files SET thumb_id=(SELECT id FROM thumbnails WHERE cache_key='key'||files.id),preview_state='extracted',index_pass=2 WHERE ext='3mf';")?;
+        Ok(())
+    }).unwrap();
+    let snapshot = || {
+        f.db.with_reader(|db| {
+        let mut stmt = db.prepare("SELECT id,thumb_id,content_hash,index_pass,preview_state FROM files WHERE ext='3mf' ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,String>(2)?,r.get::<_,i64>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?;
+        Ok(rows)
+    }).unwrap()
+    };
+    let before = snapshot();
+    f.file("02 - Resina/Fantasy/dragon.stl", b"new");
+    f.file("02 - Resina/Supported/hidden.stl", b"hidden");
+    struct Partial;
+    impl EntryMetadataInspector for Partial {
+        fn inspect(&self, path: &Path) -> io::Result<EntryMetadata> {
+            assert!(!path.ends_with("hidden.stl") && !path.ends_with("base.stl"));
+            let mut data = OsMetadataInspector.inspect(path)?;
+            if path.ends_with("Supported") || path.ends_with("Presupported") {
+                data.flags.file_attributes = 0x1000;
+            }
+            Ok(data)
+        }
+    }
+    scan(&f, &Partial);
+    assert_eq!(snapshot(), before);
+    assert_eq!(model(&f, "Dragon_Boss"), dragon);
+    assert_eq!(f.db.get_model_detail(dragon.0).unwrap().files.len(), 3);
+    assert!(f.db.get_model_detail(category.0).is_err());
+    assert_eq!(count(&f,"SELECT count(*) FROM files f JOIN models m ON m.id=f.model_id WHERE f.ext='3mf' AND m.container_kind='single_file' AND m.file_count=1 AND m.hero_thumb_id=f.thumb_id AND m.fingerprint=f.content_hash"),3);
 }
 
 #[test]

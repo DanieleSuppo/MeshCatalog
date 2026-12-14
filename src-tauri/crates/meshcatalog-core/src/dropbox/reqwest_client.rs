@@ -461,7 +461,12 @@ async fn read_content(
     if response.content_length().is_some_and(|length| length > max) {
         return Err(IpcError::MeshTooLargeBlocked.into());
     }
-    let mut bytes = Vec::new();
+    // Exact ranges have a validated length. Avoid geometric growth beyond the stream window.
+    let mut bytes = if is_range {
+        Vec::with_capacity(max.min(16 * 1024 * 1024) as usize)
+    } else {
+        Vec::new()
+    };
     while let Some(chunk) = content_step(response.chunk()).await? {
         if chunk.len() as u64 > max - bytes.len() as u64 {
             return Err(IpcError::MeshTooLargeBlocked.into());

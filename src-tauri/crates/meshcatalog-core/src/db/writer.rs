@@ -352,11 +352,6 @@ fn write_groups_in(
     for model in &grouping.models {
         let folder = folder_id(tx, source_id, model.folder)?;
         let uri = local_uri(&root, model.path);
-        let name = if model.path.is_empty() {
-            &source_name
-        } else {
-            model.name
-        };
         let primary = model.members[0];
         let id = upsert_model(
             tx,
@@ -365,7 +360,7 @@ fn write_groups_in(
             model.folder,
             model.kind,
             &uri,
-            name,
+            model.name,
             primary.ext,
             model.members.iter().any(|f| f.cloud),
         )?;
@@ -374,7 +369,7 @@ fn write_groups_in(
             let rel = if model.kind == "folder_pack" {
                 relative_to(model.path, member.path)
             } else {
-                member.name
+                relative_to(model.folder, member.path)
             };
             let file_id: i64 = tx.prepare_cached(
                     "UPDATE files SET model_id=?2, folder_id=?3, rel_path=?4 WHERE uri=?1 RETURNING id",
@@ -388,11 +383,16 @@ fn write_groups_in(
         model_ids.insert(id);
     }
     for member in &grouping.orphans {
-        let folder = folder_id(tx, source_id, parent_path(member.path))?;
+        // Images from absorbed technical directories must remain browsable in Files.
+        let mut parent = parent_path(member.path);
+        while grouping.folded.contains(parent) {
+            parent = parent_path(parent);
+        }
+        let folder = folder_id(tx, source_id, parent)?;
         let uri = local_uri(&root, member.path);
         let file_id: i64 = tx.prepare_cached(
                 "UPDATE files SET model_id=NULL, folder_id=?2, rel_path=?3 WHERE uri=?1 RETURNING id",
-            )?.query_row(params![uri, folder, member.name], |r| r.get(0))?;
+            )?.query_row(params![uri, folder, relative_to(parent, member.path)], |r| r.get(0))?;
         sync_file_fts(tx, file_id, None, member.name, member.path, member.ext)?;
     }
     for &id in &model_ids {
@@ -553,30 +553,6 @@ fn scan_history_in(conn: &Connection, source_id: i64) -> Result<ModelHistory, Ip
         );
     }
     Ok(history)
-}
-
-pub(crate) fn legacy_root_children(
-    db: &Database,
-    source_id: i64,
-) -> Result<BTreeSet<String>, IpcError> {
-    db.with_reader(|conn| {
-        let mut rows = conn.prepare(
-            "SELECT DISTINCT substr(f.rel_path,1,instr(f.rel_path,'/')-1)
-             FROM sources s JOIN models m ON m.canonical_uri=s.root_uri
-             JOIN files f ON f.model_id=m.id
-             WHERE s.id=?1 AND m.container_kind='folder_pack'
-               AND f.parent_archive_id IS NULL AND instr(f.rel_path,'/')>0",
-        )?;
-        let names = rows.query_map([source_id], |r| r.get::<_, String>(0))?;
-        let mut children = BTreeSet::new();
-        for name in names {
-            let name = name?;
-            if technical(&name) {
-                children.insert(WalkCoverage::key(&name));
-            }
-        }
-        Ok(children)
-    })
 }
 
 struct ScanFile {
@@ -1061,8 +1037,11 @@ fn sync_model(tx: &Transaction<'_>, root: &str, model: i64) -> rusqlite::Result<
         "WITH totals(n, bytes, cloud) AS (
             SELECT count(*), coalesce(sum(size_bytes),0), coalesce(max(storage_state='cloud_placeholder'),0)
             FROM files WHERE model_id=?1
-         ) UPDATE models SET file_count=n,total_bytes=bytes,has_cloud_placeholder=cloud FROM totals
-         WHERE id=?1 AND (file_count,total_bytes,has_cloud_placeholder) IS NOT (n,bytes,cloud)",
+         ) UPDATE models SET file_count=n,total_bytes=bytes,has_cloud_placeholder=cloud,
+             hero_thumb_id=CASE WHEN container_kind='single_file' AND n=1
+                 THEN (SELECT thumb_id FROM files WHERE id=primary_file_id)
+                 ELSE hero_thumb_id END
+         FROM totals WHERE id=?1 AND (file_count,total_bytes,has_cloud_placeholder) IS NOT (n,bytes,cloud)",
     )?.execute([model])?;
     sync_model_fts(tx, root, model, true)
 }
