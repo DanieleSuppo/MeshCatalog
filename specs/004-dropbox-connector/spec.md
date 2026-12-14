@@ -2,7 +2,7 @@
 
 **Feature Branch**: `004-dropbox-connector`  
 **Created**: 2026-12-02  
-**Status**: Draft  
+**Status**: Implemented  
 **Input**: Milestone M4 (`004-dropbox-connector`) — Connettore diretto Dropbox "Zero-Explosion" con autenticazione desktop sicura e scelta dell'ambito remoto da indicizzare, sincronizzazione iniziale e incrementale dell'albero cloud a zero consumo disco nella cartella sincronizzata locale, ispezione selettiva a distanza degli archivi `.zip` e dei pacchetti `.3mf` senza scaricamento completo, recupero selettivo delle miniature e copertine nella cache locale dedicata, interruttore opzionale per il rendering temporaneo in memoria volatile dei soli `.stl` cloud privi di foto, continuità semantica e identità tramite impronta cloud su spostamenti e rinomine, e navigazione unificata tra sorgenti locali e Dropbox con apertura 3D on-demand solo su attivazione esplicita.
 
 ---

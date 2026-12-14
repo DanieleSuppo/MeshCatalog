@@ -8,8 +8,8 @@
 | **M1** | Scheletro Tauri v2 + SQLite `FTS5` + Scanner Locale SSD & `.zip` | **Completata** |
 | **M2** | Thumbnailer Headless `wgpu` + Estrazione `.3mf`/`.lys` + Viewer 3D On-Demand | **Completata** |
 | **M3** | Motore Tassonomico Automatico + Smart Folder Preview + UI Completa | **Completata** |
-| **M4** | Connettore Dropbox "Zero-Explosion" (`OAuth PKCE` + `HTTP Range` ZIP) | Prossima |
-| **M5 (v2+)** | Duplicati, "Apri in Bambu Studio / Lychee", AI Vision Locale (CLIP/ONNX) | Futura |
+| **M4** | Connettore Dropbox "Zero-Explosion" (`OAuth PKCE` + `HTTP Range` ZIP) | **Completata** |
+| **M5 (v2+)** | Duplicati, "Apri in Bambu Studio / Lychee", AI Vision Locale (CLIP/ONNX) | Prossima |
 
 ---
 
