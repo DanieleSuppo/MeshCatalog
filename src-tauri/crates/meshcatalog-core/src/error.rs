@@ -19,6 +19,11 @@ pub enum IpcErrorCode {
     MeshTooLargeBlocked,
     CorruptMeshOrAsset,
     InvalidTag,
+    DropboxAuthRequired,
+    DropboxAuthFailed,
+    DropboxRateLimited,
+    DropboxNetworkError,
+    RemoteRangeUnsupported,
 }
 
 #[derive(Debug, Error)]
@@ -59,6 +64,16 @@ pub enum IpcError {
     CorruptMeshOrAsset,
     #[error("Tag non valido. Seleziona un valore del catalogo.")]
     InvalidTag,
+    #[error("Riautorizza Dropbox per accedere ai file remoti.")]
+    DropboxAuthRequired,
+    #[error("Autorizzazione Dropbox non riuscita. Controlla l’account e riprova.")]
+    DropboxAuthFailed,
+    #[error("Troppe richieste a Dropbox. Attendi e riprova.")]
+    DropboxRateLimited,
+    #[error("Dropbox non raggiungibile. Controlla la connessione e riprova.")]
+    DropboxNetworkError,
+    #[error("Dropbox non consente la lettura parziale di questo file. L’archivio non è stato scaricato.")]
+    RemoteRangeUnsupported,
 }
 
 impl IpcError {
@@ -82,6 +97,11 @@ impl IpcError {
             Self::MeshTooLargeBlocked => IpcErrorCode::MeshTooLargeBlocked,
             Self::CorruptMeshOrAsset => IpcErrorCode::CorruptMeshOrAsset,
             Self::InvalidTag => IpcErrorCode::InvalidTag,
+            Self::DropboxAuthRequired => IpcErrorCode::DropboxAuthRequired,
+            Self::DropboxAuthFailed => IpcErrorCode::DropboxAuthFailed,
+            Self::DropboxRateLimited => IpcErrorCode::DropboxRateLimited,
+            Self::DropboxNetworkError => IpcErrorCode::DropboxNetworkError,
+            Self::RemoteRangeUnsupported => IpcErrorCode::RemoteRangeUnsupported,
         }
     }
 }

@@ -1,6 +1,8 @@
 pub mod archive;
+pub mod config;
 pub mod contracts;
 pub mod db;
+pub mod dropbox;
 pub mod error;
 pub mod hasher;
 pub mod mesh;

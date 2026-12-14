@@ -19,6 +19,12 @@ pub(super) fn check(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn check_app_file(path: &Path) -> io::Result<()> {
+    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    check_directory(parent, &OsMetadataInspector)?;
+    check_file(path, &OsMetadataInspector)
+}
+
 fn check_file(path: &Path, guard: &impl EntryMetadataInspector) -> io::Result<()> {
     let entry = match guard.inspect(path) {
         Ok(entry) => entry,

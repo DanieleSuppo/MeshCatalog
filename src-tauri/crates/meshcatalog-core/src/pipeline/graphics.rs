@@ -1,24 +1,35 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
-    sync::{Condvar, Mutex, PoisonError},
+    sync::{atomic::AtomicBool, Condvar, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    run, FinishOutcome, IndexerProgressEvent, Inventory, Pass1Stats, PipelineSink, BATCH_SIZE,
+    archive_notice_path,
+    dropbox::{persist_auth_notice, RemoteContent},
+    run, IndexerProgressEvent, Inventory, Notices, Pass1Stats, PipelineSink, BATCH_SIZE,
 };
 use crate::{
-    contracts::{IndexerBatchUpdatedEvent, IndexerPass},
+    archive::remote_zip::RemoteZip,
+    contracts::{IndexerBatchUpdatedEvent, IndexerErrorEvent, IndexerPass},
     db::{
         assets::CatalogAsset,
-        writer::{apply_taxonomy_batch, count_pending_taxonomy, write_geometry, GeometryWrite},
+        writer::{
+            apply_taxonomy_batch, count_pending_taxonomy, refresh_source_folders, write_geometry,
+            GeometryWrite,
+        },
         Database,
     },
+    dropbox::account::DropboxConnector,
     error::IpcError,
-    mesh::{is_mesh_ext, is_sliced_3mf_name, parse_mesh, MeshError, AUTOMATIC_TRIANGLE_LIMIT},
+    mesh::{
+        is_mesh_ext, is_sliced_3mf_name, parse_mesh,
+        threemf::{parse_remote_three_mf, RemoteMeshError},
+        MeshError, NormalizedMesh, AUTOMATIC_TRIANGLE_LIMIT,
+    },
     scanner::{
         attr_guard::{CheckedReadError, EntryMetadataInspector},
         walker::WalkCoverage,
@@ -31,6 +42,7 @@ use crate::{
 };
 
 pub const AUTOMATIC_BYTE_LIMIT: u64 = 104_857_600;
+pub const DROPBOX_GEOMETRY_LABEL: &str = "Passata 3/3 — Rendering RAM modelli cloud";
 const GEOMETRY_LABEL: &str = "Passata 3/3 — Geometria e rendering";
 pub const TAXONOMY_LABEL: &str = "Passata 2/3 — Classificazione automatica";
 pub(super) const TWO_PASS_TAXONOMY_LABEL: &str = "Passata 2/2 — Classificazione automatica";
@@ -169,27 +181,12 @@ pub fn run_graphics_scan(
         true,
         |inventory, root, grouped| {
             let coverage = grouped.coverage;
-            let mut outcome = inventory.finish(root, inspector, control, grouped)?;
+            let outcome = inventory.finish(root, inspector, control, grouped)?;
             if !outcome.unavailable && control.wait() {
-                inventory.previews(
-                    root,
-                    graphics.cache,
-                    coverage,
-                    inspector,
-                    control,
-                    &mut outcome,
-                )?;
-                run_geometry(
-                    inventory,
-                    root,
-                    coverage,
-                    inspector,
-                    control,
-                    &graphics,
-                    &mut outcome,
-                )?;
+                inventory.previews(root, graphics.cache, coverage, inspector, control)?;
+                run_geometry(inventory, root, coverage, inspector, control, &graphics)?;
                 if !coverage.incomplete && !cancel.is_cancelled() {
-                    inventory.prune_cache(graphics.cache, &mut outcome)?;
+                    inventory.prune_cache(graphics.cache)?;
                 }
             }
             Ok(outcome)
@@ -219,17 +216,10 @@ pub fn run_pending_passes(
         stats: Pass1Stats::default(),
         current_item: String::new(),
         graphics_scan: true,
+        notices: Notices::default(),
     };
     let coverage = WalkCoverage::default();
-    let mut outcome = FinishOutcome::default();
-    inventory.previews(
-        &root,
-        graphics.cache,
-        &coverage,
-        inspector,
-        control,
-        &mut outcome,
-    )?;
+    inventory.previews(&root, graphics.cache, &coverage, inspector, control)?;
     run_geometry(
         &mut inventory,
         &root,
@@ -237,7 +227,6 @@ pub fn run_pending_passes(
         inspector,
         control,
         &graphics,
-        &mut outcome,
     )?;
     inventory.stats.cancelled = cancel.is_cancelled();
     Ok(inventory.stats)
@@ -250,7 +239,6 @@ fn run_geometry<S: PipelineSink>(
     inspector: &impl EntryMetadataInspector,
     control: FlowControl<'_>,
     graphics: &GraphicsPasses<'_>,
-    outcome: &mut FinishOutcome,
 ) -> Result<(), IpcError> {
     let assets: Vec<_> = inventory
         .db
@@ -301,7 +289,7 @@ fn run_geometry<S: PipelineSink>(
             let _guard = inventory.db.lock_thumbnail_writes()?;
             compute_geometry(inventory.db, root, &asset, inspector, graphics)
                 .map(|result| {
-                    let saved = (result.thumb.is_some(), result.error.clone());
+                    let saved = (result.thumb.is_some(), geometry_warning(&result));
                     write_geometry(inventory.db, &asset, result)?;
                     Ok::<_, IpcError>(saved)
                 })
@@ -312,7 +300,9 @@ fn run_geometry<S: PipelineSink>(
             geometry_written = true;
             visible |= new_thumb;
             if let Some(issue) = issue {
-                inventory.report_error(root, &asset.local_path, issue, outcome);
+                let path = archive_notice_path(&asset)
+                    .unwrap_or_else(|| root.join(&asset.local_path).to_string_lossy().into_owned());
+                inventory.report_error(path, issue)?;
             }
             changed.extend(asset.model_id);
             unreported += 1;
@@ -362,6 +352,232 @@ fn run_geometry<S: PipelineSink>(
     Ok(())
 }
 
+pub fn run_dropbox_pass3(
+    db: &Database,
+    source_id: i64,
+    connector: &DropboxConnector,
+    cancel: &CancellationToken,
+    sink: &mut impl PipelineSink,
+    graphics: GraphicsPasses<'_>,
+    enabled: &AtomicBool,
+) -> Result<(), IpcError> {
+    let (root, account, _) = db.dropbox_scan_state(source_id)?;
+    let content = RemoteContent {
+        connector,
+        account: &account,
+        root: &root,
+        cancel,
+        pause: graphics.gate,
+        enabled: Some(enabled),
+    };
+    if !content.ready() {
+        return Ok(());
+    }
+    let assets = db.pending_dropbox_geometry(source_id)?;
+    let models = assets.chunk_by(|a, b| a.model_id == b.model_id);
+    let total = models.clone().count() as u64;
+    let mut changed = false;
+    let mut notices = Notices::default();
+    for (processed, assets) in models.enumerate() {
+        if !content.ready() {
+            break;
+        }
+        let progress = |processed, current_item| IndexerProgressEvent {
+            source_id,
+            pass: IndexerPass::Geometry,
+            phase_label: DROPBOX_GEOMETRY_LABEL.into(),
+            processed,
+            total,
+            current_item,
+            is_paused: None,
+        };
+        let mut candidate = None;
+        for asset in assets {
+            if !is_mesh_ext(&asset.ext) || is_sliced_3mf_name(&asset.ext, &asset.filename) {
+                continue;
+            }
+            if asset.size > AUTOMATIC_BYTE_LIMIT {
+                write_geometry(db, asset, oversized_geometry())?;
+                changed = true;
+            } else if candidate
+                .is_none_or(|current: &CatalogAsset| service_part(current) && !service_part(asset))
+            {
+                candidate = Some(asset);
+            }
+        }
+        let first = &assets[0];
+        let item = candidate.unwrap_or(first).rel_path.clone();
+        sink.progress(progress(processed as u64, item.clone()));
+        if let Some(asset) = candidate {
+            if !content.ready() {
+                break;
+            }
+            let input = load_cloud_geometry(db, &content, asset);
+            if !content.enabled() {
+                break;
+            }
+            let notice_path =
+                archive_notice_path(asset).unwrap_or_else(|| asset.local_path.clone());
+            let (result, guard) = match input {
+                Ok((mesh, key)) => {
+                    let guard = db.lock_thumbnail_writes()?;
+                    (
+                        rendered_geometry(db, asset, &graphics, &mesh, key),
+                        Some(guard),
+                    )
+                }
+                Err(RemoteMeshError::Ipc(
+                    err @ (IpcError::DropboxAuthRequired
+                    | IpcError::DropboxNetworkError
+                    | IpcError::DropboxRateLimited),
+                )) => {
+                    let event = IndexerErrorEvent {
+                        source_id,
+                        message: err.to_string(),
+                        path: Some(notice_path),
+                        recoverable: true,
+                        notice_id: None,
+                    };
+                    if matches!(err, IpcError::DropboxAuthRequired) {
+                        persist_auth_notice(db, event, sink)?;
+                    } else {
+                        notices.report(db, event, sink)?;
+                    }
+                    break;
+                }
+                Err(RemoteMeshError::Mesh(
+                    err @ (MeshError::TriangleLimit(_) | MeshError::TooLarge | MeshError::Corrupt),
+                )) => (mesh_error_geometry(err), None),
+                Err(err) => (
+                    GeometryWrite {
+                        state: "failed",
+                        metrics: None,
+                        error: Some(err.to_string()),
+                        thumb: None,
+                    },
+                    None,
+                ),
+            };
+            let warning = geometry_warning(&result);
+            write_geometry(db, asset, result)?;
+            drop(guard);
+            if let Some(message) = warning {
+                notices.report(
+                    db,
+                    IndexerErrorEvent {
+                        source_id,
+                        message,
+                        path: Some(notice_path),
+                        recoverable: true,
+                        notice_id: None,
+                    },
+                    sink,
+                )?;
+            }
+        }
+        changed = true;
+        sink.batch_updated(IndexerBatchUpdatedEvent {
+            source_id,
+            updated_model_ids: first.model_id.into_iter().collect(),
+            updated_folder_ids: Vec::new(),
+        });
+        sink.progress(progress(processed as u64 + 1, item));
+    }
+    if changed {
+        sink.batch_updated(IndexerBatchUpdatedEvent {
+            source_id,
+            updated_model_ids: Vec::new(),
+            updated_folder_ids: refresh_source_folders(db, source_id)?,
+        });
+    }
+    Ok(())
+}
+
+fn service_part(asset: &CatalogAsset) -> bool {
+    asset
+        .filename
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| {
+            [
+                "service", "spacer", "pin", "peg", "screw", "test", "vite", "perno",
+            ]
+            .iter()
+            .any(|name| word.eq_ignore_ascii_case(name))
+        })
+}
+
+fn load_cloud_geometry(
+    db: &Database,
+    content: &RemoteContent<'_>,
+    asset: &CatalogAsset,
+) -> Result<(NormalizedMesh, String), RemoteMeshError> {
+    let parse = |bytes: Vec<u8>| {
+        let mesh = parse_mesh(&asset.ext, &bytes, AUTOMATIC_TRIANGLE_LIMIT)?;
+        Ok::<_, RemoteMeshError>((mesh, geometry_key(&asset.ext, &bytes)))
+    };
+    if asset.is_archive_entry() || asset.ext == "3mf" {
+        let reader = content.reader(asset)?;
+        let charge = |bytes| asset.charge_archive_bytes(db, bytes);
+        let mut zip = RemoteZip::for_indexing(&reader).with_charge(&charge);
+        if asset.is_archive_entry() {
+            return parse(asset.extract_remote(&mut zip)?);
+        }
+        let mesh = parse_remote_three_mf(&mut zip, AUTOMATIC_TRIANGLE_LIMIT, content.cancel)?;
+        let key = format!(
+            "wgpu_v2:dropbox_3mf:{}",
+            asset.remote_stamp()?.ok_or(IpcError::CorruptMeshOrAsset)?
+        );
+        return Ok((mesh, key));
+    }
+    let revision = asset
+        .dropbox_rev
+        .as_deref()
+        .filter(|rev| !rev.is_empty())
+        .ok_or(IpcError::CorruptMeshOrAsset)?;
+    let selector = format!("rev:{revision}");
+    let bytes = content.request(|access| {
+        content
+            .connector
+            .client()
+            .download(access, &selector, asset.size, content.cancel)
+    })?;
+    if bytes.len() as u64 != asset.size {
+        return Err(IpcError::CorruptMeshOrAsset.into());
+    }
+    parse(bytes)
+}
+
+fn geometry_warning(result: &GeometryWrite) -> Option<String> {
+    match result.state {
+        "skipped_size" | "skipped_triangles" => None,
+        _ => result.error.clone(),
+    }
+}
+
+fn oversized_geometry() -> GeometryWrite {
+    GeometryWrite {
+        state: "skipped_size",
+        metrics: None,
+        error: Some("La mesh supera il limite automatico di 100 MiB.".into()),
+        thumb: None,
+    }
+}
+
+fn mesh_error_geometry(err: MeshError) -> GeometryWrite {
+    let (state, error) = match err {
+        MeshError::Unsupported => ("not_applicable", None),
+        MeshError::TooLarge => ("skipped_size", Some(err.to_string())),
+        MeshError::TriangleLimit(_) => ("skipped_triangles", Some(err.to_string())),
+        MeshError::Corrupt => ("failed", Some(err.to_string())),
+    };
+    GeometryWrite {
+        state,
+        metrics: None,
+        error,
+        thumb: None,
+    }
+}
+
 fn compute_geometry(
     db: &Database,
     root: &Path,
@@ -381,9 +597,7 @@ fn compute_geometry(
     }
     let sliced = is_sliced_3mf_name(&asset.ext, &asset.filename);
     if !sliced && asset.size > AUTOMATIC_BYTE_LIMIT {
-        result.state = "skipped_size";
-        result.error = Some("La mesh supera il limite automatico di 100 MiB.".into());
-        return Some(result);
+        return Some(oversized_geometry());
     }
     let input = if sliced {
         asset.check_container(root, inspector).map(|_| None)
@@ -403,34 +617,47 @@ fn compute_geometry(
     };
     let mesh = match parse_mesh(&asset.ext, &bytes, AUTOMATIC_TRIANGLE_LIMIT) {
         Ok(mesh) => mesh,
-        Err(MeshError::Unsupported) => return Some(result),
-        Err(err) => {
-            result.state = if matches!(err, MeshError::TriangleLimit(_)) {
-                "skipped_triangles"
-            } else {
-                "failed"
-            };
-            result.error = Some(err.to_string());
-            return Some(result);
-        }
+        Err(err) => return Some(mesh_error_geometry(err)),
     };
-    result.metrics = Some((mesh.triangle_count(), mesh.bbox_mm()));
-    result.state = "done";
-    if asset.has_thumbnail {
-        return Some(result);
-    }
-    let axes = ThumbnailAxes::for_extension(&asset.ext);
-    let hash = blake3::Hasher::new_derive_key(match axes {
+    let key = if asset.has_thumbnail {
+        String::new()
+    } else {
+        geometry_key(&asset.ext, &bytes)
+    };
+    drop(bytes);
+    Some(rendered_geometry(db, asset, graphics, &mesh, key))
+}
+
+fn geometry_key(ext: &str, bytes: &[u8]) -> String {
+    let hash = blake3::Hasher::new_derive_key(match ThumbnailAxes::for_extension(ext) {
         ThumbnailAxes::YUp => "MeshCatalog wgpu v2 Y-up",
         ThumbnailAxes::ZUp => "MeshCatalog wgpu v2 Z-up",
     })
-    .update(&bytes)
+    .update(bytes)
     .finalize();
-    let key = format!("wgpu_v2:{}", hash.to_hex());
-    drop(bytes);
+    format!("wgpu_v2:{}", hash.to_hex())
+}
+
+fn rendered_geometry(
+    db: &Database,
+    asset: &CatalogAsset,
+    graphics: &GraphicsPasses<'_>,
+    mesh: &NormalizedMesh,
+    key: String,
+) -> GeometryWrite {
+    let mut result = GeometryWrite {
+        state: "done",
+        metrics: Some((mesh.triangle_count(), mesh.bbox_mm())),
+        error: None,
+        thumb: None,
+    };
+    if asset.has_thumbnail {
+        return result;
+    }
+    let axes = ThumbnailAxes::for_extension(&asset.ext);
     match lookup_cached_image(db, graphics.cache, &key) {
         Ok(Some(image)) => result.thumb = Some(image),
-        Ok(None) => match graphics.renderer.render_four_angles_with_axes(&mesh, axes) {
+        Ok(None) => match graphics.renderer.render_four_angles_with_axes(mesh, axes) {
             Ok(pixels) => match store_rgba(graphics.cache, key, &pixels, 4) {
                 Ok(image) => result.thumb = Some(image),
                 Err(err) => {
@@ -452,5 +679,5 @@ fn compute_geometry(
             result.error = Some(err.to_string());
         }
     }
-    Some(result)
+    result
 }

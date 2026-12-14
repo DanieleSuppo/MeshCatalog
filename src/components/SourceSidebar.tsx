@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { userMessage } from '../api/useCatalogRead';
-import type { FacetKey, FolderTreeNode, SearchQuery, SearchResultPage, SourceDto, SourceFilter, TaxonomyTagDto } from '../types/catalog';
+import type { DropboxAccountStatusDto, FacetKey, FolderTreeNode, SearchQuery, SearchResultPage, SourceDto, SourceFilter, TaxonomyTagDto } from '../types/catalog';
 import { facetGroups, formatNumber, Icon, modelCountLabel } from './CatalogLabels';
 
 export { userMessage as sourceErrorMessage };
@@ -13,20 +13,22 @@ export interface SourceSidebarProps {
   filter: SourceFilter;
   onFilter: (filter: SourceFilter) => void;
   onNavigate: (sourceId: number, folderId: number | null) => void;
-  actionError: string | null;
   busySourceId: number | null;
   onAddFolder: () => void;
   onScanSource: (sourceId: number) => void;
   onRemoveSource: (sourceId: number) => void;
   loading?: boolean;
-  onRetry?: () => void;
+  loadFailed?: boolean;
   taxonomyTags?: TaxonomyTagDto[];
   facetCounts?: SearchResultPage['facetCounts'];
   activeFacets?: SearchQuery['facets'];
   onToggleFacet?: (facet: FacetKey, slug: string) => void;
   onClearFacets?: () => void;
-  taxonomyError?: string;
-  onRetryTaxonomy?: () => void;
+  dropboxStatus?: DropboxAccountStatusDto;
+  dropboxBusy?: boolean;
+  onConnectDropbox?: () => void;
+  onDisconnectDropbox?: () => void;
+  onAddDropboxFolder?: () => void;
 }
 
 type TreeProps = Pick<SourceSidebarProps, 'onNavigate' | 'activeFolderId' | 'activePath'>;
@@ -58,19 +60,17 @@ function SourceEntry({ source, root, props }: { source: SourceDto; root?: Folder
       <p className="break-path">{source.rootDisplayPath}</p>
       <p>{modelCountLabel(source.modelCount)} · {formatNumber(source.fileCount)} file</p>
       <p>{source.lastScanAt === null ? 'Nessuna scansione completata' : `Ultima scansione: ${new Date(source.lastScanAt * 1000).toLocaleString('it-IT')}`}</p>
-      {confirm ? <div><p>Rimuovere la sorgente dal catalogo? I file sul disco restano intatti.</p><div className="action-row">
+      {confirm ? <div><p>Rimuovere la sorgente dal catalogo? I file originali restano intatti.</p><div className="action-row">
         <button disabled={busy} onClick={() => { setConfirm(false); props.onRemoveSource(source.id); }}>Conferma rimozione</button><button onClick={() => setConfirm(false)}>Annulla</button>
       </div></div> : <div className="action-row">
         <button disabled={busy || source.status === 'scanning'} onClick={() => props.onScanSource(source.id)} aria-label={`Scansiona ${source.name}`}>Scansiona</button>
         <button disabled={busy} onClick={() => setConfirm(true)} aria-label={`Rimuovi ${source.name}`}>Rimuovi</button>
       </div>}
     </details>
-    {source.lastError && <p className="error-text" role="alert">{source.lastError}</p>}
   </li>;
 }
 
-function AutomaticFilters({ taxonomyTags = [], facetCounts, activeFacets = {}, onToggleFacet, onClearFacets,
-  taxonomyError, onRetryTaxonomy }: SourceSidebarProps) {
+function AutomaticFilters({ taxonomyTags = [], facetCounts, activeFacets = {}, onToggleFacet, onClearFacets }: SourceSidebarProps) {
   const pending = facetCounts === undefined;
   const counts = facetCounts ?? {};
   const hasSelection = Object.values(activeFacets).some(values => values.length > 0);
@@ -78,7 +78,6 @@ function AutomaticFilters({ taxonomyTags = [], facetCounts, activeFacets = {}, o
     <div className="panel-head"><h3 id="automatic-filters-title">FILTRI AUTOMATICI</h3>
       <button type="button" aria-label="Azzera filtri" disabled={!hasSelection || !onClearFacets} onClick={onClearFacets}>Azzera</button>
     </div>
-    {taxonomyError && <div className="notice" role="alert">Filtri non disponibili: {taxonomyError} {onRetryTaxonomy && <button onClick={onRetryTaxonomy}>Riprova</button>}</div>}
     {facetGroups.map(([facet, title]) => {
       const tags = taxonomyTags.filter(tag => tag.facet === facet);
       if (!tags.length) return null;
@@ -96,18 +95,31 @@ function AutomaticFilters({ taxonomyTags = [], facetCounts, activeFacets = {}, o
 }
 
 export function SourceSidebar(props: SourceSidebarProps) {
-  const { sources, tree = [], activeSourceId, filter, actionError } = props;
+  const { sources, tree = [], activeSourceId, filter = 'all', dropboxStatus } = props;
+  const visibleSources = sources.filter(s => filter === 'all' || s.kind === (filter === 'local' ? 'local_dir' : 'dropbox'));
+  const connected = dropboxStatus?.connected && !dropboxStatus.needsReauth;
+  const scopes = { all: 'Tutte le sorgenti', local: 'Locali', dropbox: 'Dropbox' } as const;
   return <aside id="sources" className="source-sidebar" aria-label="Sorgenti e filtri">
     <div className="panel-head"><h2>Sorgenti</h2><span className="number">{formatNumber(sources.length)}</span></div>
-    <nav aria-label="Ambito del catalogo" className="scope-nav">{(['all', 'local'] as const).map(f => <button key={f}
-      aria-current={filter === f && activeSourceId === null ? 'location' : undefined} onClick={() => props.onFilter(f)}>{f === 'all' ? 'Tutte le sorgenti' : 'Locali'}</button>)}</nav>
+    <nav aria-label="Ambito del catalogo" className="scope-nav">{(['all', 'local', 'dropbox'] as const).map(f => <button key={f}
+      aria-current={filter === f && activeSourceId === null ? 'location' : undefined} onClick={() => props.onFilter(f)}>{scopes[f]}</button>)}</nav>
+    {props.onConnectDropbox && <section className="dropbox-account" aria-label="Account Dropbox" aria-busy={props.dropboxBusy}>
+      <p className="break-path" data-status={dropboxStatus?.needsReauth ? 'reauth' : undefined}>
+        {connected ? dropboxStatus.accountEmail ?? 'Dropbox collegato' : dropboxStatus?.needsReauth ? 'Autorizzazione Dropbox necessaria' : 'Dropbox non collegato'}
+      </p>
+      <div className="action-row">
+        {!connected && <button type="button" disabled={props.dropboxBusy} onClick={props.onConnectDropbox}>{dropboxStatus?.needsReauth ? 'Riautorizza Dropbox' : 'Connetti Dropbox'}</button>}
+        {connected && <button type="button" disabled={props.dropboxBusy || !props.onAddDropboxFolder} onClick={props.onAddDropboxFolder}>Aggiungi cartella Dropbox</button>}
+        {(dropboxStatus?.connected || dropboxStatus?.accountEmail) && props.onDisconnectDropbox &&
+          <button type="button" disabled={props.dropboxBusy} onClick={props.onDisconnectDropbox}>Disconnetti Dropbox</button>}
+      </div>
+    </section>}
     <h3>Cartelle</h3>
-    {actionError && <div className="notice" role="alert">{actionError}{props.onRetry && <button onClick={props.onRetry}>Riprova</button>}</div>}
     <nav aria-label="Cartelle delle sorgenti" className="tree-nav">
-      {sources.length ? <ul>{sources.filter(s => filter !== 'local' || s.kind === 'local_dir').map(s => <SourceEntry key={s.id} source={s} root={tree.find(n => n.sourceId === s.id)} props={props} />)}</ul>
-        : <p className="muted">{props.loading ? 'Caricamento sorgenti…' : actionError ? 'Sorgenti non disponibili.' : 'Nessuna sorgente registrata.'}</p>}
+      {visibleSources.length ? <ul>{visibleSources.map(s => <SourceEntry key={s.id} source={s} root={tree.find(n => n.sourceId === s.id)} props={props} />)}</ul>
+        : <p className="muted">{props.loadFailed ? 'Sorgenti non disponibili.' : props.loading ? 'Caricamento sorgenti…' : 'Nessuna sorgente registrata.'}</p>}
     </nav>
     <button className="add-source" onClick={props.onAddFolder} aria-label="Aggiungi cartella sorgente"><Icon name="add" />Aggiungi cartella</button>
-    {(!!props.taxonomyTags?.length || props.taxonomyError) && <AutomaticFilters {...props} />}
+    {!!props.taxonomyTags?.length && <AutomaticFilters {...props} />}
   </aside>;
 }

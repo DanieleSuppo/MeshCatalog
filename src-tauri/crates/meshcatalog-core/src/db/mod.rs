@@ -2,7 +2,7 @@ pub(crate) mod assets;
 mod migrations;
 mod queries;
 pub(crate) mod sources;
-mod storage_guard;
+pub(crate) mod storage_guard;
 pub(crate) mod writer;
 
 use std::{

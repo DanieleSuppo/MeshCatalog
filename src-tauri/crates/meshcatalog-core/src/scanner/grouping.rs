@@ -6,7 +6,6 @@ use std::{
 use regex::Regex;
 
 use super::{
-    exclusions::supported_extension,
     title::{is_pose_code, is_pose_explicit},
     walker::{InventoryEntry, WalkCoverage},
 };
@@ -87,7 +86,6 @@ impl Grouping<'_> {
 pub(crate) fn group<'a>(
     entries: &'a [InventoryEntry],
     coverage: &WalkCoverage,
-    legacy_root_children: &BTreeSet<String>,
     was_pack: impl Fn(&str) -> bool,
 ) -> Grouping<'a> {
     let mut dirs = BTreeMap::<&str, Directory>::new();
@@ -128,25 +126,18 @@ pub(crate) fn group<'a>(
         }
     }
     let mut result = Grouping::default();
-    let mut incomplete_children = BTreeSet::new();
+    // A failed metadata lookup may leave no Directory in the inventory.
+    // Only gaps in technical/pose subtrees can justify keeping a partial pack.
+    let mut gaps = BTreeMap::new();
     for gap in coverage.gaps().filter(|path| !path.is_empty()) {
-        let parent = parent_path(gap);
         let name = gap.rsplit('/').next().unwrap_or(gap);
-        incomplete_children.insert(WalkCoverage::key(parent));
-        if absorbable_candidate(name) || supported_extension(std::path::Path::new(name)).is_some() {
-            let mut anc = parent;
-            loop {
-                result.incomplete_packs.insert(WalkCoverage::key(anc));
-                if anc.is_empty() {
-                    break;
-                }
-                let seg = anc.rsplit('/').next().unwrap_or(anc);
-                if !absorbable_candidate(seg) {
-                    break;
-                }
-                anc = parent_path(anc);
-            }
-        }
+        let status = if absorbable_candidate(name) {
+            Absorption::Partial
+        } else {
+            Absorption::Blocked
+        };
+        let parent = gaps.entry(parent_path(gap)).or_insert(Absorption::Complete);
+        *parent = (*parent).max(status);
     }
     let mut frozen_packs = BTreeSet::new();
     for (&path, dir) in &dirs {
@@ -163,18 +154,7 @@ pub(crate) fn group<'a>(
                 kind: "zip_archive",
                 members: vec![*f],
             }));
-        // A partial scan must not dismantle a legacy root pack before a complete regrouping.
-        if path.is_empty() && !legacy_root_children.is_empty() {
-            result.incomplete_packs.insert(String::new());
-        }
-        if !legacy_root_children.is_empty()
-            && !path.is_empty()
-            && legacy_root_children.contains(&WalkCoverage::key(path))
-        {
-            continue;
-        }
-        // Defer regrouping the historical pack and its potentially absorbed members.
-        if was_pack(path) && (coverage.unobserved(path) || result.incomplete_pack(path)) {
+        if coverage.unobserved(path) && was_pack(path) {
             frozen_packs.insert(path);
             continue;
         }
@@ -203,20 +183,30 @@ pub(crate) fn group<'a>(
             .collect();
         let has_direct_non_zip = !members.is_empty();
         let mut absorbed_dirs = Vec::new();
-        let mut absorbed_direct = 0usize;
+        let key = WalkCoverage::key(path);
+        let mut status = gaps
+            .get(key.as_str())
+            .copied()
+            .unwrap_or(Absorption::Complete);
         if !path.is_empty() {
             for &child in &dir.children {
-                if can_absorb_subtree(
-                    child,
-                    &dirs,
-                    coverage,
-                    &incomplete_children,
-                    false,
-                    has_direct_non_zip,
-                ) {
-                    absorbed_direct += 1;
+                let child_status =
+                    subtree_status(child, &dirs, coverage, &gaps, false, has_direct_non_zip);
+                status = status.max(child_status);
+                if child_status == Absorption::Complete {
                     collect_subtree(child, &dirs, &mut members, &mut absorbed_dirs);
                 }
+            }
+        }
+        let eligible =
+            !path.is_empty() && !technical(dir.name) && !direct_zip && !coverage.unobserved(path);
+        let leaf = eligible && status == Absorption::Complete;
+        let partial_pack = eligible && status == Absorption::Partial;
+        if partial_pack {
+            result.incomplete_packs.insert(key);
+            if was_pack(path) {
+                frozen_packs.insert(path);
+                continue;
             }
         }
         let shapes = members.iter().filter(|f| !is_image(f.ext)).count();
@@ -228,62 +218,62 @@ pub(crate) fn group<'a>(
         }
         members.sort_unstable_by_key(|f| (is_image(f.ext), f.path));
         result.folded.extend(absorbed_dirs.iter().copied());
-        let leaf = !path.is_empty()
-            && !technical(dir.name)
-            && !direct_zip
-            && !coverage.unobserved(path)
-            && !incomplete_children.contains(WalkCoverage::key(path).as_str())
-            && absorbed_direct == dir.children.len();
         let indirect_leaf = leaf && parent_path(members[0].path) != path;
-        let model = if members.len() >= 2 || indirect_leaf {
+        if ((leaf || partial_pack) && members.len() >= 2) || indirect_leaf {
             if leaf {
                 result.folded.insert(path);
             }
-            Model {
+            result.models.push(Model {
                 path,
                 folder: if leaf { parent_path(path) } else { path },
                 name: dir.name,
                 kind: "folder_pack",
                 members,
-            }
+            });
         } else {
-            let file = members[0];
-            Model {
-                path: file.path,
-                folder: path,
-                name: file.name,
-                kind: "single_file",
-                members,
+            for file in members {
+                if is_image(file.ext) {
+                    result.orphans.push(file);
+                } else {
+                    result.models.push(Model {
+                        path: file.path,
+                        folder: path,
+                        name: file.name,
+                        kind: "single_file",
+                        members: vec![file],
+                    });
+                }
             }
-        };
-        result.models.push(model);
+        }
     }
     result.models.sort_unstable_by_key(|model| model.path);
     result
 }
 
-fn can_absorb_subtree(
+// A known container anywhere below a technical child outweighs a gap elsewhere.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Absorption {
+    Complete,
+    Partial,
+    Blocked,
+}
+
+fn subtree_status(
     node: &str,
     dirs: &BTreeMap<&str, Directory<'_>>,
     coverage: &WalkCoverage,
-    incomplete_children: &BTreeSet<String>,
+    gaps: &BTreeMap<&str, Absorption>,
     under_tech_or_pose: bool,
     parent_has_direct_non_zip_files: bool,
-) -> bool {
+) -> Absorption {
     let d = &dirs[node];
-    if d.opaque
-        || coverage.unobserved(node)
-        || incomplete_children.contains(&WalkCoverage::key(node))
-        || d.files.iter().any(|f| f.ext == "zip")
-    {
-        return false;
+    if !absorbable_candidate(d.name) || d.files.iter().any(|f| f.ext == "zip") {
+        return Absorption::Blocked;
     }
-    let tech_or_explicit = technical(d.name) || is_pose_explicit(d.name);
-    let code = is_pose_code(d.name);
-    if !tech_or_explicit && !code {
-        return false;
+    if d.opaque || coverage.unobserved(node) {
+        return Absorption::Partial;
     }
-    if code
+    if is_pose_code(d.name)
         && !under_tech_or_pose
         && !parent_has_direct_non_zip_files
         && !d
@@ -291,11 +281,19 @@ fn can_absorb_subtree(
             .iter()
             .any(|&c| technical(dirs[c].name) || is_pose_explicit(dirs[c].name))
     {
-        return false;
+        return Absorption::Blocked;
     }
-    d.children
-        .iter()
-        .all(|&c| can_absorb_subtree(c, dirs, coverage, incomplete_children, true, false))
+    let mut status = gaps
+        .get(WalkCoverage::key(node).as_str())
+        .copied()
+        .unwrap_or(Absorption::Complete);
+    for &child in &d.children {
+        status = status.max(subtree_status(child, dirs, coverage, gaps, true, false));
+        if status == Absorption::Blocked {
+            break;
+        }
+    }
+    status
 }
 
 fn collect_subtree<'a>(

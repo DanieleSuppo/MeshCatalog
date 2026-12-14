@@ -19,7 +19,7 @@ export function ModelOrFileCard({ item, selected, onInspect }: {
   const path = model ? item.relativePath : item.relPath;
   const ext = model ? item.primaryExt : item.ext;
   const placeholder = model ? item.hasCloudPlaceholder : item.storageState === 'cloud_placeholder';
-  const cloud = placeholder || (!model && item.storageState === 'dropbox_remote');
+  const cloud = placeholder || (model ? item.sourceKind === 'dropbox' : item.storageState === 'dropbox_remote');
   const thumbnail = model ? item.heroThumbnail : item.thumbnail;
   const content = <>
     {thumbnail && <span className="item-preview"><ThumbnailPreview thumb={thumbnail} scrub /></span>}
@@ -27,7 +27,7 @@ export function ModelOrFileCard({ item, selected, onInspect }: {
     <strong className="card-title truncate" title={title}>{title}</strong>
     <span className="card-path truncate" title={path}>{path || 'Radice sorgente'}</span>
     {model && <SemanticChips tags={item.tags} />}
-    <span className="card-foot"><span>{model ? `${formatNumber(item.fileCount)} file · ` : ''}{formatBytes(model ? item.totalBytes : item.sizeBytes)}</span>{cloud && <CloudBadge placeholder={placeholder} />}</span>
+    <span className="card-foot"><span>{model ? `${formatNumber(item.fileCount)} file · ` : ''}{formatBytes(model ? item.totalBytes : item.sizeBytes)}</span>{cloud ? <CloudBadge placeholder={placeholder} /> : <span className="origin-badge" data-origin="local">Locale</span>}</span>
   </>;
   return id === null ? <article className="catalog-card item-card" role="button" tabIndex={0} aria-label={title}
     aria-controls="inspector" aria-pressed={selected} onClick={() => onInspect(null)}

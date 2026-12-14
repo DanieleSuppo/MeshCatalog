@@ -75,6 +75,48 @@ fn only_a_leaf_with_an_indirect_single_member_takes_the_folder_name() {
 }
 
 #[test]
+fn loose_members_in_root_and_categories_never_share_a_pack() {
+    let f = Fixture::new();
+    for path in [
+        "a.3mf",
+        "b.3mf",
+        "02 - Resina/frontline+team.3mf",
+        "02 - Resina/US+army+in+Middle+EAST+2.3mf",
+        "02 - Resina/viet+nam+era+soldier.3mf",
+        "02 - Resina/photo.jpg",
+        "02 - Resina/Fantasy/dragon.stl",
+        "Mixed/Other/one.stl",
+        "Mixed/Supported/part.stl",
+        "Mixed/Unsupported/part.stl",
+        "Mixed/Images/cover.png",
+    ] {
+        f.file(path, path.as_bytes());
+    }
+    for i in 0..5 {
+        f.file(&format!("02 - Resina/{i}.zip"), b"zip");
+    }
+    run_pass1(
+        &f.db,
+        f.source,
+        &OsMetadataInspector,
+        &CancellationToken::new(),
+        &mut Events::default(),
+    )
+    .unwrap();
+    f.db.with_reader(|db| {
+        let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0));
+        assert_eq!(count("SELECT count(*) FROM models WHERE container_kind='folder_pack'")?, 0);
+        assert_eq!(count("SELECT count(*) FROM models m JOIN folders d ON d.id=m.folder_id WHERE d.rel_path='' AND container_kind='single_file' AND m.file_count=1")?, 2);
+        assert_eq!(count("SELECT count(*) FROM models m JOIN folders d ON d.id=m.folder_id WHERE d.rel_path='02 - Resina' AND container_kind='zip_archive'")?, 5);
+        assert_eq!(count("SELECT count(*) FROM models m JOIN folders d ON d.id=m.folder_id WHERE d.rel_path='02 - Resina' AND container_kind='single_file' AND m.file_count=1")?, 3);
+        assert_eq!(count("SELECT count(*) FROM files WHERE filename='photo.jpg' AND model_id IS NULL")?, 1);
+        assert_eq!(count("SELECT count(*) FROM files f JOIN folders d ON d.id=f.folder_id WHERE d.rel_path='Mixed' AND f.model_id IS NULL AND f.rel_path='Images/cover.png'")?, 1);
+        assert_eq!(count("SELECT count(DISTINCT f.rel_path) FROM files f JOIN folders d ON d.id=f.folder_id WHERE d.rel_path='Mixed' AND f.rel_path IN ('Supported/part.stl','Unsupported/part.stl')")?, 2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
 fn completed_pass1_drops_empty_provisional_models() {
     let f = Fixture::new();
     f.file("Boss_Krull/STL/body.stl", b"mesh");
@@ -259,16 +301,17 @@ fn grouped_packs_fold_only_terminal_technical_folders_and_keep_context() {
             let actual = stmt.query_map([], |r| Ok((r.get::<_,String>(0)?, r.get::<_,String>(1)?, r.get::<_,String>(2)?, r.get::<_,String>(3)?, r.get::<_,i64>(4)?)))?.collect::<Result<Vec<_>, _>>()?;
             let expected = [
                 ("2025_03_[Creator]_Dragon.Pack_v2", "Dragon Pack", "folder_pack", "", 16),
-                ("Mixed", "Mixed", "folder_pack", "Mixed", 2),
                 ("[Creator]_32mm_v2.stl", "[Creator]_32mm_v2.stl", "folder_pack", "", 2),
                 ("inside.zip", "inside", "zip_archive", "Mixed/Images", 1),
                 ("other.obj", "other", "single_file", "Mixed/Files/Sub", 1),
+                ("part.stl", "part", "single_file", "Mixed", 1),
                 ("root.stl", "root", "single_file", "STL", 1),
                 ("solo.3mf", "solo", "single_file", "Mixed/Else", 1),
             ].map(|(a,b,c,d,e)| (a.to_string(), b.to_string(), c.to_string(), d.to_string(), e));
             assert_eq!(actual, expected);
             let counts = db.query_row("SELECT recursive_model_count, recursive_file_count, nested_folder_count, json_array_length(sample_titles_json), json_extract(summary_json,'$.cloud') FROM folders WHERE parent_id IS NULL", [], |r| Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?)))?;
             assert_eq!(counts, (7, 25, 7, 4, 0));
+            assert_eq!(db.query_row("SELECT count(*) FROM files JOIN folders ON files.folder_id=folders.id WHERE files.model_id IS NULL AND files.filename='photo.jpg' AND folders.rel_path='Mixed'", [], |r| r.get::<_, i64>(0))?, 1);
             assert_eq!(db.query_row("SELECT count(*) FROM files JOIN folders ON files.folder_id=folders.id WHERE files.model_id IS NULL AND files.filename='cover.webp' AND folders.rel_path='Pictures'", [], |r| r.get::<_, i64>(0))?, 1);
             Ok(())
         }).unwrap();

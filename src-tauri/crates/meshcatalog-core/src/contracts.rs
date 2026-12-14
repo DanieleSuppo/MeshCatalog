@@ -17,9 +17,10 @@ pub enum SourceFilter {
     Dropbox,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SourceKind {
+    #[default]
     LocalDir,
     Dropbox,
 }
@@ -63,6 +64,35 @@ pub struct SourceDto {
     pub last_scan_at: Option<i64>,
     pub model_count: i64,
     pub file_count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropboxConnectResultDto {
+    pub account_email: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropboxAccountStatusDto {
+    pub connected: bool,
+    pub account_id: Option<String>,
+    pub account_email: Option<String>,
+    pub needs_reauth: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DropboxRemoteFolderDto {
+    pub name: String,
+    pub path_display: String,
+    pub path_normalized: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexerSettingsDto {
+    pub render_cloud_stl_in_ram: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +247,8 @@ pub struct GeometryMetricsDto {
 pub struct ModelCardDto {
     pub id: i64,
     pub source_id: i64,
+    #[serde(default)]
+    pub source_kind: SourceKind,
     pub folder_id: Option<i64>,
     pub container_kind: ContainerKind,
     pub canonical_uri: String,
@@ -301,6 +333,8 @@ pub struct FacetCount {
 pub struct ModelDetailDto {
     pub id: i64,
     pub source_id: i64,
+    #[serde(default)]
+    pub source_kind: SourceKind,
     pub source_name: String,
     pub container_kind: ContainerKind,
     pub canonical_uri: String,
@@ -330,6 +364,8 @@ pub struct ScanStatusDto {
     pub total: u64,
     pub current_item: Option<String>,
     pub recent_errors: Vec<IndexerErrorEvent>,
+    #[serde(default)]
+    pub last_notice_id: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -393,6 +429,23 @@ pub struct IndexerErrorEvent {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub recoverable: bool,
+    /// Assigned by the desktop scanner when it records the event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice_id: Option<u64>,
+}
+
+impl IndexerErrorEvent {
+    /// A single persisted notice row and the IPC selector for this event.
+    pub fn notice_line(&self) -> String {
+        let line = match self.path.as_deref().filter(|path| !path.is_empty()) {
+            Some(path) => format!("{path}: {}", self.message),
+            None => self.message.clone(),
+        };
+        // Archive members can contain line breaks even on Windows.
+        line.replace('%', "%25")
+            .replace('\r', "%0D")
+            .replace('\n', "%0A")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

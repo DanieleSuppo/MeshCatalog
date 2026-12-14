@@ -4,7 +4,7 @@ import { Icon } from './CatalogLabels';
 import { ThumbnailPreview } from './ThumbnailPreview';
 import { Metrics, ViewerAsset } from './ViewerAsset';
 
-export function QuickLookModal({ title, file, pieces, preview, error, onSelect, onClose }: {
+export function QuickLookModal({ title, file, pieces, preview, error, onSelect, onClose, onDropboxAuthRequired }: {
   title: string;
   file?: FileCardDto;
   pieces: FileCardDto[];
@@ -12,6 +12,7 @@ export function QuickLookModal({ title, file, pieces, preview, error, onSelect, 
   error?: string;
   onSelect: (id: number) => void;
   onClose: () => void;
+  onDropboxAuthRequired?: () => void;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const close = useRef<HTMLButtonElement>(null);
@@ -35,7 +36,7 @@ export function QuickLookModal({ title, file, pieces, preview, error, onSelect, 
       {pieces.map(piece => <option key={piece.id} value={piece.id}>{piece.relPath}</option>)}
     </select></label>}
     {file && <Metrics value={file.geometry} />}
-    {error ? <p className="notice" role="alert">{error}</p> : file ? <ViewerAsset key={file.id} file={file} preview={preview} />
+    {error ? <p className="notice" role="alert">{error}</p> : file ? <ViewerAsset key={file.id} file={file} preview={preview} onDropboxAuthRequired={onDropboxAuthRequired} />
       : <><ThumbnailPreview thumb={preview} /><p role="status" className="muted">Caricamento anteprima…</p></>}
   </dialog>;
 }

@@ -2,17 +2,22 @@ import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { after, before, test } from 'node:test';
 import { createSsrTestServer } from './fixtures/viteSsr.mjs';
+import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 let server;
 let SourceSidebar;
 let TopCommandBar;
 let sourceErrorMessage;
+let canonicalNoticeLine;
+let splitNoticeLine;
+let collectScanNotices;
 
 before(async () => {
   server = await createSsrTestServer();
   ({ SourceSidebar, sourceErrorMessage } = await server.ssrLoadModule('/src/components/SourceSidebar.tsx'));
   ({ TopCommandBar } = await server.ssrLoadModule('/src/components/TopCommandBar.tsx'));
+  ({ canonicalNoticeLine, splitNoticeLine, collectScanNotices } = await server.ssrLoadModule('/src/components/ScanNoticeCenter.tsx'));
 });
 
 after(async () => {
@@ -33,10 +38,12 @@ const source = {
 };
 
 const noop = () => {};
+const idleStatus = { isRunning: false, isPaused: false, activeSourceId: null, pass: null, phaseLabel: null,
+  processed: 0, total: 0, currentItem: null, recentErrors: [], lastNoticeId: 0 };
 
 test('T022 sidebar renders add action, source status and counts', () => {
   const html = renderToStaticMarkup(
-    SourceSidebar({ sources: [source], actionError: null, busySourceId: null, onAddFolder: noop, onScanSource: noop, onRemoveSource: noop }),
+    SourceSidebar({ sources: [source], busySourceId: null, onAddFolder: noop, onScanSource: noop, onRemoveSource: noop }),
   );
   assert.match(html, /Aggiungi cartella/);
   assert.match(html, /Stampa3D/);
@@ -45,27 +52,22 @@ test('T022 sidebar renders add action, source status and counts', () => {
   assert.match(html, /340/);
   assert.match(html, /Scansiona/);
   assert.match(html, /Rimuovi/);
+  assert.match(html, /data-status="idle"/);
 });
 
-test('T022 sidebar surfaces lastError and action errors as alerts', () => {
-  const withLastError = renderToStaticMarkup(
+test('T022 sidebar keeps status summaries but no longer duplicates header notices', () => {
+  const html = renderToStaticMarkup(
     SourceSidebar({
-      sources: [{ ...source, status: 'error', lastError: 'disco scollegato' }],
-      actionError: null,
+      sources: [{ ...source, status: 'error', lastError: 'Pack.zip: disco scollegato' }],
       busySourceId: null,
       onAddFolder: noop,
       onScanSource: noop,
       onRemoveSource: noop,
     }),
   );
-  assert.match(withLastError, /disco scollegato/);
-  assert.match(withLastError, /role="alert"/);
-
-  const withActionError = renderToStaticMarkup(
-    SourceSidebar({ sources: [], actionError: 'Cartella già registrata', busySourceId: null, onAddFolder: noop, onScanSource: noop, onRemoveSource: noop }),
-  );
-  assert.match(withActionError, /Cartella già registrata/);
-  assert.match(withActionError, /role="alert"/);
+  assert.match(html, /data-status="error"/);
+  assert.doesNotMatch(html, /disco scollegato/);
+  assert.doesNotMatch(html, /role="alert"/);
 });
 
 test('T022 sidebar maps overlap and invalid path codes to user-facing messages', () => {
@@ -77,8 +79,8 @@ test('T022 sidebar maps overlap and invalid path codes to user-facing messages',
 
 test('T022 topbar renders scan-all action and idle pill', () => {
   const html = renderToStaticMarkup(
-    TopCommandBar({
-      status: { isRunning: false, isPaused: false, activeSourceId: null, pass: null, phaseLabel: null, processed: 0, total: 0, currentItem: null, recentErrors: [] },
+    createElement(TopCommandBar, {
+      status: idleStatus,
       onScanAll: noop,
       onCancelScan: noop,
     }),
@@ -89,8 +91,8 @@ test('T022 topbar renders scan-all action and idle pill', () => {
 
 test('T022 topbar renders running progress pill with cancel', () => {
   const html = renderToStaticMarkup(
-    TopCommandBar({
-      status: { isRunning: true, isPaused: false, activeSourceId: 1, pass: 1, phaseLabel: 'Inventario cartelle', processed: 40, total: 100, currentItem: 'D:\\Stampa3D', recentErrors: [] },
+    createElement(TopCommandBar, {
+      status: { ...idleStatus, isRunning: true, isPaused: false, activeSourceId: 1, pass: 1, phaseLabel: 'Inventario cartelle', processed: 40, total: 100, currentItem: 'D:\\Stampa3D' },
       onScanAll: noop,
       onCancelScan: noop,
       onPauseScan: noop,
@@ -105,14 +107,63 @@ test('T022 topbar renders running progress pill with cancel', () => {
   assert.match(html, /role="progressbar"/);
 });
 
+test('T022 notice center deduplicates live, recent and persisted rows with newest first', () => {
+  const status = { ...idleStatus, lastNoticeId: 7,
+    recentErrors: [{ sourceId: 1, message: 'Header illeggibile', path: 'Pack.zip', recoverable: true, noticeId: 7 }] };
+  const sources = [{ ...source, lastError: 'Pack.zip: Header illeggibile\nAltri avvisi: 2' }];
+  assert.deepEqual(collectScanNotices({ live: [], recent: status.recentErrors, sources }).map(n => n.message),
+    ['Header illeggibile', 'Altri avvisi: 2']);
+  const html = renderToStaticMarkup(
+    createElement(TopCommandBar, { status, sources, onScanAll: noop, onCancelScan: noop }),
+  );
+  assert.equal(html.match(/>Header illeggibile</g)?.length, 1);
+  assert.match(html, /Avviso/);
+  assert.match(html, /Stampa3D/);
+  assert.match(html, /Mostra tutti \(2\)/);
+  assert.match(html, /aria-expanded="false"/);
+});
+
+test('T022 notice center splits Windows paths and renders zero notices in zero pixels', () => {
+  assert.deepEqual(splitNoticeLine('C:\\Atelier\\Pack.zip: Archivio cifrato'), { path: 'C:\\Atelier\\Pack.zip', message: 'Archivio cifrato' });
+  assert.deepEqual(splitNoticeLine('sola riga'), { path: null, message: 'sola riga' });
+  assert.equal(canonicalNoticeLine('bad%\nmesh', 'box.zip/part.stl'), 'box.zip/part.stl: bad%25%0Amesh');
+  const notices = collectScanNotices({ live: [], recent: [],
+    sources: [{ ...source, lastError: 'C:\\Atelier\\Pack.zip: Archivio cifrato' }] });
+  assert.deepEqual(notices.map(n => [n.path, n.message, n.canonical]),
+    [['C:\\Atelier\\Pack.zip', 'Archivio cifrato', 'C:\\Atelier\\Pack.zip: Archivio cifrato']]);
+  const html = renderToStaticMarkup(
+    createElement(TopCommandBar, { status: idleStatus, sources: [{ ...source, lastError: 'C:\\Atelier\\Pack.zip: Archivio cifrato' }], onScanAll: noop, onCancelScan: noop }),
+  );
+  assert.match(html, /C:\\Atelier\\Pack\.zip/);
+  assert.match(html, /class="break-path"/);
+  assert.match(html, /Chiudi avviso/);
+  const empty = renderToStaticMarkup(createElement(TopCommandBar, { status: idleStatus, onScanAll: noop, onCancelScan: noop }));
+  assert.doesNotMatch(empty, /scan-notice-center/);
+});
+
+test('T022 notice center marks unrecoverable errors with role=alert', () => {
+  const warning = renderToStaticMarkup(createElement(TopCommandBar, {
+    status: { ...idleStatus, recentErrors: [{ sourceId: 1, message: 'lento', recoverable: true }] },
+    onScanAll: noop, onCancelScan: noop,
+  }));
+  assert.doesNotMatch(warning, /role="alert"/);
+  const failure = renderToStaticMarkup(createElement(TopCommandBar, {
+    status: { ...idleStatus, recentErrors: [{ sourceId: 1, message: 'disco assente', recoverable: false }] },
+    onScanAll: noop, onCancelScan: noop,
+  }));
+  assert.match(failure, /role="alert"/);
+  assert.match(failure, /Errore/);
+});
+
 test('T022 components keep project tokens and stay WebGL-free', async () => {
-  for (const file of ['src/components/SourceSidebar.tsx', 'src/components/TopCommandBar.tsx']) {
+  for (const file of ['src/components/SourceSidebar.tsx', 'src/components/TopCommandBar.tsx', 'src/components/ScanNoticeCenter.tsx', 'src/App.tsx']) {
     const code = await readFile(file, 'utf8');
     assert.doesNotMatch(code, /three|webgl|@react-three/i);
     assert.doesNotMatch(code, /#[0-9a-fA-F]{3,8}/);
   }
   const css = await readFile('src/styles/theme.css', 'utf8');
-  for (const token of ['--studio-background', '--studio-surface', '--studio-border']) {
+  for (const token of ['--studio-background', '--studio-surface', '--studio-border', '--notice-background', '--notice-border', '--danger']) {
     assert.ok(css.includes(token), `missing token ${token}`);
   }
+  assert.ok(/\.scan-notice-drawer[^}]*max-height:\s*12rem/.test(css), 'drawer scrolls within 12rem');
 });

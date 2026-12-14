@@ -6,6 +6,8 @@ let server, load, invalidate, guard, read;
 const calls = [];
 const file = (id, overrides) => ({ id, sourceId: 1, modelId: 20, storageState: 'local_resident', sizeBytes: 1024, mtimeUnix: 123, ...overrides });
 const count = command => calls.filter(([name]) => name === command).length;
+const confirmationSize = error => JSON.parse(error.details).sizeBytes;
+const confirmationTriangles = error => JSON.parse(error.details).triangleCount;
 const loads = () => count('load_mesh_bytes_for_viewer');
 function msh1(triangles = 1) {
   const bytes = new ArrayBuffer(28 + triangles * 72);
@@ -19,8 +21,8 @@ before(async () => {
   globalThis.window = { __TAURI_INTERNALS__: { invoke: async (command, args) => {
     calls.push([command, args]);
     if (command === 'validate_viewer_cache') return guard(args);
+    if (command === 'cancel_viewer_fetch') return;
     assert.equal(command, 'load_mesh_bytes_for_viewer');
-    assert.equal(args.allowRemoteFetch, false);
     return read(args);
   } } };
   server = await createSsrTestServer();
@@ -61,13 +63,66 @@ test('live guard failures evict hot meshes without reading any bytes; known clou
     assert.notEqual(await load(f), mesh);
     assert.equal(loads(), 1);
   }
-  for (const state of ['cloud_placeholder', 'dropbox_remote']) {
+  for (const state of ['cloud_placeholder']) {
     calls.length = 0;
     await assert.rejects(load(file(1, { storageState: state })), e => e.code === 'CLOUD_PLACEHOLDER_BLOCKED');
     assert.deepEqual(calls, []);
     await load(f);
     assert.equal(loads(), 1);
   }
+});
+
+test('Dropbox remote starts directly up to limits; single large confirmation, then block and cancel', async () => {
+  const direct = file(1, { storageState: 'dropbox_remote', sizeBytes: 200 * 1048576 });
+  read = ({ allowRemoteFetch, confirmLarge }) => {
+    assert.equal(allowRemoteFetch, true);
+    assert.equal(confirmLarge, false);
+    return msh1();
+  };
+  await load(direct);
+  assert.deepEqual(calls.filter(([cmd]) => cmd === 'load_mesh_bytes_for_viewer').map(([, args]) => [args.allowRemoteFetch, args.confirmLarge]),
+    [[true, false]]);
+  assert.equal(await load({ ...direct }), await load(direct));
+
+  invalidate(1);
+  calls.length = 0;
+  const large = file(1, { storageState: 'dropbox_remote', sizeBytes: 1610612736 });
+  read = ({ allowRemoteFetch, confirmLarge }) => {
+    assert.equal(allowRemoteFetch, true);
+    if (!confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', message: 'File pesante',
+      details: JSON.stringify({ sizeBytes: 1610612736, triangleCount: 20000000, reason: 'large_size' }) };
+    return msh1();
+  };
+  const prompt = await load(large).catch(e => e);
+  assert.equal(prompt.code, 'CONFIRMATION_REQUIRED');
+  assert.equal(confirmationSize(prompt), 1610612736);
+  assert.equal(confirmationTriangles(prompt), 20000000);
+  const mesh = await load(large, prompt);
+  assert.deepEqual(calls.filter(([cmd]) => cmd === 'load_mesh_bytes_for_viewer').map(([, args]) => [args.allowRemoteFetch, args.confirmLarge]),
+    [[true, false], [true, true]]);
+  assert.equal(await load(large), mesh, 'warm reuse after a single confirmation');
+  guard = () => 'new revision';
+  await assert.rejects(load(large, prompt), e => e.code === 'CONFIRMATION_REQUIRED');
+  guard = ({ fileId }) => `revision:${fileId}`;
+
+  invalidate(1);
+  calls.length = 0;
+  read = () => { throw { code: 'MESH_TOO_LARGE_BLOCKED', message: 'Troppo grande' }; };
+  await assert.rejects(load(large), e => e.code === 'MESH_TOO_LARGE_BLOCKED');
+
+  invalidate(1);
+  calls.length = 0;
+  let releaseCancel;
+  const gate = Promise.withResolvers();
+  read = () => { gate.resolve(); return new Promise(resolve => { releaseCancel = () => resolve(msh1()); }); };
+  const controller = new AbortController();
+  const pending = load(direct, undefined, controller.signal).catch(e => e);
+  await gate.promise;
+  controller.abort();
+  releaseCancel();
+  const cancelled = await pending;
+  assert.ok(cancelled instanceof Error, 'aborted read rejects');
+  assert.ok(calls.some(([cmd, args]) => cmd === 'cancel_viewer_fetch' && args.fileId === 1), 'abort cancels the remote fetch');
 });
 
 test('missing live stamp evicts warm data and only allows fresh guarded reads', async () => {

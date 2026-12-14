@@ -1,7 +1,9 @@
 use std::time::{Duration, Instant};
 
 use meshcatalog_core::{
-    contracts::{SearchItemDto, SearchQuery, SearchResultPage, SourceFilter, TagOrigin, ViewMode},
+    contracts::{
+        SearchItemDto, SearchQuery, SearchResultPage, SourceFilter, SourceKind, TagOrigin, ViewMode,
+    },
     db::Database,
 };
 
@@ -460,6 +462,30 @@ fn populated_10k_catalog_meets_search_and_facet_budget_in_both_views() {
                 elapsed < Duration::from_millis(100),
                 "{view:?} {text:?}: {elapsed:?}"
             );
+            if view == ViewMode::Models && folder.is_none() {
+                assert!(page.items.iter().any(|item| matches!(item, SearchItemDto::Model(card) if card.source_kind == SourceKind::Dropbox)));
+                assert!(page.items.iter().any(|item| matches!(item, SearchItemDto::Model(card) if card.source_kind == SourceKind::LocalDir)));
+            }
         }
     }
+
+    let mut scoped = query("pupazzetti fantasy");
+    scoped.source_filter = SourceFilter::Dropbox;
+    scoped
+        .facets
+        .insert("category".into(), vec!["miniature".into()]);
+    scoped
+        .facets
+        .insert("scale".into(), vec!["28mm".into(), "32mm".into()]);
+    let page = db.search_catalog(&scoped).unwrap();
+    assert!(page.total_models >= 500);
+    assert_eq!(page.items.len(), 96);
+    assert!(page.items.iter().all(
+        |item| matches!(item, SearchItemDto::Model(card) if card.source_kind == SourceKind::Dropbox)
+    ));
+    assert!(
+        page.query_time_ms < 100.0,
+        "Dropbox filtered search: {} ms",
+        page.query_time_ms
+    );
 }
