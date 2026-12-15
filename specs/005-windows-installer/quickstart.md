@@ -1,6 +1,6 @@
 # Quickstart — MeshCatalog sul PC personale Windows x64
 
-**Stato T026:** WSL2, Node 22.24.0: `npm ci`, 89 test frontend e build superati. Rust: fmt, Clippy e 220 test core superati. Preflight PowerShell con stub superato; nessun installer reale o test sul catalogo personale ancora eseguito.
+**Stato T026:** WSL2, Node 22.24.0: `npm ci`, 89 test frontend e build superati. Rust: fmt, Clippy e 220 test core superati. Preflight PowerShell con stub superato.
 
 **T027:** review indipendente completata. Corretti parser di sviluppo, ordine di rimozione NSIS e riferimenti al precedente perimetro. Prova socket loopback isolata sul PC: 6/6 riaperture con porta esclusiva in entrambe le modalità di chiusura. Non sostituisce il test OAuth Windows. Template con icona compilato tramite makensis con payload sintetico.
 
@@ -34,6 +34,8 @@ powershell -NoProfile -File .\src-tauri\scripts\build-windows-release.ps1
 
 Serve la toolchain MSVC x64 con Windows SDK e Node LTS >=22.12.0. Per la build basta l'ultimo comando con dipendenze pronte. App Key pubblica in ambiente oppure nel solo `.env` della root. Niente segreti. Registrare SHA-256 del nuovo setup con Get-FileHash, edizione/build OS, versione WebView2, eventuali avvisi e versione di partenza. Non pubblicare l'artefatto.
 
+**T028–T029 — Eseguiti sul PC personale**, commit `5010193`, NTFS, Windows 11 Pro x64 build 26300, WebView2 158.0.4370.61, Node 26.13.0 LTS. Passati npm ci, preflight PowerShell con stub e workspace MSVC (231 superati, 0 falliti, 2 ignorati: renderer GPU e timeout lungo). Finestra dev responsiva, chiusura normale, CLI uscita 0. Driver eseguito con successo: setup NSIS per utente corrente, versione 1.0.0, 7.557.439 byte. Stub NSIS PE32, applicazione PE32+ x86-64. Verificate le sei risorse icona su entrambi i PE (16/24/32/48/64/256). Lo script NSIS generato include come payload solo il PE applicativo. Questo non attesta la resa visiva, l'audit completo o la conservazione dei dati dopo l'installazione.
+
 ## 3. Prove sullo stesso setup
 
 **Prima e dopo ogni transizione, prima di riaprire l'app**, confrontare localmente inventario e hash relativi dell'intera `%LOCALAPPDATA%\MeshCatalog` a programma chiuso, inclusi DB, WAL/SHM se presenti, miniature, config, dati WebView e sessione DPAPI (solo confronto opaco, mai decifrare né riportare i contenuti). Se cambiano per opera del setup, fermarsi. Dopo ogni avvio verificare semanticamente la stessa voce, override, preferenza, miniature e connessione; apertura normale può cambiare WAL e cache. Schema 11 prima e dopo, usando diagnostica in sola lettura. Non avviare una scansione per ricostruire lo stato.
@@ -48,4 +50,4 @@ Serve la toolchain MSVC x64 con Windows SDK e Node LTS >=22.12.0. Per la build b
 
 | Host/build, runtime | SHA-256 e versioni | A–D, dati e icone | E–F, audit e sync | G, byte e mutazioni | Avvisi e note redatte |
 |---|---|---|---|---|---|
-| PC personale | Da registrare | Non eseguiti | Non eseguiti | Non misurati | — |
+| Windows 11 Pro 26300, WebView2 158.0.4370.61 | `5c233c672496c3d73bf89c8dafd4efd9a58fefbaee96dcaf901ab8795dc972fd` · 1.0.0 | Non eseguiti | Non eseguiti | Non misurati | — |
