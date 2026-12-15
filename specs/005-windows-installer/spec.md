@@ -1,6 +1,6 @@
 # Specifica: MeshCatalog v1.0 per il PC Windows personale
 
-**Branch**: `005-windows-installer` · **Status**: In progress
+**Branch**: `005-windows-installer` · **Status**: Implemented
 
 ## Clarifications
 

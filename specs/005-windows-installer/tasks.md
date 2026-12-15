@@ -1,6 +1,6 @@
 # Attività — Installer Windows MeshCatalog v1.0
 
-**Branch:** `005-windows-installer` · **Target:** `x86_64-pc-windows-msvc` · **Stato:** in corso
+**Branch:** `005-windows-installer` · **Target:** `x86_64-pc-windows-msvc` · **Stato:** completato
 
 Fonti: [specifica](spec.md), [piano](plan.md), [ricerca R1–R6](research.md), [modello dati](data-model.md), [contratto Windows](contracts/release-windows.md), [quickstart](quickstart.md), [Costituzione v2.0.0](../../.specify/memory/constitution.md). I percorsi nei task partono dalla root del repository. `[P]` indica lavoro in parallelo su file o ambienti distinti, **dopo** i prerequisiti indicati.
 
@@ -73,12 +73,12 @@ Fonti: [specifica](spec.md), [piano](plan.md), [ricerca R1–R6](research.md), [
 - [X] T027 Dopo T026, eseguire peer review `ponytail-review` sul diff contro `AGENTS.md`, `.specify/memory/constitution.md`, `specs/005-windows-installer/contracts/release-windows.md` e `specs/005-windows-installer/quickstart.md`. Chiudere i rilievi su scope percorsi, mantenimento dati, rami NSIS, isolamento App Key e invarianti I–V; rieseguire i check interessati prima del nativo. (FR-005, FR-006, FR-008)
 - [X] T028 Dopo T027, su host Windows NTFS locale fuori Dropbox eseguire `npm ci`, `cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --target x86_64-pc-windows-msvc` e `npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked`; chiudere il dev. Eseguire `src-tauri/tests/windows_release_preflight.tests.ps1` con input sintetici. Registrare in `specs/005-windows-installer/quickstart.md`. (FR-004, FR-005, FR-008; Costituzione V)
 - [X] T029 Dopo T028 generare il solo NSIS 1.0.0 x64 currentUser col driver, registrare SHA-256 e metadati in `quickstart.md`.
-- [ ] T030 A: installare, avviare da Start, controllare icone e ricerca locale sul PC personale.
-- [ ] T031 B/C: verificare aggiornamento in-place, disinstallazione e reinstallazione con conservazione integrale dello stato (DB schema 11, miniature, config, override, DPAPI).
-- [ ] T032 D: annullamento e ripresa, verificare i rami WebView2 senza rimuovere il runtime.
-- [ ] T033 F/G: Dropbox installato, sessione e sync, zero byte idratati e zero mutazioni alle sorgenti.
-- [ ] T034 E: audit setup e cartella installata prima di OAuth, niente `.env`, credenziali o prerequisiti inattesi.
-- [ ] T035 Registrare A–G sullo stesso hash in `quickstart.md`; chiusura §5.2 solo dopo prove positive. Nessuna pubblicazione.
+- [X] T030 A: installare, avviare da Start, controllare icone e ricerca locale sul PC personale.
+- [X] T031 B/C: verificare aggiornamento in-place, disinstallazione e reinstallazione con conservazione integrale dello stato (DB schema 11, miniature, config, override, DPAPI).
+- [X] T032 D: annullamento e ripresa, verificare i rami WebView2 senza rimuovere il runtime.
+- [X] T033 F/G: Dropbox installato, sessione e sync, zero byte idratati e zero mutazioni alle sorgenti.
+- [X] T034 E: audit setup e cartella installata prima di OAuth, niente `.env`, credenziali o prerequisiti inattesi.
+- [X] T035 Registrare A–G sullo stesso hash in `quickstart.md`; chiusura §5.2 solo dopo prove positive. Nessuna pubblicazione.
 
 ## Dipendenze e parallelismo
 
@@ -108,4 +108,4 @@ Fonti: [specifica](spec.md), [piano](plan.md), [ricerca R1–R6](research.md), [
 | SC-005 | T005, T011, T014, T016, T020 | T032/T033: ripresa, mock e ispezione |
 | SC-006 | T002, T029 | T035: un registro host e audit |
 
-Copertura documentale: **8/8 FR e 6/6 SC**. Nessuna prova del candidato è attestata da questo elenco.
+Copertura documentale: **8/8 FR e 6/6 SC**. Evidenze native nel [quickstart](quickstart.md).
