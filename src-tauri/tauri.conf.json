@@ -1,13 +1,14 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "MeshCatalog",
-  "version": "0.1.0",
+  "version": "1.0.0",
   "identifier": "MeshCatalog",
   "build": {
     "beforeDevCommand": "npm run dev",
     "devUrl": "http://127.0.0.1:1420",
     "beforeBuildCommand": "npm run build",
-    "frontendDist": "../dist"
+    "frontendDist": "../dist",
+    "windows": { "staticVCRuntime": true }
   },
   "app": {
     "security": {
@@ -18,5 +19,18 @@
       { "label": "main", "title": "MeshCatalog", "width": 1280, "height": 800 }
     ]
   },
-  "bundle": { "active": false, "icon": ["icons/icon.ico", "icons/icon.png"] }
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico", "icons/icon.png"],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico",
+        "languages": ["Italian"],
+        "template": "windows/installer.nsi"
+      }
+    }
+  }
 }

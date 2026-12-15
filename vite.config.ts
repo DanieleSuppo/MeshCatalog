@@ -4,6 +4,9 @@ import { defineConfig } from 'vite';
 export default defineConfig(({ command }) => ({
   clearScreen: false,
   plugins: [react()],
+  // Production assets must not pick up local dotenv or VITE_* process values.
+  envDir: command === 'build' ? false : undefined,
+  envPrefix: command === 'build' ? [] : undefined,
   // Use Three's ESM sources so Rollup can split the lazy viewport without raising the size budget.
   resolve: command === 'build' ? { alias: [{ find: /^three$/, replacement: 'three/src/Three.js' }] } : undefined,
   build: {

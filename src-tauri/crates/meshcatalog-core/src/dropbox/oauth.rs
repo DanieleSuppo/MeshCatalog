@@ -23,18 +23,28 @@ const POLL: Duration = Duration::from_millis(50);
 mod client_id_env;
 
 pub fn client_id() -> Result<String, IpcError> {
-    configured_client_id(
-        std::env::var(client_id_env::KEY).ok().as_deref(),
-        std::env::current_dir().ok().as_deref(),
-        option_env!("MESHCATALOG_DROPBOX_CLIENT_ID"),
-    )
+    let build = option_env!("MESHCATALOG_DROPBOX_CLIENT_ID");
+    if cfg!(meshcatalog_dropbox_dev) {
+        configured_client_id(
+            true,
+            std::env::var(client_id_env::KEY).ok().as_deref(),
+            std::env::current_dir().ok().as_deref(),
+            build,
+        )
+    } else {
+        configured_client_id(false, None, None, build)
+    }
 }
 
 fn configured_client_id(
+    dev: bool,
     runtime: Option<&str>,
     cwd: Option<&std::path::Path>,
     build: Option<&str>,
 ) -> Result<String, IpcError> {
+    if !dev {
+        return resolve_client_id(None, build);
+    }
     if let Ok(id) = resolve_client_id(runtime, None) {
         return Ok(id);
     }
@@ -298,12 +308,53 @@ mod client_id_tests {
     use std::fs;
 
     #[test]
+    fn release_only_accepts_the_nonblank_embedded_key() {
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().join("child");
+        fs::create_dir(&cwd).unwrap();
+        for path in [root.path(), &cwd] {
+            fs::write(path.join(".env"), "MESHCATALOG_DROPBOX_CLIENT_ID=ignore-me").unwrap();
+        }
+        for embedded in [Some(" fixture-A "), Some("fixture-B"), None, Some(" \t")] {
+            for runtime in [None, Some("ignore-runtime")] {
+                let resolved = configured_client_id(false, runtime, Some(&cwd), embedded);
+                match embedded.map(str::trim).filter(|key| !key.is_empty()) {
+                    Some(key) => assert_eq!(resolved.unwrap(), key),
+                    None => assert!(matches!(resolved, Err(IpcError::DropboxAuthFailed))),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn debug_dotenv_matches_release_quotes_comments_and_multiline_values() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(".env");
+        for (value, expected) in [
+            ("bare # comment", "bare"),
+            ("'single' # comment", "single"),
+            (r#""fixture#literal" # comment"#, "fixture#literal"),
+        ] {
+            fs::write(&path, format!(
+                "OTHER=\"line one\nMESHCATALOG_DROPBOX_CLIENT_ID=ignore\nend\"\nexport MESHCATALOG_DROPBOX_CLIENT_ID={value}\n"
+            )).unwrap();
+            assert_eq!(client_id_env::read_key(&path).as_deref(), Some(expected));
+        }
+        fs::write(
+            &path,
+            "MESHCATALOG_DROPBOX_CLIENT_ID=''\nMESHCATALOG_DROPBOX_CLIENT_ID=ambiguous",
+        )
+        .unwrap();
+        assert_eq!(client_id_env::read_key(&path), None);
+    }
+
+    #[test]
     fn runtime_then_nearest_dotenv_then_embedded_key() {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().join("src-tauri");
         fs::create_dir(&cwd).unwrap();
-        fs::write(root.path().join(".env"), "\r\n # comment\r\nOTHER=ignored\r\n MESHCATALOG_DROPBOX_CLIENT_ID = ''\r\n export MESHCATALOG_DROPBOX_CLIENT_ID = \"root-key\" \r\n").unwrap();
-        let resolve = |runtime| configured_client_id(runtime, Some(&cwd), Some("embedded"));
+        fs::write(root.path().join(".env"), "\r\n # comment\r\nOTHER=ignored\r\n export MESHCATALOG_DROPBOX_CLIENT_ID = \"root-key\" \r\n").unwrap();
+        let resolve = |runtime| configured_client_id(true, runtime, Some(&cwd), Some("embedded"));
         assert_eq!(resolve(Some(" runtime ")).unwrap(), "runtime");
         assert_eq!(resolve(Some(" \t")).unwrap(), "root-key");
         fs::write(
@@ -316,7 +367,7 @@ mod client_id_tests {
         fs::write(cwd.join(".env"), "MESHCATALOG_DROPBOX_CLIENT_ID = '  '").unwrap();
         assert_eq!(resolve(None).unwrap(), "embedded");
         assert!(matches!(
-            configured_client_id(Some(" "), Some(&cwd), Some(" ")),
+            configured_client_id(true, Some(" "), Some(&cwd), Some(" ")),
             Err(IpcError::DropboxAuthFailed)
         ));
     }
