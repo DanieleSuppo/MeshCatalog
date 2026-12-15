@@ -970,7 +970,7 @@ fn over_budget_directory() -> InMemoryRangeReader {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let mut options = FullFileOptions::default().compression_method(CompressionMethod::Stored);
     options
-        .add_extra_data(0xfefe, vec![0; 60 * 1024], true)
+        .add_extra_field(0xfefe, vec![0; 60 * 1024], true)
         .unwrap();
     for i in 0..180 {
         zip.start_file(format!("part_{i}.stl"), options.clone())

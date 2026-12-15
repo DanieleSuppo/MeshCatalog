@@ -342,9 +342,9 @@ pub(crate) fn plate(reader: impl Read + Seek) -> Result<Option<(Vec<u8>, bool)>,
     let mut zip = ZipArchive::new(reader).map_err(corrupt)?;
     let choice = zip
         .file_names()
-        .filter_map(|name| Some((preview_rank(name)?, name)))
-        .min()
-        .map(|(rank, name)| (rank, name.to_owned()));
+        .filter_map(Result::ok)
+        .filter_map(|name| Some((preview_rank(&name)?, name.into_owned())))
+        .min();
     let Some((rank, name)) = choice else {
         return Ok(None);
     };
@@ -360,9 +360,10 @@ pub(crate) fn lychee_preview(bytes: &[u8]) -> Result<Option<Vec<u8>>, IpcError> 
     if let Ok(mut zip) = ZipArchive::new(Cursor::new(bytes)) {
         let name = zip
             .file_names()
+            .filter_map(Result::ok)
             .filter(|name| name.rsplit('/').next() == Some("preview.png"))
-            .min()
-            .map(str::to_owned);
+            .map(|name| name.into_owned())
+            .min();
         if let Some(name) = name {
             let entry = zip.by_name(&name).map_err(corrupt)?;
             let size = entry.size();
@@ -411,13 +412,14 @@ fn lychee_layout(bytes: &[u8]) -> Result<Option<Vec<u8>>, IpcError> {
     };
     let name = zip
         .file_names()
+        .filter_map(Result::ok)
         .filter(|name| {
             [".json", ".lyt", ".txt"]
                 .iter()
                 .any(|suffix| name.ends_with(suffix))
         })
-        .min()
-        .map(str::to_owned);
+        .map(|name| name.into_owned())
+        .min();
     let Some(name) = name else {
         return Ok(None);
     };
