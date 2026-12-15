@@ -29,7 +29,7 @@ pub(crate) fn read_zip_directory(reader: impl Read + Seek) -> ZipResult<Vec<ZipE
         if !entry.is_file() || entry.enclosed_name().is_none() {
             continue;
         }
-        let name = entry.name().replace('\\', "/");
+        let name = entry.name()?.replace('\\', "/");
         let mut components = name.split('/');
         if components
             .clone()

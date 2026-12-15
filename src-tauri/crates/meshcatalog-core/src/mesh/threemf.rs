@@ -57,14 +57,20 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
     let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| MeshError::Corrupt)?;
     let mut catalog = Package::default();
     for index in 0..zip.len() {
-        if !zip.name_for_index(index).is_some_and(is_package_entry) {
+        if !zip
+            .name_for_index(index)
+            .transpose()
+            .map_err(|_| MeshError::Corrupt)?
+            .is_some_and(|name| is_package_entry(&name))
+        {
             continue;
         }
         let entry = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
         if entry.is_file() {
             // OPC part names may be rooted. Package::add validates every segment;
             // names are only lookup keys and are never extracted to disk.
-            catalog.add(entry.name().trim_start_matches('/'), index)?;
+            let name = entry.name().map_err(|_| MeshError::Corrupt)?;
+            catalog.add(name.trim_start_matches('/'), index)?;
         }
     }
     parse_package(catalog, mesh, None, |&index, remaining, parse| {
