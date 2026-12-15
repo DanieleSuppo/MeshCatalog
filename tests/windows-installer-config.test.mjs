@@ -57,6 +57,8 @@ test('US1 installer keeps writes downstream of preflight and limits payload and 
   assert.match(template, /Function \.onInit[\s\S]*StrCpy \$INSTDIR "\$LOCALAPPDATA\\Programs\\\$\{PRODUCT\}"[\s\S]*Call CheckDestination/);
   assert.match(template, /Function un\.onInit[\s\S]*\$INSTDIR != "\$LOCALAPPDATA\\Programs\\\$\{PRODUCT\}"[\s\S]*Call un\.CheckDestination/);
   assert.match(template, /CheckRegistration "MeshCatalogOwner"[\s\S]*CheckRegistration "InstallLocation"[\s\S]*Call \$\{prefix\}CheckAppClosed/);
+  // NSIS GetFullPathName returns an empty string for a not-yet-created directory.
+  assert.match(template, /GetFullPathNameW\(w r0,[^\n]*[\s\S]*Call \$\{prefix\}ReadAttributes/);
   assert.match(template, /GetFinalPathNameByHandleW/);
   assert.match(template, /GetFileInformationByHandleEx/);
   const webview = template.match(/Function EnsureWebView2\r?\n([\s\S]*?)FunctionEnd/)?.[1];

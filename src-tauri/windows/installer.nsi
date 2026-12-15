@@ -118,9 +118,10 @@ FunctionEnd
 ; until the process exits (except the program directory lock released before RMDir).
 ; Missing directories are permitted only below a validated fixed drive root.
 Function ${prefix}CheckDirectory
-  GetFullPathName $1 $0
-  StrLen $2 $0
-  ${If} $1 != $0
+  ; Unlike the NSIS instruction, this lexical check also works before first install.
+  System::Call 'kernel32::GetFullPathNameW(w r0, i ${NSIS_MAX_STRLEN}, w .r1, p 0) i.r2'
+  ${If} $2 == 0
+  ${OrIf} $1 != $0
   ${OrIf} $2 > 220
     Goto unsafe
   ${EndIf}
