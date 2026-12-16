@@ -53,6 +53,20 @@ npm run tauri -- build --target x86_64-pc-windows-msvc --no-bundle -- --locked
 
 This builds from source; it does not produce an installer. `npm run dev` alone serves the frontend, not the native filesystem or catalog commands.
 
+## Personal Windows installer
+
+With the prerequisites above and `npm ci` completed, run this from the repository root on the Windows host:
+
+```powershell
+powershell -NoProfile -File .\src-tauri\scripts\build-windows-release.ps1
+```
+
+Set `MESHCATALOG_DROPBOX_CLIENT_ID` in the process environment or in the repository's local `.env` (process wins). Use the public Dropbox App Key, **not** an App Secret or token. Rebuild after changing it. The installed app uses the compiled key, not a local configuration file.
+
+The script prints the new NSIS setup path under `src-tauri\target\x86_64-pc-windows-msvc\release\bundle\nsis`. Close MeshCatalog first. Setup installs per user in `%LOCALAPPDATA%\Programs\MeshCatalog` and creates a Start menu shortcut. Internet is only needed by setup if WebView2 is missing. The local catalog works offline.
+
+The separate `%LOCALAPPDATA%\MeshCatalog` directory, **including the Dropbox session**, remains after reinstalling or uninstalling. Follow the [personal host verification steps](specs/005-windows-installer/quickstart.md) before relying on the installer with an existing catalog. No public release is produced.
+
 ## Tests
 
 From the repository root, Windows or WSL2 can run the frontend and portable Rust core checks. Install the Rust `rustfmt` and `clippy` components for the formatting and lint commands. On WSL2, install a C/C++ toolchain, `pkg-config` and the usual Rust build prerequisites. No Linux Tauri shell is required for the core tests.

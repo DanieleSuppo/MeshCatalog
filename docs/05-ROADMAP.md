@@ -9,7 +9,8 @@
 | **M2** | Thumbnailer Headless `wgpu` + Estrazione `.3mf`/`.lys` + Viewer 3D On-Demand | **Completata** |
 | **M3** | Motore Tassonomico Automatico + Smart Folder Preview + UI Completa | **Completata** |
 | **M4** | Connettore Dropbox "Zero-Explosion" (`OAuth PKCE` + `HTTP Range` ZIP) | **Completata** |
-| **M5 (v2+)** | Duplicati, "Apri in Bambu Studio / Lychee", AI Vision Locale (CLIP/ONNX) | Prossima |
+| **005 — Windows v1.0** | Installer personale NSIS x64, icone, Dropbox e conservazione dati | **Completata** |
+| **M5 (v2+)** | 006 Slicer, 007 Duplicati, poi altre evoluzioni | Prossima |
 
 ---
 
@@ -43,6 +44,10 @@
 - Integrazione interruttore utente `render_cloud_stl_in_ram` per i soli-STL su Dropbox privi di foto.
 - Unificazione trasparente nella UI tra sorgente locale SSD e sorgente Dropbox con badge chiari.
 - **Criterio di uscita:** Tutti i ~700 GB (SSD + Dropbox) navigabili con anteprime, contenuti `.zip` visibili e zero byte scaricati nella cartella Dropbox locale.
+
+### 005 — Installer personale Windows v1.0 (completata)
+
+Setup NSIS per utente corrente verificato sul PC Windows 11 x64. Installazione, sostituzione diretta, disinstallazione e reinstallazione preservano la directory dati. Build con App Key pubblica incorporata, nessun `.env` installato. [Procedura ed evidenze](../specs/005-windows-installer/quickstart.md). Nessuna pubblicazione pubblica.
 
 ### M5 (v2+) — Evoluzioni Pianificate
 - **Gestione Duplicati:** Rilevazione doppioni esatti `BLAKE3` / `content_hash` e `ZIP` vs cartella estratta, con spostamento sicuro nel Cestino di Windows.

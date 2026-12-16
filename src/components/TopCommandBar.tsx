@@ -11,6 +11,7 @@ import {
 } from './ScanNoticeCenter';
 
 export interface TopCommandBarProps {
+  version?: string;
   status: ScanStatusDto | null;
   scanError?: string | null;
   onScanAll: () => void;
@@ -47,7 +48,7 @@ export interface TopCommandBarProps {
   viewerNotices?: ScanNotice[];
 }
 
-export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPauseScan, onResumeScan, viewMode, onView, searchText, onSearch,
+export function TopCommandBar({ version, status, scanError, onScanAll, onCancelScan, onPauseScan, onResumeScan, viewMode, onView, searchText, onSearch,
   queryTimeMs, hasSources, navOpen, onToggleNav, cloudRamEnabled = false, cloudRamBusy, cloudRamError, onToggleCloudRam, onRetryCloudRam,
   sources = [], liveErrors = [], settingsError, actionError, onRetryReads, dropboxError, taxonomyError, onRetryTaxonomy,
   catalogError, onRetryCatalog, dismissError, onDismissNotice, onDismissAll, onReauthDropbox, viewerNotices = [] }: TopCommandBarProps) {
@@ -110,6 +111,7 @@ export function TopCommandBar({ status, scanError, onScanAll, onCancelScan, onPa
         </span></>}
       {onToggleCloudRam && <button type="button" className="cloud-ram-switch" role="switch" aria-checked={cloudRamEnabled}
         disabled={cloudRamBusy} onClick={() => onToggleCloudRam(!cloudRamEnabled)}>Genera render 3D in RAM per modelli Cloud privi di foto</button>}
+      {version && <span className="number" aria-label={`Versione ${version}`}>v{version}</span>}
       <span className="query-time">Query <span className="number">{queryTimeMs == null ? '—' : `${formatNumber(queryTimeMs)} ms`}</span></span>
     </div>
     <ScanNoticeCenter notices={notices} dismissError={dismissError} onDismissNotice={onDismissNotice} onDismissAll={onDismissAll} />

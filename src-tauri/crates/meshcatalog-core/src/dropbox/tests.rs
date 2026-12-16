@@ -264,6 +264,166 @@ fn invalid_grant_stops_without_sending_the_protected_request() {
     assert_eq!(store.load().unwrap().unwrap().access_token, "old");
 }
 
+struct OAuthMock {
+    key: &'static str,
+    challenge: Mutex<String>,
+    exchanges: AtomicUsize,
+    refreshes: AtomicUsize,
+}
+
+impl DropboxClient for OAuthMock {
+    fn exchange_code(
+        &self,
+        code: &str,
+        verifier: &str,
+        redirect: &Url,
+    ) -> DropboxResult<DropboxToken> {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+        use sha2::{Digest, Sha256};
+        assert_eq!(code, "fixture-code");
+        assert_eq!(redirect.as_str(), oauth::REDIRECT_URI);
+        assert_eq!(
+            *self.challenge.lock().unwrap(),
+            URL_SAFE_NO_PAD.encode(Sha256::digest(verifier))
+        );
+        if self.exchanges.fetch_add(1, Ordering::SeqCst) == 0 {
+            return Err(DropboxError::Unavailable(None));
+        }
+        Ok(DropboxToken {
+            access_token: "fixture-access".into(),
+            refresh_token: Some("fixture-refresh".into()),
+            expires_in: 1,
+        })
+    }
+
+    fn refresh_token(&self, refresh_token: &str) -> DropboxResult<DropboxToken> {
+        assert_eq!(self.key, "fixture-app-key");
+        assert_eq!(refresh_token, "fixture-refresh");
+        self.refreshes.fetch_add(1, Ordering::SeqCst);
+        Ok(refreshed())
+    }
+
+    fn get_current_account(&self, token: &str) -> DropboxResult<DropboxAccount> {
+        assert_eq!(token, "fixture-access");
+        Ok(DropboxAccount {
+            account_id: "fixture-account".into(),
+            email: "fixture@example.test".into(),
+        })
+    }
+
+    fn list_folder(
+        &self,
+        token: &str,
+        _: &str,
+        _: bool,
+        _: bool,
+        _: u32,
+    ) -> DropboxResult<DropboxListPage> {
+        assert_eq!(token, "new");
+        Ok(DropboxListPage {
+            entries: vec![],
+            cursor: "done".into(),
+            has_more: false,
+        })
+    }
+
+    fn revoke_token(&self, _: &str) -> DropboxResult<()> {
+        unreachable!()
+    }
+    fn list_folder_continue(&self, _: &str, _: &str) -> DropboxResult<DropboxListPage> {
+        unreachable!()
+    }
+    fn get_temporary_link(&self, _: &str, _: &str) -> DropboxResult<DropboxTemporaryLink> {
+        unreachable!()
+    }
+    fn open_range(
+        &self,
+        _: Url,
+        _: u64,
+        _: &CancellationToken,
+    ) -> Result<Box<dyn RemoteRangeReader>, IpcError> {
+        unreachable!()
+    }
+    fn get_thumbnail_batch(&self, _: &str, _: &[String]) -> DropboxResult<Vec<DropboxThumbnail>> {
+        unreachable!()
+    }
+    fn download(&self, _: &str, _: &str, _: u64, _: &CancellationToken) -> DropboxResult<Vec<u8>> {
+        unreachable!()
+    }
+}
+
+#[test]
+fn oauth_denial_and_offline_do_not_save_then_retry_uses_the_same_client_for_refresh() {
+    use std::{
+        io::{Read, Write},
+        net::TcpStream,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let db =
+        crate::db::Database::open(&tmp.path().canonicalize().unwrap().join("catalog.db")).unwrap();
+    let key = oauth::resolve_client_id(None, Some("fixture-app-key")).unwrap();
+    let client = Arc::new(OAuthMock {
+        key: "fixture-app-key",
+        challenge: Mutex::default(),
+        exchanges: AtomicUsize::default(),
+        refreshes: AtomicUsize::default(),
+    });
+    let store = Arc::new(Store::default());
+    let connector = account::DropboxConnector::new(client.clone(), store.clone());
+    for (query, expected) in [
+        ("error=access_denied", Some("DROPBOX_AUTH_FAILED")),
+        ("code=fixture-code", Some("DROPBOX_NETWORK_ERROR")),
+        ("code=fixture-code", None),
+    ] {
+        let cancel = CancellationToken::new();
+        std::thread::scope(|scope| {
+            let callback = |url: &Url| {
+                let params: std::collections::BTreeMap<_, _> = url.query_pairs().collect();
+                assert_eq!(params["client_id"], client.key);
+                assert_eq!(params["code_challenge_method"], "S256");
+                assert_eq!(
+                    params["scope"],
+                    "account_info.read files.metadata.read files.content.read"
+                );
+                *client.challenge.lock().unwrap() = params["code_challenge"].to_string();
+                let state = params["state"].to_string();
+                scope.spawn(move || {
+                    let mut stream = TcpStream::connect(("127.0.0.1", 53682)).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                    write!(stream, "GET /callback?{query}&state={state} HTTP/1.1\r\nHost: localhost:53682\r\n\r\n").unwrap();
+                    // Send the complete request before reading the reply. Keep the
+                    // exclusive Windows callback port reusable across the three attempts.
+                    stream.shutdown(std::net::Shutdown::Write).unwrap();
+                    let mut reply = String::new();
+                    stream.read_to_string(&mut reply).unwrap();
+                    assert!(reply.starts_with(if expected.is_some() { "HTTP/1.1 400" } else { "HTTP/1.1 200" }));
+                    for value in ["fixture-code", "fixture-app-key", "fixture-access", "fixture@example.test", &state] {
+                        assert!(!reply.contains(value));
+                    }
+                });
+                Ok(())
+            };
+            let session = oauth::authorize(connector.client(), &key, &cancel, callback);
+            assert!(store.load().unwrap().is_none());
+            assert!(!connector.status(&db).unwrap().connected);
+            if let Some(expected) = expected {
+                let error = serde_json::to_string(&session.err().unwrap()).unwrap();
+                assert!(error.contains(expected));
+                assert!(!error.contains("fixture-"));
+            } else {
+                connector
+                    .save_authorization(&db, &session.unwrap())
+                    .unwrap();
+                assert!(connector.status(&db).unwrap().connected);
+                connector.browse("", &cancel).unwrap();
+            }
+        });
+    }
+    assert_eq!(client.exchanges.load(Ordering::SeqCst), 2);
+    assert_eq!(client.refreshes.load(Ordering::SeqCst), 1);
+    assert_eq!(store.load().unwrap().unwrap().access_token, "new");
+}
+
 #[test]
 fn partial_ranges_require_exact_206_metadata_before_reading_any_body() {
     for (status, range) in [

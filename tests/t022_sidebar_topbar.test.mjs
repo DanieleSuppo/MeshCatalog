@@ -4,6 +4,11 @@ import { after, before, test } from 'node:test';
 import { createSsrTestServer } from './fixtures/viteSsr.mjs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { act } from 'react';
+import { createRoot } from 'react-dom/client';
+import { JSDOM } from 'jsdom';
+import { mockIPC } from '@tauri-apps/api/mocks';
+import { catalogFixture } from './fixtures/catalog.mjs';
 
 let server;
 let SourceSidebar;
@@ -87,6 +92,46 @@ test('T022 topbar renders scan-all action and idle pill', () => {
   );
   assert.match(html, /Scansiona tutto/);
   assert.match(html, /Pronto/);
+});
+
+for (const version of ['42.7.13', null]) {
+  test(`T006 app ${version ? 'shows the Tauri version' : 'keeps the catalog usable without version metadata'}`, async () => {
+    const dom = new JSDOM('<div id="root"></div>', { pretendToBeVisual: true, url: 'http://localhost' });
+    const ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+    dom.window.ResizeObserver = ResizeObserver;
+    const globals = { window: dom.window, document: dom.window.document, ResizeObserver, IS_REACT_ACT_ENVIRONMENT: true };
+    Object.assign(globalThis, globals);
+    let versionRequests = 0;
+    mockIPC((command, args) => {
+      if (command === 'plugin:app|version') {
+        versionRequests += 1;
+        if (version === null) throw new Error('Metadata unavailable');
+        return version;
+      }
+      return catalogFixture(command, args);
+    }, { shouldMockEvents: true });
+    const root = createRoot(document.querySelector('#root'));
+    try {
+      const { App } = await server.ssrLoadModule('/src/App.tsx');
+      await act(async () => root.render(createElement(App)));
+      assert.equal(versionRequests, 1);
+      const header = document.querySelector('.command-area');
+      assert.equal(header.querySelector('input[type="search"]').disabled, false);
+      assert.equal(header.querySelector('[role="alert"]'), null);
+      if (version === null) assert.doesNotMatch(header.textContent, /\bv\d+\.\d+\.\d+\b/);
+      else assert.ok(header.textContent.includes(version));
+    } finally {
+      await act(async () => root.unmount());
+      dom.window.close();
+      for (const name of Object.keys(globals)) delete globalThis[name];
+    }
+  });
+}
+
+test('T006 version permission is scoped to the app version command', async () => {
+  const { permissions } = JSON.parse(await readFile('src-tauri/capabilities/default.json', 'utf8'));
+  assert.ok(permissions.includes('core:app:allow-version'));
+  assert.ok(!permissions.some(permission => ['core:default', 'core:app:default'].includes(permission)));
 });
 
 test('T022 topbar renders running progress pill with cancel', () => {

@@ -81,6 +81,43 @@ test('Dropbox scope, reauthorization, lazy picker levels, overlap, and disconnec
   await clear();
 });
 
+test('denied and offline Dropbox connection leave local browsing available and allow a safe retry', async () => {
+  const disconnected = catalogFixture('get_dropbox_account_status');
+  const email = 'retry@example.test';
+  const secret = 'fixture-sensitive-detail';
+  let status = disconnected;
+  let attempts = 0;
+  calls.length = 0;
+  handler = (command, args) => {
+    if (command === 'get_dropbox_account_status') return status;
+    if (command === 'connect_dropbox_oauth') {
+      const code = ['DROPBOX_AUTH_FAILED', 'DROPBOX_NETWORK_ERROR'][attempts++];
+      if (code) throw { code, message: secret, details: secret };
+      status = { connected: true, needsReauth: false, accountId: 'retry', accountEmail: email };
+      return { accountEmail: email };
+    }
+    return catalogFixture(command, args);
+  };
+  await render(App);
+  const accountPanel = document.querySelector('.dropbox-account');
+  for (const message of [/Autorizzazione Dropbox non riuscita.*riprova/i, /Dropbox non raggiungibile.*riprova/i]) {
+    await click(button('Connetti Dropbox'));
+    assert.match(document.querySelector('.command-area [role=alert]').textContent, message);
+    assert.doesNotMatch(document.body.textContent, new RegExp(secret));
+    assert.equal(button('Connetti Dropbox').disabled, false);
+    assert.equal(document.querySelector('.dropbox-folder-picker'), null);
+    await click(button('Locali', document.querySelector('.scope-nav')));
+    assert.match(document.querySelector('.tree-nav').textContent, /Atelier/);
+    assert.equal(calls.findLast(([command]) => command === 'search_catalog')[1].query.sourceFilter, 'local');
+  }
+  assert.ok(!calls.some(([command]) => command === 'browse_dropbox_folders' || command === 'start_index_scan'));
+  await click(button('Connetti Dropbox'));
+  assert.equal(attempts, 3);
+  assert.match(accountPanel.textContent, /retry@example\.test/);
+  assert.equal(document.querySelector('.command-area [role=alert]'), null);
+  await clear();
+});
+
 test('cloud RAM switch starts off, uses saved settings, and reports write failure', async () => {
   const settings = Promise.withResolvers();
   const write = Promise.withResolvers();

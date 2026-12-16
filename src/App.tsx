@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getVersion } from '@tauri-apps/api/app';
 import * as ipc from './api/tauriClient';
 import { invalidateViewerMeshes } from './api/viewerMeshCache';
 import { useCatalogRead, userMessage, type ReadFailure } from './api/useCatalogRead';
@@ -136,6 +137,14 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
 }
 
 export function App() {
+  const [version, setVersion] = useState<string>();
+  useEffect(() => {
+    let mounted = true;
+    void getVersion().then(value => { if (mounted) setVersion(value); }).catch(() => {
+      // Version metadata is optional; the local catalog does not depend on it.
+    });
+    return () => { mounted = false; };
+  }, []);
   const [revision, setRevision] = useState(0);
   const [accountRevision, setAccountRevision] = useState(0);
   const refreshDropboxStatus = useCallback(() => setAccountRevision(v => v + 1), []);
@@ -368,7 +377,7 @@ export function App() {
   const firstRun = sources.value?.length === 0;
   const hasContent = page && (page.subfolders.length > 0 || page.items.length > 0);
   return <div className="studio-shell" data-nav-open={navOpen}>
-    <TopCommandBar status={indexer.status} scanError={indexer.scanError} onScanAll={() => void indexer.scan()} onCancelScan={indexer.cancel}
+    <TopCommandBar version={version} status={indexer.status} scanError={indexer.scanError} onScanAll={() => void indexer.scan()} onCancelScan={indexer.cancel}
       onPauseScan={indexer.pause} onResumeScan={indexer.resume}
       viewMode={viewMode} onView={mode => { setView(mode); select(null); setQuickLook(false); }} searchText={searchText} onSearch={value => { setSearchText(value); select(null); setQuickLook(false); }}
       queryTimeMs={page?.queryTimeMs} hasSources={!!sources.value?.length} navOpen={navOpen} onToggleNav={() => setNavOpen(open => !open)}
