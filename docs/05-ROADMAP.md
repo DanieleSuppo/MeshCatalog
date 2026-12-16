@@ -10,7 +10,7 @@
 | **M3** | Motore Tassonomico Automatico + Smart Folder Preview + UI Completa | **Completata** |
 | **M4** | Connettore Dropbox "Zero-Explosion" (`OAuth PKCE` + `HTTP Range` ZIP) | **Completata** |
 | **005 — Windows v1.0** | Installer personale NSIS x64, icone, Dropbox e conservazione dati | **Completata** |
-| **M5 (v2+)** | 006 Slicer, 007 Duplicati, poi altre evoluzioni | Prossima |
+| **M5 (v2+)** | 006–009 Ricerca e navigazione, 010 Slicer, 011 Duplicati, 012 AI Vision opzionale | Prossima |
 
 ---
 
@@ -50,10 +50,20 @@
 Setup NSIS per utente corrente verificato sul PC Windows 11 x64. Installazione, sostituzione diretta, disinstallazione e reinstallazione preservano la directory dati. Build con App Key pubblica incorporata, nessun `.env` installato. [Procedura ed evidenze](../specs/005-windows-installer/quickstart.md). Nessuna pubblicazione pubblica.
 
 ### M5 (v2+) — Evoluzioni Pianificate
-- **Gestione Duplicati:** Rilevazione doppioni esatti `BLAKE3` / `content_hash` e `ZIP` vs cartella estratta, con spostamento sicuro nel Cestino di Windows.
-- **Integrazione Slicer:** Azioni rapide *"Apri in Bambu Studio"*, *"Apri in Lychee Slicer"* (con download on-demand mirato se il modello è su Cloud).
-- **AI Vision Locale (ONNX / CLIP):** Classificazione automatica delle miniature `.webp` per pack privi di nomi significativi.
-- **Lychee Tier 2:** Estrazione sperimentale mesh 3D da `.lys` tramite specifiche open-source della community.
+
+Ogni `spec_prompt.md` è l’input per `/speckit-specify`, non una specifica approvata. Avvia un solo verticale alla volta secondo `AGENTS.md`. Usa il branch e la directory espliciti del prompt: le cartelle future sono già presenti, quindi la numerazione automatica salterebbe le tappe prenotate.
+
+| Ordine e prompt | Risultato atteso |
+| :--- | :--- |
+| [006 · Ricerca e tassonomia](../specs/006-search-taxonomy-v2/spec_prompt.md) | Rilevanza, sinonimi bilingui e riconoscimento dei creatori. |
+| [007 · Copertine intelligenti](../specs/007-smart-preview-v2/spec_prompt.md) | Soggetto rappresentativo, confronto tra immagini e render, angolazione iniziale. |
+| [008 · Famiglie virtuali](../specs/008-model-families/spec_prompt.md) | Distinguere modelli, preparazioni, varianti e parti senza fondere gli originali. |
+| [009 · Navigazione adattiva](../specs/009-adaptive-browsing/spec_prompt.md) | Schede e mosaici adatti a soggetti, kit e raccolte. |
+| [010 · Integrazione Slicer](../specs/010-slicer-integration/spec_prompt.md) | Aprire la variante scelta in Bambu Studio o Lychee Slicer. |
+| [011 · Duplicati](../specs/011-duplicate-management/spec_prompt.md) | Confrontare copie esatte e archivi in sola lettura. Il Cestino richiede un emendamento al Principio I e un verticale separato. |
+| [012 · AI Vision locale](../specs/012-local-ai-vision/spec_prompt.md) | Valutazione opzionale sui casi residui, prima di decidere l’adozione. |
+
+**Fuori sequenza — Lychee Tier 2:** estrazione sperimentale mesh 3D da `.lys` tramite specifiche open-source della community.
 
 ---
 
