@@ -183,6 +183,8 @@ export interface SearchResultPage {
   items: ModelCardDto[] | FileCardDto[];
   facetCounts: Record<string, FacetCountDto[]>;
   queryTimeMs: number;
+  canRequestAffinity?: true;
+  affinity?: { total: number; items: ModelCardDto[] | FileCardDto[] };
 }
 
 export interface ModelDetailDto {

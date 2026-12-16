@@ -197,9 +197,11 @@ pub(crate) async fn get_folder_tree(
 pub(crate) async fn search_catalog(
     state: State<'_, AppState>,
     query: SearchQuery,
+    request_affinity: Option<bool>,
 ) -> Result<SearchResultPage, IpcError> {
     let db = state.db.clone();
-    blocking(move || db.search_catalog(&query)).await
+    blocking(move || db.search_catalog_with_affinity(&query, request_affinity.unwrap_or(false)))
+        .await
 }
 
 #[tauri::command]

@@ -4,7 +4,7 @@ use common::{Events, Fixture};
 use meshcatalog_core::{
     contracts::{
         IndexerBatchUpdatedEvent, IndexerErrorEvent, IndexerPass, IndexerProgressEvent,
-        SearchItemDto, SearchQuery, SourceFilter, SourceStatus, ViewMode,
+        SearchItemDto, SearchQuery, SourceFilter, SourceStatus, TagOverrideAction, ViewMode,
     },
     pipeline::{run_scan, PipelineSink},
     scanner::attr_guard::{
@@ -334,6 +334,12 @@ fn moving_pack_and_zip_preserves_model_ids_and_refreshes_both_search_indexes() {
     scan(&f, &OsMetadataInspector);
     let pack = model(&f, "Obsidian");
     let archive = model(&f, "Garnet.zip");
+    for id in [pack.0, archive.0] {
+        f.db.override_model_tag(id, "theme", "horror", TagOverrideAction::Add)
+            .unwrap();
+        f.db.override_model_tag(id, "theme", "fantasy", TagOverrideAction::Exclude)
+            .unwrap();
+    }
     fs::create_dir(f.root.join("destination")).unwrap();
     fs::rename(f.root.join("Obsidian"), f.root.join("destination/Emerald")).unwrap();
     fs::rename(
@@ -381,6 +387,131 @@ fn moving_pack_and_zip_preserves_model_ids_and_refreshes_both_search_indexes() {
     assert_eq!(entry.parent_archive_id, Some(parent.id));
     assert_eq!(count(&f, "SELECT count(*) FROM models"), 2);
     assert_eq!(count(&f, "SELECT count(*) FROM files"), 4);
+    for view_mode in [ViewMode::Models, ViewMode::Files] {
+        for (text, totals) in [("horror", (2, 4)), ("fantasy", (0, 0))] {
+            let page =
+                f.db.search_catalog(&SearchQuery {
+                    text: text.into(),
+                    view_mode,
+                    source_filter: SourceFilter::All,
+                    source_id: None,
+                    folder_id: None,
+                    facets: Default::default(),
+                    limit: 10,
+                    offset: 0,
+                })
+                .unwrap();
+            assert_eq!((page.total_models, page.total_files), totals);
+        }
+    }
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM model_tags WHERE origin='user_override' AND is_excluded"
+        ),
+        2
+    );
+}
+
+#[test]
+fn image_fts_follows_live_attachment_detachment_and_removal() {
+    let f = Fixture::new();
+    let photo = "Dragon's Rest/Wall.png";
+    let mesh = "Dragon's Rest/Part.stl";
+    f.file(photo, b"image metadata only");
+    let indexed_image = || {
+        f.db.with_reader(|c| {
+            Ok(c.query_row(
+                "SELECT f.id,f.model_id,i.model_id,i.rel_path,f.search_version
+            FROM files f JOIN files_fts i ON i.rowid=f.id WHERE f.filename='Wall.png'",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<i64>>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap()
+    };
+    scan(&f, &OsMetadataInspector);
+    let (id, model_id, fts_model, bare_context, version) = indexed_image();
+    assert_eq!(
+        (model_id, fts_model, version),
+        (
+            None,
+            None,
+            meshcatalog_core::taxonomy::TAXONOMY_RULES_VERSION
+        )
+    );
+    assert!(!bare_context.is_empty());
+
+    f.file(mesh, b"mesh");
+    scan(&f, &OsMetadataInspector);
+    let (same, attached, indexed, context, current) = indexed_image();
+    assert_eq!(
+        (same, attached, indexed, current),
+        (id, Some(model(&f, "Dragon's Rest").0), attached, version)
+    );
+    assert_ne!(context, bare_context);
+
+    fs::remove_file(f.root.join(mesh)).unwrap();
+    scan(&f, &OsMetadataInspector);
+    assert_eq!(indexed_image(), (id, None, None, bare_context, version));
+    fs::remove_file(f.root.join(photo)).unwrap();
+    scan(&f, &OsMetadataInspector);
+    assert_eq!(count(&f, "SELECT count(*) FROM files_fts"), 0);
+}
+
+#[test]
+fn canonical_path_change_invalidates_taxonomy_even_when_search_tokens_are_equal() {
+    let f = Fixture::new();
+    f.file("Pack/Component.stl", b"component");
+    f.file("Pack/Base.stl", b"base");
+    scan(&f, &OsMetadataInspector);
+    let id = model(&f, "Pack").0;
+    f.db.with_writer(|c| {
+        Ok(c.execute_batch(
+            "CREATE TEMP TABLE invalidated(model_id);
+         CREATE TEMP TRIGGER observe_invalidation AFTER UPDATE OF taxonomy_version ON models
+         WHEN OLD.taxonomy_version>0 AND NEW.taxonomy_version=0
+         BEGIN INSERT INTO invalidated VALUES(NEW.id); END;",
+        )?)
+    })
+    .unwrap();
+    let original = f.root.join("Pack/Component.stl");
+    let staged = f.root.with_file_name("staged-component.stl");
+    fs::rename(&original, &staged).unwrap();
+    fs::rename(&staged, f.root.join("Pack/COMPONENT.stl")).unwrap();
+    scan(&f, &OsMetadataInspector);
+    f.db.with_writer(|c| {
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM invalidated WHERE model_id=?1",
+                [id],
+                |r| r.get::<_, i64>(0)
+            )?,
+            1
+        );
+        Ok(())
+    })
+    .unwrap();
+    let detail = f.db.get_model_detail(id).unwrap();
+    assert!(detail
+        .files
+        .iter()
+        .any(|file| file.rel_path == "COMPONENT.stl"));
+    assert_eq!(
+        count(
+            &f,
+            "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'filename:component'"
+        ),
+        1
+    );
 }
 
 #[test]

@@ -1,4 +1,15 @@
-use std::time::{Duration, Instant};
+mod common;
+
+use std::{
+    fs,
+    io::Write,
+    time::{Duration, Instant},
+};
+
+use common::{Events, Fixture};
+use meshcatalog_core::{pipeline::run_scan, scanner::attr_guard::OsMetadataInspector};
+use tokio_util::sync::CancellationToken;
+use zip::{write::SimpleFileOptions, ZipWriter};
 
 use meshcatalog_core::{
     contracts::{
@@ -130,6 +141,500 @@ fn counts<'a>(page: &'a SearchResultPage, facet: &str) -> Vec<(&'a str, i64)> {
         .collect()
 }
 
+fn subject_catalog() -> (tempfile::TempDir, Database) {
+    let (tmp, db) = catalog(false);
+    db.with_writer(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO folders (id,source_id,parent_id,rel_path,name) VALUES
+                (8,1,1,'Cases','Cases'),(9,1,8,'Cases/Knight','Knight');
+             INSERT INTO models (id,source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,updated_at) VALUES
+                (101,1,8,'folder_pack','local://library/Cases/Z','Zulu Dragon','BlueDragon32mm_AB007',0),
+                (102,1,8,'folder_pack','local://library/Cases/B','Beta Dragon','BLUE-DRAGON_32mm_AB008',0),
+                (103,1,8,'folder_pack','local://library/Cases/G','Gamma Dragon','Blue_Dragon_75mm_AB0071',0),
+                (104,1,8,'folder_pack','local://library/Cases/K','Alpha Kit','Kit',0),
+                (105,1,8,'folder_pack','local://library/Cases/T','Aardvark Tower','Tower',0),
+                (106,1,9,'folder_pack','local://library/Cases/Knight','Knight','Knight',0),
+                (107,1,8,'folder_pack','local://library/Cases/W','Wall','Wall',0),
+                (108,1,8,'folder_pack','local://library/Cases/I','Ice Wizard','IceWizard',0),
+                (109,1,8,'folder_pack','local://library/Cases/D','Dwarf King','DwarfKing',0),
+                (110,1,8,'folder_pack','local://library/Cases/S','Goblin Scout','GoblinScout',0),
+                (111,1,8,'folder_pack','local://library/Cases/C','Code','AB7',0);
+             WITH names(id,model,name) AS (VALUES (1011,101,'Z body'),(1021,102,'B body'),(1031,103,'G body'),
+                (1041,104,'A Dragon Wing'),(1042,104,'Cross'),(1043,104,'Member'),(1051,105,'A tower'),
+                (1061,106,'Knight'),(1071,107,'Wall'),(1081,108,'Wizard'),(1091,109,'Dwarf'),(1101,110,'Goblin'),(1111,111,'AB7'))
+             INSERT INTO files(id,model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes)
+             SELECT n.id,m.id,1,m.folder_id,m.canonical_uri || '/' || n.name || '.stl',n.name || '.stl',n.name || '.stl','stl','local_resident',32
+             FROM names n JOIN models m ON m.id=n.model;
+             INSERT INTO files_fts(rowid,file_id,model_id,filename,ext,rel_path)
+             SELECT id,id,model_id,filename,ext,CASE model_id WHEN 105 THEN 'dragon valley' ELSE 'cases' END FROM files WHERE id>=1000;
+             INSERT INTO models_fts(rowid,model_id,title,path_tokens,file_tokens,tags_it_en) VALUES
+                (101,101,'blue dragon 32 mm ab 007 ʬmeshcatalogboundary ab007 ʬmeshcatalogboundary 32mm','cases','z body','fantasy'),
+                (102,102,'blue dragon 32mm ab008','cases','b body','fantasy'),
+                (103,103,'blue dragon 75mm ab0071','cases','g body','fantasy'),
+                (104,104,'kit','cases','dragon wing ʬmeshcatalogboundary cross ʬmeshcatalogboundary member','fantasy'),
+                (105,105,'tower','dragon valley','a tower','fantasy'),
+                (106,106,'knight','cases qz009','knight','fantasy dragon wizard'),
+                (107,107,'wall','cases','wall','dragons rest'),
+                (108,108,'ice wizard','cases','wizard','fantasy'),(109,109,'dwarf king','cases','dwarf','fantasy'),
+                (110,110,'goblin scout','cases','goblin','fantasy'),(111,111,'ab7','cases','ab7','');
+             INSERT INTO model_tags(model_id,tag_id,origin,confidence)
+             SELECT m.id,t.id,'auto',0.85 FROM models m CROSS JOIN tags t
+             WHERE (m.id IN (101,102,103,104,105,106,108,109,110) AND t.slug='fantasy')
+                OR (m.id=107 AND t.slug IN ('dragons_rest','scenery')) OR (m.id=105 AND t.slug='scenery')
+                OR (m.id=106 AND t.slug='miniature');",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }).unwrap();
+    (tmp, db)
+}
+
+fn ordered_ids(items: &[SearchItemDto]) -> Vec<i64> {
+    items
+        .iter()
+        .map(|item| match item {
+            SearchItemDto::Model(m) => m.id,
+            SearchItemDto::File(f) => f.id,
+        })
+        .collect()
+}
+
+#[test]
+fn conjunction_ranks_by_weakest_required_proof_before_offset() {
+    let (_tmp, db) = subject_catalog();
+    db.with_writer(|c| Ok(c.execute_batch(
+        "UPDATE models_fts SET file_tokens=file_tokens || ' marker' WHERE rowid BETWEEN 101 AND 105;
+         UPDATE files_fts SET filename=filename || ' marker' WHERE rowid IN (1011,1021,1031,1041,1051);",
+    )?)).unwrap();
+    for (view_mode, expected) in [
+        (ViewMode::Models, [104, 102, 103, 101, 105]),
+        (ViewMode::Files, [1041, 1021, 1031, 1011, 1051]),
+    ] {
+        let mut q = query("dragon marker");
+        q.folder_id = Some(8);
+        q.view_mode = view_mode;
+        q.limit = 2;
+        for offset in [0, 2, 4, 6] {
+            q.offset = offset;
+            let page = db.search_catalog(&q).unwrap();
+            // Component evidence for marker ties title and component; context remains last.
+            assert_eq!(
+                ordered_ids(&page.items),
+                expected
+                    .iter()
+                    .copied()
+                    .skip(offset as usize)
+                    .take(2)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!((page.total_models, page.total_files), (5, 5));
+        }
+    }
+}
+
+#[test]
+fn subjects_rank_globally_without_broad_tags_or_sibling_phrases() {
+    let (_tmp, db) = subject_catalog();
+    for (view, ranked) in [
+        (ViewMode::Models, [102, 103, 101, 104, 105]),
+        (ViewMode::Files, [1021, 1031, 1011, 1041, 1051]),
+    ] {
+        for text in ["drago", "draghi", "dragon", "dragons"] {
+            let mut q = query(text);
+            q.folder_id = Some(8);
+            q.view_mode = view;
+            q.limit = 2;
+            for offset in [0, 2, 4, 6] {
+                q.offset = offset;
+                let page = db.search_catalog(&q).unwrap();
+                assert_eq!(
+                    (page.total_models, page.total_files),
+                    (5, 5),
+                    "{view:?} {text}"
+                );
+                assert_eq!(
+                    ordered_ids(&page.items),
+                    ranked
+                        .iter()
+                        .copied()
+                        .skip(offset as usize)
+                        .take(2)
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+        for (text, models, files) in [
+            ("wizard", &[108][..], &[1081][..]),
+            ("mago", &[108], &[1081]),
+            ("nano", &[109], &[1091]),
+            ("dwarves", &[109], &[1091]),
+            ("goblin", &[110], &[1101]),
+            ("blue dragon 32mm", &[101, 102], &[1011, 1021]),
+            ("bluedragon", &[101, 102, 103], &[1011, 1021, 1031]),
+            ("AB007", &[101], &[1011]),
+            ("AB008", &[102], &[1021]),
+            ("AB0071", &[103], &[1031]),
+            ("AB7", &[111], &[1111]),
+            ("pupazzetti fantasy", &[106], &[1061]),
+            ("scenario", &[105, 107], &[1051, 1071]),
+            ("drag valley", &[105], &[1051]),
+            ("dragon NOT \"wing\"* OR {title}:knight", &[], &[]),
+        ] {
+            let mut q = query(text);
+            q.folder_id = Some(8);
+            q.view_mode = view;
+            assert_eq!(
+                ids(&db.search_catalog(&q).unwrap()),
+                if view == ViewMode::Models {
+                    models
+                } else {
+                    files
+                },
+                "{view:?} {text}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_atomic_support_phrase_cannot_match_across_members() {
+    let (_tmp, db) = subject_catalog();
+    let mut q = query("già supportato");
+    q.folder_id = Some(8);
+    for (tokens, models) in [
+        ("gia ʬmeshcatalogboundary supportato", 0),
+        ("gia supportato", 1),
+    ] {
+        db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE models_fts SET file_tokens=?1 WHERE rowid=104",
+                [tokens],
+            )?;
+            conn.execute("UPDATE files_fts SET filename='gia' WHERE rowid=1042", [])?;
+            conn.execute(
+                "UPDATE files_fts SET filename='supportato' WHERE rowid=1043",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let page = db.search_catalog(&q).unwrap();
+        assert_eq!((page.total_models, page.total_files), (models, 0));
+    }
+}
+
+#[test]
+fn each_view_orders_by_the_weakest_required_concept_not_the_best_single_hit() {
+    let (_tmp, db) = subject_catalog();
+    db.with_writer(|conn| {
+        conn.execute_batch(
+            "UPDATE models_fts SET path_tokens='cases marker' WHERE rowid=101;
+            UPDATE models_fts SET title=title || ' marker' WHERE rowid IN (104,105);",
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    for (view, ranked) in [
+        (ViewMode::Models, [104, 105, 101]),
+        (ViewMode::Files, [1041, 1051, 1011]),
+    ] {
+        let mut q = query("drago marker");
+        q.view_mode = view;
+        q.limit = 1;
+        for (offset, id) in ranked.into_iter().enumerate() {
+            q.offset = offset as u32;
+            let page = db.search_catalog(&q).unwrap();
+            assert_eq!((page.total_models, page.total_files), (3, 3));
+            assert_eq!(ordered_ids(&page.items), [id]);
+        }
+    }
+}
+
+#[test]
+fn ordinary_zero_offers_but_never_loads_affinity() {
+    let (_tmp, db) = subject_catalog();
+    for view in [ViewMode::Models, ViewMode::Files] {
+        let mut q = query("drago");
+        q.view_mode = view;
+        q.folder_id = Some(9);
+        let page = db.search_catalog(&q).unwrap();
+        assert_eq!((page.total_models, page.total_files), (0, 0));
+        let wire = serde_json::to_value(page).unwrap();
+        assert_eq!(wire["canRequestAffinity"], true);
+        assert!(wire.get("affinity").is_none());
+    }
+}
+
+#[test]
+fn affinity_is_gated_per_view_and_preserves_filters_codes_and_authors() {
+    let (_tmp, db) = subject_catalog();
+    for (view, knight) in [(ViewMode::Models, 106), (ViewMode::Files, 1061)] {
+        let mut q = query("drago QZ009");
+        q.view_mode = view;
+        q.folder_id = Some(9);
+        let page = db.search_catalog_with_affinity(&q, false).unwrap();
+        assert!(page.can_request_affinity && page.affinity.is_none());
+        let page = db.search_catalog_with_affinity(&q, true).unwrap();
+        assert_eq!((page.total_models, page.total_files), (0, 0));
+        assert!(page.items.is_empty() && page.subfolders.is_empty());
+        assert!(page.facet_counts.values().all(Vec::is_empty));
+        let affinity = page.affinity.unwrap();
+        assert_eq!(affinity.total, 1);
+        assert_eq!(ordered_ids(&affinity.items), [knight]);
+        q.offset = 96;
+        let after = db
+            .search_catalog_with_affinity(&q, true)
+            .unwrap()
+            .affinity
+            .unwrap();
+        assert_eq!(after.total, 1);
+        assert!(after.items.is_empty());
+        for text in ["drago ZZZ999999", "drago Artisan Guild"] {
+            q.text = text.into();
+            assert_eq!(
+                db.search_catalog_with_affinity(&q, true)
+                    .unwrap()
+                    .affinity
+                    .unwrap()
+                    .total,
+                0
+            );
+        }
+        q.text = "drago".into();
+        q.facets.insert("category".into(), vec!["scenery".into()]);
+        assert_eq!(
+            db.search_catalog_with_affinity(&q, true)
+                .unwrap()
+                .affinity
+                .unwrap()
+                .total,
+            0
+        );
+        q.facets.clear();
+        q.folder_id = Some(8);
+        let closed = db.search_catalog_with_affinity(&q, true).unwrap();
+        assert!(!closed.can_request_affinity && closed.affinity.is_none());
+        assert!(closed.items.is_empty()); // Offset cannot reopen the gate.
+    }
+    let mut q = query("drago cross");
+    q.folder_id = Some(8);
+    q.view_mode = ViewMode::Files;
+    let page = db.search_catalog_with_affinity(&q, true).unwrap();
+    assert_eq!((page.total_models, page.total_files), (1, 0));
+    assert!(page.can_request_affinity);
+    assert_eq!(ordered_ids(&page.affinity.unwrap().items), [1042]);
+    db.override_model_tag(
+        104,
+        "theme",
+        "fantasy",
+        meshcatalog_core::contracts::TagOverrideAction::Exclude,
+    )
+    .unwrap();
+    assert_eq!(
+        db.search_catalog_with_affinity(&q, true)
+            .unwrap()
+            .affinity
+            .unwrap()
+            .total,
+        0
+    );
+    db.with_writer(|conn| {
+        conn.execute(
+            "UPDATE files_fts SET filename='dragon cross' WHERE rowid=1042",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let page = db.search_catalog_with_affinity(&q, true).unwrap();
+    assert_eq!(ordered_ids(&page.items), [1042]);
+    assert!(!page.can_request_affinity && page.affinity.is_none());
+}
+
+#[test]
+fn excluded_theme_suppresses_affinity_and_synonyms_but_not_the_literal_title() {
+    let (_tmp, db) = subject_catalog();
+    use meshcatalog_core::contracts::TagOverrideAction;
+    db.override_model_tag(106, "theme", "fantasy", TagOverrideAction::Exclude)
+        .unwrap();
+    for view in [ViewMode::Models, ViewMode::Files] {
+        let mut q = query("drago");
+        q.view_mode = view;
+        q.folder_id = Some(9);
+        assert_eq!(
+            db.search_catalog_with_affinity(&q, true)
+                .unwrap()
+                .affinity
+                .unwrap()
+                .total,
+            0
+        );
+        q.text = "Fantasy".into();
+        assert!(db.search_catalog(&q).unwrap().items.is_empty());
+    }
+    db.with_writer(|conn| {
+        conn.execute(
+            "UPDATE models_fts SET title='fantasy knight' WHERE rowid=106",
+            [],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    for view in [ViewMode::Models, ViewMode::Files] {
+        let mut q = query("Fantasy");
+        q.view_mode = view;
+        q.folder_id = Some(9);
+        let page = db.search_catalog(&q).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!((page.total_models, page.total_files), (1, 1));
+        assert!(counts(&page, "theme").is_empty());
+    }
+}
+
+#[test]
+fn real_projections_search_confirmed_creators_full_archive_names_and_support_variants() {
+    let f = Fixture::new();
+    let raw = "AG_2025_03_Dwarves_King_Thror_32mm_Presupported_v2.zip";
+    for (path, members) in [
+        (
+            format!("Resina/Artisan Guild/2025-03/{raw}"),
+            &["Torso.stl"][..],
+        ),
+        (
+            "Supports/Vessel.zip".into(),
+            &["Presupported/Panel.stl", "Un-Supported/Peg.stl"],
+        ),
+        ("Supports/Hollow.zip".into(), &["Panel.stl"]),
+        (
+            "Supports/Separate.zip".into(),
+            &["Già.stl", "Supportato.stl"],
+        ),
+    ] {
+        f.file(&path, b"");
+        let mut zip = ZipWriter::new(fs::File::create(f.root.join(&path)).unwrap());
+        for member in members {
+            zip.start_file(*member, SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(member.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    for path in [
+        "Dragon’s Rest/Wall.stl",
+        "One Page Rules/Guard.stl",
+        "OPR_2025-03/Scout.stl",
+        "UnlistedStudio/Code/OPR-12.stl",
+        "UnlistedStudio/Sculpt/Obelisk.stl",
+    ] {
+        f.file(path, b"mesh");
+    }
+    f.file("Supports/P02/Hollow/Presupported/Zebra.stl", b"mesh");
+    f.file("Supports/P02/Hollow/Presupported/Yeti.stl", b"mesh");
+    run_scan(
+        &f.db,
+        f.source,
+        &OsMetadataInspector,
+        &CancellationToken::new(),
+        &mut Events::default(),
+    )
+    .unwrap();
+    for view in [ViewMode::Models, ViewMode::Files] {
+        for (text, models, files) in [
+            ("Dragon’s Rest", &["Wall.stl"][..], &["Wall.stl"][..]),
+            ("Dragon's Rest", &["Wall.stl"], &["Wall.stl"]),
+            (
+                "One Page Rules",
+                &["Guard.stl", "Scout.stl"],
+                &["Guard.stl", "Scout.stl"],
+            ),
+            (
+                "OnePageRules",
+                &["Guard.stl", "Scout.stl"],
+                &["Guard.stl", "Scout.stl"],
+            ),
+            (
+                "OPR",
+                &["Guard.stl", "Scout.stl"],
+                &["Guard.stl", "Scout.stl"],
+            ),
+            ("OPR-12", &["OPR-12.stl"], &["OPR-12.stl"]),
+            ("OPR_12", &["OPR-12.stl"], &["OPR-12.stl"]),
+            ("OPR-2025-03 Scout", &["Scout.stl"], &["Scout.stl"]),
+            (raw, &[raw], &[raw, "Torso.stl"]),
+            ("Artisan Guild King Thror", &[raw], &[raw, "Torso.stl"]),
+            (
+                "UnlistedStudio",
+                &["OPR-12.stl", "Obelisk.stl"],
+                &["OPR-12.stl", "Obelisk.stl"],
+            ),
+            ("dragon", &[], &[]),
+            ("senza supporti", &["Vessel.zip"], &["Peg.stl"]),
+            ("un supported", &["Vessel.zip"], &["Peg.stl"]),
+        ] {
+            let mut q = query(text);
+            q.view_mode = view;
+            let result = f.db.search_catalog(&q).unwrap();
+            let mut names: Vec<_> = result
+                .items
+                .iter()
+                .map(|item| match item {
+                    SearchItemDto::Model(m) => m.raw_name.as_str(),
+                    SearchItemDto::File(f) => f.filename.as_str(),
+                })
+                .collect();
+            names.sort_unstable();
+            assert_eq!(
+                names,
+                if view == ViewMode::Models {
+                    models
+                } else {
+                    files
+                },
+                "{view:?} {text}"
+            );
+        }
+        let mut q = query("già supportato");
+        q.view_mode = view;
+        q.folder_id = Some(
+            f.db.with_reader(|conn| {
+                Ok(conn.query_row(
+                    "SELECT id FROM folders WHERE rel_path='Supports'",
+                    [],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap(),
+        );
+        let supports = f.db.search_catalog(&q).unwrap();
+        assert_eq!((supports.total_models, supports.total_files), (2, 3));
+        let supported = if view == ViewMode::Models { 1 } else { 2 };
+        assert_eq!(
+            counts(&supports, "support_state"),
+            [("presupported", supported), ("mixed", 1)]
+        );
+        if view == ViewMode::Files {
+            let filenames: Vec<_> = supports
+                .items
+                .iter()
+                .map(|item| match item {
+                    SearchItemDto::File(file) => file.filename.as_str(),
+                    _ => panic!("expected a file"),
+                })
+                .collect();
+            // Direct inherited presupported beats the explicit member path of a mixed pack.
+            assert_eq!(filenames, ["Yeti.stl", "Zebra.stl", "Panel.stl"]);
+        }
+        q.text = "OPR".into();
+        q.folder_id = None;
+        q.facets
+            .insert("creator".into(), vec!["onepagerules".into()]);
+        let studios = f.db.search_catalog(&q).unwrap();
+        assert_eq!((studios.total_models, studios.total_files), (2, 2));
+        assert_eq!(counts(&studios, "creator"), [("onepagerules", 2)]);
+    }
+}
+
 #[test]
 fn natural_queries_use_tags_phrases_and_safe_prefixes() {
     let (_tmp, db) = catalog(false);
@@ -177,8 +682,11 @@ fn symbol_only_text_does_not_disable_an_active_facet() {
             assert_eq!(ids(&filtered), expected, "{text}");
             assert_eq!((filtered.total_models, filtered.total_files), (3, 5));
             assert!(filtered.subfolders.is_empty());
-            // Facet counts are in models in either view, independent of file fan-out.
-            assert_eq!(counts(&filtered, "print_tech")[0], ("resin", 3));
+            // Counts describe the current view, including every pertinent file in File view.
+            assert_eq!(
+                counts(&filtered, "print_tech")[0],
+                ("resin", expected.len() as i64)
+            );
         }
     }
 }
@@ -262,7 +770,7 @@ fn file_search_inherits_parent_context_but_never_a_sibling_filename() {
     q.view_mode = ViewMode::Files;
     let inherited = db.search_catalog(&q).unwrap();
     assert_eq!(ids(&inherited), [11, 12]);
-    assert_eq!(counts(&inherited, "category"), [("miniature", 1)]);
+    assert_eq!(counts(&inherited, "category"), [("miniature", 2)]);
     q.text = "pupazzetti replacement".into();
     assert_eq!(ids(&db.search_catalog(&q).unwrap()), [11]);
     q.text = "sword replacement".into();
@@ -301,7 +809,178 @@ fn file_pages_keep_totals_and_nocase_id_order_even_when_empty() {
         let page = db.search_catalog(&q).unwrap();
         assert_eq!((page.total_models, page.total_files), (1, 2));
         assert_eq!(ids(&page), expected);
-        assert_eq!(counts(&page, "category"), [("miniature", 1)]);
+        assert_eq!(counts(&page, "category"), [("miniature", 2)]);
+    }
+}
+
+#[test]
+fn accented_ties_keep_every_id_across_three_pages_with_disjunctive_facets() {
+    let (_tmp, db) = catalog(false);
+    db.with_writer(|conn| {
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "WITH RECURSIVE n(id) AS (VALUES(2000) UNION ALL SELECT id+1 FROM n WHERE id<2198)
+             INSERT INTO models(id,source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,file_count,updated_at,fingerprint)
+             SELECT id,CASE id WHEN 2198 THEN 2 ELSE 1 END,CASE id WHEN 2198 THEN 5 ELSE 3 END,
+             'folder_pack','synthetic://city/' || id,'Città','Città',2,0,'same-fingerprint' FROM n;
+             WITH parts(n) AS (VALUES(1),(2))
+             INSERT INTO files(id,model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes)
+             SELECT m.id*10+n,m.id,m.source_id,m.folder_id,m.canonical_uri || '/' || n,'Part.stl','Part.stl','stl','local_resident',32
+             FROM models m CROSS JOIN parts WHERE m.id BETWEEN 2000 AND 2198;
+             INSERT INTO models_fts(rowid,model_id,title,path_tokens) SELECT id,id,'citta','walled city' FROM models WHERE id BETWEEN 2000 AND 2198;
+             INSERT INTO model_tags(model_id,tag_id,origin,confidence)
+             SELECT m.id,t.id,'auto',0.85 FROM models m CROSS JOIN tags t WHERE m.id BETWEEN 2000 AND 2198 AND t.slug IN (
+                'fantasy','resin',CASE m.id WHEN 2197 THEN 'miniature' ELSE 'scenery' END,
+                CASE WHEN m.id=2196 THEN '75mm' WHEN m.id%2=0 THEN '28mm' ELSE '32mm' END
+             );",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }).unwrap();
+    for view in [ViewMode::Models, ViewMode::Files] {
+        let factor = if view == ViewMode::Models { 1 } else { 2 };
+        let expected: Vec<_> = (2000..2196)
+            .flat_map(|id| {
+                if view == ViewMode::Models {
+                    vec![id]
+                } else {
+                    vec![id * 10 + 1, id * 10 + 2]
+                }
+            })
+            .collect();
+        let mut q = query("città fantasy");
+        q.view_mode = view;
+        q.folder_id = Some(2);
+        q.source_id = Some(1);
+        q.source_filter = SourceFilter::Local;
+        q.facets = [
+            ("scale".into(), vec!["28mm".into(), "32mm".into()]),
+            ("category".into(), vec!["scenery".into()]),
+        ]
+        .into();
+        for text in ["città fantasy", "CITTA fantasy"] {
+            q.text = text.into();
+            let mut ids = Vec::new();
+            for offset in (0..=((expected.len().div_ceil(96)) * 96)).step_by(96) {
+                q.offset = offset as u32;
+                let page = db.search_catalog(&q).unwrap();
+                assert_eq!((page.total_models, page.total_files), (196, 392));
+                assert_eq!(
+                    counts(&page, "scale"),
+                    [
+                        ("28mm", 98 * factor),
+                        ("32mm", 98 * factor),
+                        ("75mm", factor)
+                    ]
+                );
+                assert_eq!(
+                    counts(&page, "category"),
+                    [("miniature", factor), ("scenery", 196 * factor)]
+                );
+                assert_eq!(counts(&page, "theme"), [("fantasy", 196 * factor)]);
+                assert_eq!(counts(&page, "print_tech"), [("resin", 196 * factor)]);
+                assert!(page.subfolders.is_empty());
+                ids.extend(ordered_ids(&page.items));
+            }
+            assert_eq!(ids, expected);
+        }
+        q.limit = 0;
+        q.offset = 0;
+        for text in ["", "  ", "++", "CITTÀ Fantasy"] {
+            q.text = text.into();
+            let page = db.search_catalog(&q).unwrap();
+            assert_eq!((page.total_models, page.total_files), (196, 392));
+            assert!(page.items.is_empty() && page.subfolders.is_empty());
+        }
+        q.source_id = Some(2);
+        assert_eq!(db.search_catalog(&q).unwrap().total_models, 0);
+        q.source_id = Some(1);
+        q.facets.insert("category".into(), vec!["bogus".into()]);
+        let rejected = db.search_catalog(&q).unwrap();
+        assert_eq!((rejected.total_models, rejected.total_files), (0, 0));
+        assert_eq!(
+            counts(&rejected, "category"),
+            [("miniature", factor), ("scenery", 196 * factor)]
+        );
+        q.facets.clear();
+        q.text = "  ".into();
+        let browse = db.search_catalog(&q).unwrap();
+        assert!(!browse.subfolders.is_empty());
+        q.folder_id = None;
+        q.limit = 96;
+        let root = db.search_catalog(&q).unwrap();
+        assert!(root.items.is_empty() && root.total_models > 196 && !root.subfolders.is_empty());
+    }
+}
+
+#[test]
+fn concurrent_tag_changes_never_split_search_totals_page_and_facets() {
+    let (_tmp, db) = subject_catalog();
+    let (begin, start) = std::sync::mpsc::channel();
+    std::thread::scope(|scope| {
+        let db_ref = &db;
+        scope.spawn(move || {
+            start.recv().unwrap();
+            for i in 0..96 {
+                db_ref.with_writer(|conn| {
+                    conn.execute("UPDATE model_tags SET is_excluded=?1 WHERE model_id=106 AND tag_id=(SELECT id FROM tags WHERE slug='fantasy')", [i % 2])?;
+                    Ok(())
+                }).unwrap();
+            }
+        });
+        let mut q = query("fantasy");
+        q.view_mode = ViewMode::Files;
+        q.folder_id = Some(9);
+        begin.send(()).unwrap();
+        for _ in 0..96 {
+            let page = db.search_catalog(&q).unwrap();
+            let n = page.items.len() as i64;
+            assert_eq!((page.total_models, page.total_files), (n, n));
+            assert_eq!(
+                counts(&page, "theme"),
+                if n == 0 { vec![] } else { vec![("fantasy", n)] }
+            );
+        }
+    });
+}
+
+#[test]
+fn orphan_studio_is_text_only_never_a_facet_or_a_subject() {
+    let f = Fixture::new();
+    f.file("Dragon’s Rest/Wall.png", b"image");
+    run_scan(
+        &f.db,
+        f.source,
+        &OsMetadataInspector,
+        &CancellationToken::new(),
+        &mut Events::default(),
+    )
+    .unwrap();
+    for text in ["Dragon’s Rest", "Dragon's Rest", "Wall"] {
+        let mut q = query(text);
+        q.view_mode = ViewMode::Files;
+        let page = f.db.search_catalog(&q).unwrap();
+        assert_eq!((page.total_models, page.total_files), (0, 1));
+        let [SearchItemDto::File(file)] = page.items.as_slice() else {
+            panic!("expected one file")
+        };
+        assert!(file.model_id.is_none());
+        assert_eq!(file.filename, "Wall.png");
+        assert!(counts(&page, "creator").is_empty());
+        q.facets
+            .insert("creator".into(), vec!["dragons_rest".into()]);
+        let filtered = f.db.search_catalog(&q).unwrap();
+        assert_eq!((filtered.total_models, filtered.total_files), (0, 0));
+        assert_eq!(counts(&filtered, "creator"), [("dragons_rest", 0)]);
+    }
+    for text in [
+        "dragon",
+        "ʬmeshcatalogauthor",
+        "ʬmeshcatalogauthordragonsrest",
+    ] {
+        let mut q = query(text);
+        q.view_mode = ViewMode::Files;
+        assert_eq!(f.db.search_catalog(&q).unwrap().total_files, 0, "{text}");
     }
 }
 

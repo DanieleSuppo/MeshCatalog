@@ -277,6 +277,20 @@ export function App() {
   const load = useCallback(() => ipc.search_catalog(query), [query]);
   const catalog = useCatalogRead(load, revision);
   const page = catalog.value;
+  // Affinity is a separate explicit read: never derived from direct items, totals, or errors.
+  const affinityCriteriaKey = JSON.stringify([text, viewMode, activeSourceFilter, activeSourceId, activeFolderId, activeFacets]);
+  const [affinityRequested, setAffinityRequested] = useState(false);
+  useEffect(() => { setAffinityRequested(false); }, [affinityCriteriaKey]);
+  useEffect(() => { if (page && page.canRequestAffinity !== true) setAffinityRequested(false); }, [page]);
+  const affinityGateOpen = affinityRequested && page?.canRequestAffinity === true;
+  const loadAffinity = useCallback(() => affinityGateOpen
+    ? ipc.search_catalog({ ...query, offset: 0 }, true)
+    : Promise.resolve(null), [query, affinityGateOpen]);
+  const affinityRead = useCatalogRead(loadAffinity, revision);
+  useEffect(() => { if (affinityRead.value && !affinityRead.value.affinity) setAffinityRequested(false); }, [affinityRead.value]);
+  const affinity = affinityGateOpen ? affinityRead.value?.affinity : undefined;
+  const loadAffinityPage = useCallback((offset: number) =>
+    ipc.search_catalog({ ...query, offset }, true).then(result => result.affinity?.items ?? []), [query]);
   const [hiddenFailures, setHiddenFailures] = useState<ReadonlySet<ReadFailure>>(new Set());
   const [hiddenRows, setHiddenRows] = useState<ReadonlySet<string>>(new Set());
   const [viewerFailures, setViewerFailures] = useState<ReadonlyArray<{ key: string; sourceId: number; relPath: string; message: string }>>([]);
@@ -408,10 +422,19 @@ export function App() {
       {hasContent ? <CatalogGrid query={query} firstPage={page} revision={revision} selectedItemId={selection?.itemId ?? null} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect} />
         : page && !catalog.error ? <EmptyCatalog title={isFiltered ? 'Nessun risultato' : firstRun ? 'Il catalogo è vuoto' : 'Nessun elemento indicizzato'}>
           <p>{hasActiveFacets ? 'Prova a rimuovere un filtro per ampliare i risultati.' : text ? 'Prova un altro titolo, percorso o formato.' : firstRun ? 'Aggiungi la prima cartella dei modelli. I file originali restano sul disco, in sola lettura.' : 'Avvia una scansione o scegli un’altra cartella.'}</p>
+          {page.canRequestAffinity === true && !affinityRequested ? <button type="button" onClick={() => setAffinityRequested(true)}>Mostra affinità tematiche</button> : null}
           {isFiltered ? <button onClick={() => { setSearchText(''); setText(''); clearFacets(); heading.current?.focus(); }}>
             {text && hasActiveFacets ? 'Cancella ricerca e filtri' : text ? 'Cancella ricerca' : 'Azzera filtri'}
           </button> : firstRun ? <button onClick={addFolder}>Aggiungi cartella</button> : null}
         </EmptyCatalog> : null}
+      {affinityGateOpen && affinityRead.error ? <div role="alert" className="notice">{affinityRead.error} <button type="button" onClick={affinityRead.retry}>Riprova</button></div> : null}
+      {affinity ? <section className="affinity-section">
+        <CatalogGrid query={query} firstPage={{ ...page!, items: affinity.items, subfolders: [] }} revision={revision}
+          selectedItemId={selection?.itemId ?? null} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect}
+          loadPage={loadAffinityPage} headingText="Affinità tematiche" totalOverride={affinity.total}
+          viewportLabel="Affinità tematiche" sectionKey={affinityCriteriaKey} />
+        {affinity.total === 0 ? <p role="status">Nessuna affinità tematica disponibile per i criteri correnti.</p> : null}
+      </section> : null}
     </main>
     <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
       detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}

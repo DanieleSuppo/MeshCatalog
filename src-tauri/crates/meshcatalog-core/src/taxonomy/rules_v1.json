@@ -24,7 +24,7 @@
       {"slug":"everyday_tech","labelIt":"Tecnico / Quotidiano","labelEn":"Everyday / Tech","aliases":["everyday","tecnico","quotidiano","gridfinity","skadis"]}
     ],
     "support_state": [
-      {"slug":"presupported","labelIt":"Pre-supportato","labelEn":"Pre-supported","aliases":["presupported","pre supported","supported","ps","supp","hollow","chitu"]},
+      {"slug":"presupported","labelIt":"Pre-supportato","labelEn":"Pre-supported","aliases":["presupported","pre supported","supported","ps","supp","chitu"]},
       {"slug":"unsupported","labelIt":"Senza supporti","labelEn":"Unsupported","aliases":["unsupported","un supported","no support","no supports","raw"]},
       {"slug":"mixed","labelIt":"Misto","labelEn":"Mixed"},
       {"slug":"slicer_project","labelIt":"Progetto slicer","labelEn":"Slicer Project"}
@@ -47,7 +47,8 @@
       {"slug":"cast_n_play","labelIt":"Cast n Play","labelEn":"Cast n Play","aliases":["cast n play","castnplay"],"priors":{"theme":"fantasy","print_tech":"resin"}},
       {"slug":"printables","labelIt":"Printables","labelEn":"Printables","aliases":["printables"]},
       {"slug":"makerworld","labelIt":"MakerWorld","labelEn":"MakerWorld","aliases":["makerworld","maker world"]},
-      {"slug":"gridfinity","labelIt":"Gridfinity","labelEn":"Gridfinity","aliases":["gridfinity"],"priors":{"theme":"everyday_tech","print_tech":"fdm"}}
+      {"slug":"gridfinity","labelIt":"Gridfinity","labelEn":"Gridfinity","aliases":["gridfinity"],"priors":{"theme":"everyday_tech","print_tech":"fdm"}},
+      {"slug":"dragons_rest","labelIt":"Dragon’s Rest","labelEn":"Dragon’s Rest","aliases":["dragon s rest","dragons rest"]}
     ]
   },
   "weights": {
@@ -73,6 +74,13 @@
     "base_bit": ["base","bases","basetta","topper","bitz","bits","pauldrons","weapons pack"],
     "functional": ["bracket","holder","mount","tray","insert","spool","gridfinity","skadis","case","hinge","knob","organizer","clip","stand","box"]
   },
+  "subjects": [
+    {"equivalents":["drago","draghi","dragon","dragons"],"theme":"fantasy"},
+    {"equivalents":["mago","wizard"],"theme":"fantasy"},
+    {"equivalents":["nano","dwarf","dwarves"],"theme":"fantasy"},
+    {"equivalents":["goblin"],"theme":"fantasy"}
+  ],
+  "compoundWords": ["blue","blu","red","rosso","green","verde","black","nero","white","bianco","gold","golden","oro","silver","argento","ice","ghiaccio","fire","fuoco","frost","shadow","dark","wing","wings","king","queen","scout","guard","rider","young","baby","ancient"],
   "queryExpansions": [
     {"facet":"print_tech","slug":"resin","phrases":["resina","resin","sla","msla"],"synonyms":["resina","resin","sla","msla"]},
     {"facet":"print_tech","slug":"fdm","phrases":["fdm","filamento","filament"],"synonyms":["fdm","filamento","filament","bambu","pla","petg"]},
@@ -82,12 +90,12 @@
     {"facet":"category","slug":"creature_vehicle","phrases":["creatura","veicolo","creature","vehicle"],"synonyms":["creatura","veicolo","creature","vehicle","monster","tank","mech"]},
     {"facet":"category","slug":"base_bit","phrases":["basetta","basette","base","bases","bits"],"synonyms":["basetta","basette","base","bases","bits","bitz","topper"]},
     {"facet":"category","slug":"functional","phrases":["funzionale","functional"],"synonyms":["funzionale","functional","holder","bracket","organizer","gridfinity"]},
-    {"facet":"theme","slug":"fantasy","phrases":["fantasy","medioevo","mostri","draghi"],"synonyms":["fantasy","medioevo","drago","dragon","elf","dwarf","orc","knight","wizard","goblin","dungeon"]},
+    {"facet":"theme","slug":"fantasy","phrases":["fantasy","medioevo","mostri"],"synonyms":["fantasy","medioevo","dungeon","elf","orc","knight"]},
     {"facet":"theme","slug":"scifi","phrases":["fantascienza","spaziale","futuristico","sci fi","scifi"],"synonyms":["fantascienza","spaziale","scifi","sci fi","space","starship","mech","cyber","marine","alien","galaxy"]},
     {"facet":"theme","slug":"historical","phrases":["storico","medievale","historical","medieval"],"synonyms":["storico","medievale","historical","medieval"]},
     {"facet":"theme","slug":"cyberpunk_modern","phrases":["cyberpunk","post apocalittico","post apocalyptic"],"synonyms":["cyberpunk","moderno","modern","post apocalittico","post apocalyptic"]},
     {"facet":"support_state","slug":"presupported","phrases":["già supportato","gia supportato","con supporti","pre supportato","presupportato","pre supported","presupported"],"synonyms":["già supportato","con supporti","presupported","pre supported","supported"]},
-    {"facet":"support_state","slug":"unsupported","phrases":["senza supporti","unsupported","no supports"],"synonyms":["senza supporti","unsupported","no support","no supports"]},
+    {"facet":"support_state","slug":"unsupported","phrases":["senza supporti","unsupported","un supported","no support","no supports"],"synonyms":["senza supporti","unsupported","no support","no supports"]},
     {"facet":"support_state","slug":"slicer_project","phrases":["progetto slicer","slicer project"],"synonyms":["progetto slicer","slicer project","lys","lyt","gcode"]}
   ]
 }

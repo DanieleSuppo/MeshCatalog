@@ -7,6 +7,9 @@ import { emit } from '@tauri-apps/api/event';
 import { catalogFixture } from './fixtures/catalog.mjs';
 
 let server, dom, deferred, failNextPage = false;
+let affinityCalls = 0, affinityDeferred = null, directAppeared = false;
+const affinityRequests = () => calls.filter(([cmd, args]) => cmd === 'search_catalog' && args.requestAffinity);
+const ordinaryCalls = () => calls.filter(([cmd, args]) => cmd === 'search_catalog' && !args.requestAffinity);
 const calls = [];
 const queries = () => calls.filter(([cmd]) => cmd === 'search_catalog').map(([, args]) => args.query);
 const $ = (selector, parent = document) => parent.querySelector(selector);
@@ -32,6 +35,17 @@ before(async () => {
   }
   mockIPC((cmd, args) => {
     calls.push([cmd, args]);
+    if (cmd === 'search_catalog') {
+      if (args.requestAffinity) affinityCalls++;
+      if (args.query.text === 'drago-errore' && args.requestAffinity) throw { code: 'DATABASE_ERROR', message: 'Affinità temporaneamente non disponibile' };
+      if (args.query.text === 'drago-lento' && args.requestAffinity) return new Promise(resolve => { affinityDeferred = () => resolve(catalogFixture(cmd, args)); });
+      if (args.query.text === 'errore' && !args.requestAffinity) throw { code: 'DATABASE_ERROR', message: 'Ricerca non disponibile' };
+      if (directAppeared && args.query.text === 'drago') {
+        const astro = catalogFixture('search_catalog', { query: { ...args.query, text: 'Astrolabio', folderId: 12, offset: 0, limit: 1 } });
+        const item = args.query.viewMode === 'files' ? astro.items[0] : { ...astro.items[0], displayTitle: 'Diretto comparso' };
+        return { totalModels: 1, totalFiles: 1, subfolders: [], items: [item], facetCounts: {}, queryTimeMs: 7.4 };
+      }
+    }
     if (cmd === 'search_catalog' && args.query.text === 'lento') return new Promise(resolve => { deferred = () => resolve({ ...catalogFixture(cmd, args), totalModels: 0, items: [] }); });
     if (cmd === 'search_catalog' && args.query.offset > 0 && failNextPage) {
       failNextPage = false; throw { code: 'DATABASE_ERROR', message: 'Pagina temporaneamente non disponibile' };
@@ -86,8 +100,10 @@ test('browse, search, inspect and switch views during a scan, without opening us
   assert.equal(calls.filter(([cmd]) => cmd === 'get_model_detail').length, detailCalls, 'Standalone image never requests model details');
   assert.ok(!calls.some(([cmd, args]) => cmd === 'get_model_detail' && args.modelId == null));
   const count = queries().length;
-  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [12], updatedModelIds: [20] });
-  await until(() => queries().length > count, 'Refresh visible SQLite query after committed batch');
+  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
+  await until(() => queries().length > count, 'Refresh visible SQLite query after a committed orphan-only batch');
+  assert.equal(queries().at(-1).viewMode, 'files');
+  assert.equal(queries().at(-1).text, 'Astrolabio');
   await emit('indexer://completed', { sourceId: 1, errorsCount: 1, cancelled: false, durationMs: 100, modelsIndexed: 5, filesIndexed: 8 });
   button(document, 'Modelli / Pack').click();
   await until(() => $('main').textContent.includes('Astrolabio 0'), 'Restore model view');
@@ -126,4 +142,76 @@ test('browse, search, inspect and switch views during a scan, without opening us
   toggle.click(); await until(() => $('#sources').textContent.includes('Strumenti'), 'Expanding a source reveals its children');
   button($('#sources'), 'Strumenti').click();
   await until(() => $('#sources button[aria-current="location"]')?.textContent.includes('Strumenti'), 'Tree highlights selected folder');
+});
+
+test('affinity is explicit-only, separate, paginated, and retired when a direct result appears', async () => {
+  const input = $('input[type="search"]');
+  type(input, '');
+  await until(() => queries().at(-1)?.text === '', 'Clear previous search text');
+  const resetMark = queries().length;
+  button($('main'), 'Catalogo').click();
+  await until(() => queries().slice(resetMark).some(q => q.folderId === null && q.text === ''), 'Reset scope before affinity scenario');
+  const affinityBefore = affinityRequests().length;
+  type(input, 'drago');
+  const show = await until(() => [...document.querySelectorAll('button')].find(el => el.textContent.includes('Mostra affinità tematiche')), 'Affinity opt-in button appears only on explicit zero-direct state');
+  assert.match($('main').textContent, /Nessun risultato/);
+  assert.equal(affinityRequests().length, affinityBefore, 'No affinity prefetch before user action');
+  assert.ok(ordinaryCalls().every(([, args]) => !('requestAffinity' in args)), 'Ordinary searches keep the { query } payload');
+  assert.equal(show.tagName, 'BUTTON');
+  show.focus();
+  assert.equal(document.activeElement, show, 'Opt-in is keyboard reachable as a native button');
+  show.click(); // Native button activation (Enter/Space) path in jsdom.
+  await until(() => $('main').textContent.includes('Affinità tematiche') && $('main').textContent.includes('Cavaliere affinita 0'), 'Separate affinity section renders its own items');
+  assert.ok($('main').textContent.includes('0 modelli'), 'Direct totals stay authoritative in the heading');
+  const first = affinityRequests().at(-1);
+  assert.equal(first[1].requestAffinity, true);
+  assert.deepEqual([first[1].query.text, first[1].query.viewMode, first[1].query.offset], ['drago', 'models', 96 - 96, 0].slice(0, 3));
+  const affinityScroll = $('[aria-label="Affinità tematiche"]');
+  assert.ok(affinityScroll, 'Affinity section is its own labelled virtualized region');
+  affinityScroll.scrollTop = 14500; affinityScroll.dispatchEvent(new window.Event('scroll'));
+  await until(() => affinityRequests().some(([, args]) => args.query.offset === 96 && args.query.viewMode === 'models'), 'Affinity pagination propagates view mode at offset 96');
+  await until(() => affinityScroll.textContent.includes('Cavaliere affinita 96'), 'Second affinity page renders from the affinity branch only');
+  assert.ok(!calls.some(([cmd, args]) => cmd === 'search_catalog' && args.query.offset === 96 && !args.requestAffinity && args.query.text === 'drago'), 'Direct branch is never read for affinity pages');
+  assert.ok(!document.querySelector('main canvas'), 'Affinity browsing mounts no 3D viewer');
+
+  // Criteria change resets the opt-in; an empty affinity section stays explicit and empty.
+  type(input, 'drago-vuoto');
+  const showEmpty = await until(() => [...document.querySelectorAll('button')].find(el => el.textContent.includes('Mostra affinità tematiche')), 'Opt-in returns after criteria change');
+  assert.ok(!$('main').textContent.includes('Cavaliere affinita'), 'Affinity section cleared on criteria change');
+  showEmpty.click();
+  await until(() => $('main').textContent.includes('Affinità tematiche') && $('main').textContent.includes('Nessuna affinità tematica'), 'Empty affinity section is shown explicitly');
+
+  // A late affinity response for old criteria must not resurrect the section.
+  type(input, 'drago-lento');
+  const showSlow = await until(() => [...document.querySelectorAll('button')].find(el => el.textContent.includes('Mostra affinità tematiche')), 'Slow affinity opt-in');
+  showSlow.click();
+  await until(() => affinityDeferred, 'Slow affinity request in flight');
+  type(input, 'Astrolabio');
+  await until(() => $('main').textContent.includes('Astrolabio 0'), 'New direct criteria render while affinity is pending');
+  affinityDeferred(); affinityDeferred = null; await wait(40);
+  assert.ok(!$('main').textContent.includes('Affinità tematiche'), 'Late affinity response is discarded');
+
+  // After a committed batch a direct hit retires the section.
+  type(input, 'drago');
+  const showAgain = await until(() => [...document.querySelectorAll('button')].find(el => el.textContent.includes('Mostra affinità tematiche')), 'Affinity opt-in before batch');
+  showAgain.click();
+  await until(() => $('main').textContent.includes('Cavaliere affinita 0'), 'Affinity visible before batch');
+  directAppeared = true;
+  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [12], updatedModelIds: [20] });
+  await until(() => $('main').textContent.includes('Diretto comparso'), 'Direct result revalidated after batch');
+  await wait(40);
+  assert.ok(!$('main').textContent.includes('Affinità tematiche'), 'Affinity section retired when a direct result appears');
+  directAppeared = false;
+
+  // Affinity failure is distinct from direct zero and keeps direct controls.
+  type(input, 'drago-errore');
+  const showError = await until(() => [...document.querySelectorAll('button')].find(el => el.textContent.includes('Mostra affinità tematiche')), 'Affinity error opt-in');
+  showError.click();
+  await until(() => $('main').textContent.includes('Affinità temporaneamente non disponibili') || $('main').textContent.includes('Affinità temporaneamente non disponibile'), 'Affinity error is surfaced');
+  assert.ok($('main').textContent.includes('Nessun risultato'), 'Direct empty state preserved on affinity error');
+
+  // A direct failure is never presented as zero-direct affinity eligibility.
+  type(input, 'errore');
+  await until(() => $('main').textContent.includes('Conteggi non disponibili'), 'Direct error state');
+  assert.ok(![...document.querySelectorAll('button')].some(el => el.textContent.includes('Mostra affinità tematiche')), 'No affinity button on direct error');
 });

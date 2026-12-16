@@ -138,6 +138,8 @@ progress { width: 64px; height: 5px; }
 .facet-option:has(input:focus-visible) { outline: 2px solid var(--accent); }
 .facet-option .number { color: var(--muted); }
 .catalog-main { grid-area: catalog; display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.affinity-section { display: flex; flex-direction: column; min-height: 240px; flex: 1 1 45%; border-top: 1px solid var(--border, #8883); }
+.affinity-section > p { margin: 0 var(--gutter) var(--gutter); color: var(--muted); }
 .catalog-heading { padding: 20px var(--gutter) 18px; border-bottom: 1px solid var(--studio-border); }
 .breadcrumbs, .breadcrumbs span { display: flex; align-items: center; gap: 3px; }
 .breadcrumbs { overflow-x: auto; font-size: .75rem; }

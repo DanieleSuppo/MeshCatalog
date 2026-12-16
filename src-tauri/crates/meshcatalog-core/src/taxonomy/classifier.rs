@@ -10,7 +10,7 @@ use crate::{
     },
 };
 
-use super::{creator_path, dictionary, without_releases, words, TAXONOMY_RULES_VERSION};
+use super::{dictionary, role_path, Role, TAXONOMY_RULES_VERSION};
 
 const MIN_CONFIDENCE: f64 = 0.55;
 
@@ -59,15 +59,22 @@ pub struct Evidence {
 enum Signal {
     CreatorPrior,
     Path,
-    Title,
     FileStructure,
     MixedRule,
     Fallback,
 }
 
 impl Signal {
-    fn evidence(self, token: String, weight: f64) -> Evidence {
-        let (source, motivation_it) = match self {
+    fn evidence(self, facet: FacetKey, token: String, weight: f64) -> Evidence {
+        let role = match facet {
+            PrintTech => "tecnologia",
+            Category => "categoria",
+            Theme => "tema",
+            SupportState => "preparazione",
+            Scale => "scala",
+            Creator => "autore",
+        };
+        let (source, motivation) = match self {
             Self::CreatorPrior => (
                 "creator_prior",
                 format!("Deducibile dal catalogo del creator '{token}'"),
@@ -76,7 +83,6 @@ impl Signal {
                 "path",
                 format!("Rilevato nel percorso o nel nome '{token}'"),
             ),
-            Self::Title => ("title", format!("Rilevato nel titolo '{token}'")),
             Self::FileStructure => (
                 "file_structure",
                 format!("Rilevato nella struttura dei file: '{token}'"),
@@ -95,7 +101,7 @@ impl Signal {
             source,
             token,
             weight,
-            motivation_it,
+            motivation_it: format!("{motivation} · {role}, regole v{TAXONOMY_RULES_VERSION}"),
         }
     }
 }
@@ -162,14 +168,25 @@ fn support(tokens: &[&str]) -> (bool, bool) {
     (positive, unsupported)
 }
 
-fn semantic(scores: &mut Scores, tokens: &[&str], signal: Signal, weight: f64, context: &str) {
-    for &facet in if signal == Signal::Title {
-        &[Theme][..]
-    } else {
-        &[Theme, Scale][..]
-    } {
+fn semantic(
+    scores: &mut Scores,
+    tokens: &[&str],
+    signal: Signal,
+    weight: f64,
+    context: &str,
+    subject: bool,
+) {
+    let subject_word = |word: &str| {
+        dictionary()
+            .subjects
+            .iter()
+            .any(|rule| rule.equivalents.iter().any(|s| s == word))
+    };
+    for facet in [Theme, Scale] {
         for rule in dictionary().tags(facet) {
-            if rule.aliases.iter().any(|a| contains(tokens, a)) {
+            if rule.aliases.iter().any(|a| {
+                (signal != Signal::FileStructure || !subject_word(a)) && contains(tokens, a)
+            }) {
                 record(scores, facet, &rule.slug, signal, weight, context);
             }
         }
@@ -179,17 +196,16 @@ fn semantic(scores: &mut Scores, tokens: &[&str], signal: Signal, weight: f64, c
             continue;
         };
         // "mount" alone cannot distinguish a creature from a mounting bracket.
-        if parts
-            .iter()
-            .any(|part| part != "mount" && contains(tokens, part))
-            || [
-                rule.slug.as_str(),
-                rule.label_it.as_str(),
-                rule.label_en.as_str(),
-            ]
-            .iter()
-            .map(|label| label.to_lowercase().replace('_', " "))
-            .any(|label| contains(tokens, &label))
+        if parts.iter().any(|part| {
+            part != "mount" && (subject || !subject_word(part)) && contains(tokens, part)
+        }) || [
+            rule.slug.as_str(),
+            rule.label_it.as_str(),
+            rule.label_en.as_str(),
+        ]
+        .iter()
+        .map(|label| label.to_lowercase().replace('_', " "))
+        .any(|label| contains(tokens, &label))
         {
             record(scores, Category, &rule.slug, signal, weight, context);
         }
@@ -198,27 +214,35 @@ fn semantic(scores: &mut Scores, tokens: &[&str], signal: Signal, weight: f64, c
 
 pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
     let weights = &dictionary().weights;
-    let path = creator_path(
+    let path = role_path(
         input.source_name,
         input.folder_path,
         input.raw_name,
         input.folder_pack,
+        false,
     );
-    let display_title =
-        contextual_display_title(input.raw_name, input.folder_pack, &path, technical);
+    let display_title = contextual_display_title(
+        input.raw_name,
+        input.folder_pack,
+        input.source_name,
+        input.folder_path,
+        technical,
+    );
     let mut scores = Scores::new();
     let minimum_ancestor = weights.path_ancestor - weights.leaf_proximity_bonus;
-    for (depth, (segment, creator)) in path.into_iter().rev().enumerate() {
+    let mut path_has_support = false;
+    for (depth, section) in path.into_iter().rev().enumerate() {
+        let segment = section.original;
         let weight = match depth {
             0 => weights.path_leaf + weights.leaf_proximity_bonus,
             1 => weights.path_intermediate + weights.leaf_proximity_bonus,
             _ => weights.path_ancestor - (depth - 2) as f64 * 0.01,
         }
         .clamp(minimum_ancestor, 1.0);
-        let cleaned = without_releases(segment);
-        let lower = cleaned.to_lowercase();
-        let tokens = words(&lower);
-        semantic(&mut scores, &tokens, Signal::Path, weight, segment);
+        let text = section.projection(|role| !matches!(role, Role::Creator | Role::Release));
+        let tokens: Vec<_> = text.split_whitespace().collect();
+        let subject = section.terms.iter().any(|(_, role)| *role == Role::Subject);
+        semantic(&mut scores, &tokens, Signal::Path, weight, segment, subject);
         for rule in dictionary().tags(PrintTech) {
             for alias in &rule.aliases {
                 if contains(&tokens, alias) {
@@ -235,7 +259,7 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
             }
         }
         let (positive, negative) = support(&tokens);
-        if positive {
+        if positive && !path_has_support {
             record(
                 &mut scores,
                 SupportState,
@@ -254,7 +278,7 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
                 segment,
             );
         }
-        if negative {
+        if negative && !path_has_support {
             record(
                 &mut scores,
                 SupportState,
@@ -264,14 +288,21 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
                 segment,
             );
         }
-        if let Some(super::CreatorMatch { alias, rule, .. }) = creator {
+        path_has_support |= positive || negative;
+        if let Some(super::CreatorMatch {
+            alias,
+            rule,
+            start,
+            end,
+        }) = section.creator
+        {
             record(
                 &mut scores,
                 Creator,
                 &rule.slug,
                 Signal::Path,
                 weight,
-                segment,
+                &segment[start..end],
             );
             for (&facet, slug) in &rule.priors {
                 if let Some(prior) = dictionary().tag(facet, slug) {
@@ -305,17 +336,37 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
             continue;
         }
         let path = file.rel_path.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let file_name = stem(&file.filename);
-        let text = without_releases(&format!("{path}/{file_name}")).to_lowercase();
-        let tokens = words(&text);
-        semantic(
-            &mut scores,
-            &tokens,
-            Signal::FileStructure,
-            weights.file_structure,
-            &file.rel_path,
-        );
-        let (positive, negative) = support(&tokens);
+        let sections = role_path(input.source_name, path, stem(&file.filename), false, true);
+        let mut support_state = (false, false);
+        for section in sections.iter().skip(1).rev() {
+            let text = section.projection(|role| !matches!(role, Role::Creator | Role::Release));
+            let tokens: Vec<_> = text.split_whitespace().collect();
+            semantic(
+                &mut scores,
+                &tokens,
+                Signal::FileStructure,
+                weights.file_structure,
+                &file.rel_path,
+                false,
+            );
+            if support_state == (false, false) {
+                support_state = support(&tokens);
+            }
+            if let Some(super::CreatorMatch {
+                rule, start, end, ..
+            }) = &section.creator
+            {
+                record(
+                    &mut scores,
+                    Creator,
+                    &rule.slug,
+                    Signal::FileStructure,
+                    weights.file_structure,
+                    &section.original[*start..*end],
+                );
+            }
+        }
+        let (positive, negative) = support_state;
         if positive && !negative {
             positive_file = true;
             record(
@@ -374,9 +425,14 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
             input.raw_name,
         );
     }
-    if positive_file && negative_file {
+    // Explicit member evidence takes precedence over the enclosing path.
+    if negative_file {
         scores.remove(&(SupportState, "presupported"));
+    }
+    if positive_file {
         scores.remove(&(SupportState, "unsupported"));
+    }
+    if positive_file && negative_file {
         record(
             &mut scores,
             SupportState,
@@ -386,15 +442,6 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
             "presupported + unsupported",
         );
     }
-    let lower = display_title.to_lowercase();
-    semantic(
-        &mut scores,
-        &words(&lower),
-        Signal::Title,
-        0.6,
-        &display_title,
-    );
-
     let mut ranked = Vec::new();
     for ((facet, slug), signals) in scores {
         let score: f64 = signals.values().map(|&(weight, _)| weight).sum();
@@ -403,17 +450,28 @@ pub fn classify_model(input: &ClassificationInput<'_>) -> ClassificationOutput {
         }
         let (signal, (weight, token)) = signals
             .into_iter()
-            .max_by(|a, b| a.1 .0.total_cmp(&b.1 .0).then_with(|| a.0.cmp(&b.0)))
+            .max_by(|a, b| {
+                // A studio on the model's own path is authoritative over a member's studio.
+                let authoritative = |signal| facet == Creator && signal == Signal::Path;
+                authoritative(a.0)
+                    .cmp(&authoritative(b.0))
+                    .then_with(|| a.1 .0.total_cmp(&b.1 .0))
+                    .then_with(|| a.0.cmp(&b.0))
+            })
             .unwrap();
         // Rank explicit file/leaf evidence above a collection of older tech priors.
-        let rank = if facet == PrintTech { weight } else { score };
+        let rank = match facet {
+            Creator if signal == Signal::Path => weight + 1.0,
+            Creator | PrintTech => weight,
+            _ => score,
+        };
         ranked.push((
             rank,
             ClassifiedTag {
                 facet,
                 slug,
                 confidence: score.min(1.0),
-                evidence: signal.evidence(token, weight),
+                evidence: signal.evidence(facet, token, weight),
             },
         ));
     }
@@ -445,7 +503,7 @@ pub(crate) fn unknown_print_tech() -> ClassifiedTag {
         facet: PrintTech,
         slug: "unknown",
         confidence: MIN_CONFIDENCE,
-        evidence: Signal::Fallback.evidence("resin / fdm".into(), MIN_CONFIDENCE),
+        evidence: Signal::Fallback.evidence(PrintTech, "resin / fdm".into(), MIN_CONFIDENCE),
     }
 }
 

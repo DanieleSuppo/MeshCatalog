@@ -75,7 +75,8 @@ pub(crate) fn write_dropbox_delta(
                         let (parent, model, folder) = tx.prepare_cached("UPDATE files SET uri=?2,filename=?3 WHERE uri=?1 RETURNING id,model_id,folder_id")?
                             .query_row(params![old, uri, item.name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
                         tx.prepare_cached("UPDATE models SET canonical_uri=?2 WHERE canonical_uri=?1 AND container_kind<>'folder_pack'")?.execute(params![old, uri])?;
-                        if ext == "zip" { update_archive_children(&tx, parent, model, folder, &uri, &rel)?; }
+                        if let Some(model) = model { invalidate_model(&tx, model)?; }
+                        if ext == "zip" { update_archive_children(&tx, parent, model, folder, &uri)?; }
                     }
                     None
                 } else if is_image(&ext) {
@@ -285,7 +286,6 @@ fn apply(inventory: &mut Inventory, root: &str, entry: DropboxEntry) -> Result<(
 // Retain the original payload-bearing rows, including their ZIP children and references.
 pub(super) fn relocate_remote_members(
     tx: &Transaction<'_>,
-    root: &str,
     original: i64,
     destination: i64,
 ) -> rusqlite::Result<Vec<i64>> {
@@ -320,10 +320,11 @@ pub(super) fn relocate_remote_members(
             "UPDATE models SET primary_file_id=?3 WHERE id=?1 AND primary_file_id=?2",
         )?
         .execute(params![destination, new, old])?;
-        let full_path = source_relative(root, &uri)?;
-        sync_file_fts(tx, old, Some(destination), &name, full_path, &ext)?;
+        invalidate_model(tx, original)?;
+        invalidate_model(tx, destination)?;
+        sync_file_fts(tx, old)?;
         if ext == "zip" {
-            update_archive_children(tx, old, Some(destination), folder, &uri, full_path)?;
+            update_archive_children(tx, old, Some(destination), folder, &uri)?;
         }
         preserved.push(old);
     }
@@ -336,23 +337,17 @@ fn update_archive_children(
     model: Option<i64>,
     folder: i64,
     uri: &str,
-    full_path: &str,
 ) -> rusqlite::Result<()> {
-    let mut stmt =
-        tx.prepare_cached("SELECT id,rel_path,filename,ext FROM files WHERE parent_archive_id=?1")?;
-    let children = stmt.query_map([parent], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-        ))
-    })?;
-    for child in children {
-        let (id, path, name, ext) = child?;
+    let mut stmt = tx.prepare_cached("SELECT id,rel_path FROM files WHERE parent_archive_id=?1")?;
+    let children = stmt
+        .query_map([parent], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    for (id, path) in children {
         tx.prepare_cached("UPDATE files SET model_id=?2,folder_id=?3,uri=?4 WHERE id=?1")?
             .execute(params![id, model, folder, zip_uri(uri, &path)])?;
-        sync_file_fts(tx, id, model, &name, &format!("{full_path}/{path}"), &ext)?;
+        sync_file_fts(tx, id)?;
     }
     Ok(())
 }
@@ -399,8 +394,7 @@ pub(crate) fn write_remote_zip_entries(
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
         let (root, _) = source(&tx, parent.source_id)?;
-        let (uri, folder): (String, i64) = tx.query_row("SELECT uri,folder_id FROM files WHERE id=?1 AND source_id=?2 AND storage_state='dropbox_remote' AND ext='zip'", params![parent.id, parent.source_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        let path = source_relative(&root, &uri)?;
+        let (uri, folder, model): (String, i64, Option<i64>) = tx.query_row("SELECT uri,folder_id,model_id FROM files WHERE id=?1 AND source_id=?2 AND storage_state='dropbox_remote' AND ext='zip'", params![parent.id, parent.source_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         let mut stmt = tx.prepare_cached("INSERT INTO files(model_id,source_id,folder_id,parent_archive_id,uri,rel_path,filename,ext,storage_state,size_bytes,zip_entry_csize,zip_entry_offset,zip_entry_method,index_pass,preview_state,geometry_state)
             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'zip_entry',?9,?10,?11,?12,2,?13,?14)
             ON CONFLICT(uri) DO NOTHING RETURNING id")?;
@@ -414,17 +408,17 @@ pub(crate) fn write_remote_zip_entries(
             let geometry = if is_mesh_ext(&ext) && !is_sliced_3mf_name(&ext, name) { "pending" } else { "not_applicable" };
             let signed = |value| i64::try_from(value).map_err(|_| IpcError::CorruptMeshOrAsset);
             let member_uri = zip_uri(&uri, &entry.path);
-            let id = stmt.query_row(params![parent.model_id, parent.source_id, folder, parent.id, member_uri, entry.path, name, ext, signed(entry.size)?, signed(entry.compressed_size)?, signed(entry.offset)?, entry.method, preview, geometry], |row| row.get(0)).optional()?;
+            let id = stmt.query_row(params![model, parent.source_id, folder, parent.id, member_uri, entry.path, name, ext, signed(entry.size)?, signed(entry.compressed_size)?, signed(entry.offset)?, entry.method, preview, geometry], |row| row.get(0)).optional()?;
             if let Some(id) = id {
                 added = true;
-                sync_file_fts(&tx, id, parent.model_id, name, &format!("{path}/{}", entry.path), &ext)?;
+                sync_file_fts(&tx, id)?;
                 indexed.push((preview == "pending").then_some((id, ext)));
             } else {
                 indexed.push(pending.query_row([member_uri], |row| row.get(0)).optional()?.map(|id| (id, ext)));
             }
         }
         drop((stmt, pending));
-        if let Some(model) = parent.model_id.filter(|_| added) {
+        if let Some(model) = model.filter(|_| added) {
             tx.execute("UPDATE models SET taxonomy_version=0 WHERE id=?1", [model])?;
             sync_model(&tx, &root, model)?;
         }
@@ -505,8 +499,18 @@ fn upsert_file(
          RETURNING id,model_id",
     )?.query_row(params![source, folder, uri, name, ext, file.size, file.modified, file.hash, file.rev, preview, geometry, provisional], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?))).optional()?;
     if changed.is_none() {
-        tx.prepare_cached("UPDATE files SET dropbox_rev=?2,mtime_unix=?3 WHERE uri=?1 AND (dropbox_rev,mtime_unix) IS NOT (?2,?3)")?
-            .execute(params![uri,file.rev,file.modified])?;
+        let metadata_change = tx
+            .prepare_cached(
+                "UPDATE files SET dropbox_rev=?2,mtime_unix=?3
+            WHERE uri=?1 AND (dropbox_rev,mtime_unix) IS NOT (?2,?3) RETURNING model_id",
+            )?
+            .query_row(params![uri, file.rev, file.modified], |r| {
+                r.get::<_, Option<i64>>(0)
+            })
+            .optional()?;
+        if let Some(Some(model)) = metadata_change {
+            invalidate_model(tx, model)?;
+        }
     }
     if let Some((id, model)) = changed {
         if ext == "zip" {

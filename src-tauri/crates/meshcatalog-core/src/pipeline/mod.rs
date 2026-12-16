@@ -660,7 +660,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
         } else {
             TWO_PASS_TAXONOMY_LABEL
         };
-        run_taxonomy(self.db, self.source_id, control, label, self.sink)?;
+        run_taxonomy(self.db, self.source_id, control, label, true, self.sink)?;
         Ok(())
     }
 

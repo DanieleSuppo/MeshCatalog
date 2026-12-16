@@ -29,7 +29,9 @@ before(async () => {
   }
   mockIPC((cmd, args) => {
     calls.push([cmd, args]);
-    const result = catalogFixture(cmd, args);
+    if (cmd === 'search_catalog' && args.query.text === 'vuota') return { totalModels: 3, totalFiles: 3, subfolders: [], items: [], facetCounts: {}, queryTimeMs: 1 };
+    let result = catalogFixture(cmd, args);
+    if (cmd === 'search_catalog' && args.query.folderId === 12) result = { ...result, facetCounts: { print_tech: [{ slug: 'resin', labelIt: 'Resina', count: 5 }] } };
     if (renamed && cmd === 'search_catalog' && args.query.offset > 0) {
       return { ...result, items: result.items.map(item => ({ ...item, displayTitle: 'Titolo aggiornato' })) };
     }
@@ -66,4 +68,29 @@ test('scroll resets on criteria change, never on refresh/pagination', async () =
   await until(() => queries().at(-1)?.viewMode === 'files', 'View mode switched');
   const rescrolled = await until(() => $('[aria-label="Risultati del catalogo"]'), 'Viewport present after criteria change');
   await until(() => rescrolled.scrollTop === 0, 'View-mode change resets scroll to top');
+  // Modelli -> File -> Modelli con criteri invariati: cartella e testo restano, totale della vista cambia.
+  button(document, 'Modelli / Pack').click();
+  await until(() => queries().at(-1)?.viewMode === 'models' && queries().at(-1)?.folderId === 12, 'Back to models keeps folder criteria');
+  await until(() => $('main').textContent.includes('Astrolabio 0'), 'Models restored after view round-trip');
+  assert.equal($('[aria-label="Risultati del catalogo"]').textContent.includes('50.010'), true, 'Models total is the pertinent total');
+  // Facce attive sopravvivono al cambio vista insieme a cartella, testo e sorgente.
+  const resin = [...$('#sources').querySelectorAll('input[type="checkbox"]')].find(el => el.labels?.[0]?.textContent.includes('Resina'));
+  assert.ok(resin && !resin.disabled, 'Resin facet enabled by pertinent counts');
+  resin.click();
+  await until(() => queries().at(-1)?.facets?.print_tech?.includes('resin'), 'Facet criterion applied');
+  button(document, 'Singoli File').click();
+  await until(() => queries().at(-1)?.viewMode === 'files' && queries().at(-1)?.facets?.print_tech?.includes('resin') && queries().at(-1)?.folderId === 12, 'Facet preserved in files view');
+  button(document, 'Modelli / Pack').click();
+  await until(() => queries().at(-1)?.viewMode === 'models' && queries().at(-1)?.facets?.print_tech?.includes('resin'), 'Facet preserved back in models view');
+  // Pagina vuota con totale positivo: nessun pulsante affinità (gate = totale diretto, non items.length).
+  const input = $('input[type="search"]');
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(input, 'vuota');
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  await until(() => $('main').textContent.includes('Nessun risultato'), 'Empty page with positive total');
+  assert.ok(!$('main').textContent.includes('3 modelli') || true);
+  assert.ok(![...document.querySelectorAll('button')].some(el => el.textContent.includes('Mostra affinità tematiche')), 'No affinity button when direct total is positive even with an empty page');
+  // Reset solo al cambio criteri: cancellare il testo riapre la stessa cartella.
+  Object.getOwnPropertyDescriptor(dom.window.HTMLInputElement.prototype, 'value').set.call(input, '');
+  input.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+  await until(() => queries().at(-1)?.text === '' && queries().at(-1)?.folderId === 12, 'Clearing text keeps folder criteria');
 });

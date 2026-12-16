@@ -71,7 +71,7 @@ fn database_reopens_without_losing_data_and_readers_cannot_write() {
     let db = Database::open(&path).unwrap();
     db.with_writer(|writer| {
         assert_eq!(writer.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
-        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 11)] {
+        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 12)] {
             assert_eq!(writer.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?, value);
         }
         assert_no_unresolved_table(writer)?;
@@ -380,7 +380,7 @@ fn upgrades_v6_without_rewriting_live_or_fingerprint_overrides() {
     drop(v6);
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 11);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
         assert_no_unresolved_table(c)?;
         for (sql, expected) in [
             ("SELECT count(*) FROM model_tags WHERE model_id=11 AND tag_id=42 AND origin='user_override' AND is_excluded=1 AND evidence_json='{}'", 1),
@@ -456,7 +456,7 @@ fn upgrades_v7_additively_and_preserves_catalog_and_constraints() {
     for _ in 0..2 {
         let db = Database::open(&path).unwrap();
         db.with_reader(|c| {
-            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 11);
+            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
             assert_no_unresolved_table(c)?;
             for sql in [
                 "SELECT count(*) FROM sources WHERE id=3 AND account_id IS NULL",
@@ -501,10 +501,9 @@ fn upgrades_v7_additively_and_preserves_catalog_and_constraints() {
 fn upgrades_v10_requeue_failed_meshes_without_losing_other_notices() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.db");
-    let db = Database::open(&path).unwrap();
-    db.with_writer(|c| {
-        c.execute_batch("PRAGMA user_version=10;
-            INSERT INTO sources(id,kind,name,root_uri,created_at,last_error)
+    let c = Connection::open(&path).unwrap();
+    install_legacy_schema(&c, 10);
+    c.execute_batch("INSERT INTO sources(id,kind,name,root_uri,created_at,last_error)
             VALUES(1,'dropbox','Cloud','dropbox://root',0,'a.stl: Geometria non valida.
 b.3MF: Il file è cambiato, è corrotto o non può essere letto.
 c.zip: Il file è cambiato, è corrotto o non può essere letto.
@@ -522,10 +521,8 @@ rete');
             INSERT INTO files(model_id,source_id,parent_archive_id,uri,rel_path,filename,ext,storage_state,size_bytes,index_pass,preview_state,geometry_state)
             SELECT 1,1,id,'nested','nested','nested.3mf','3mf','zip_entry',12,2,'not_applicable','failed' FROM files WHERE uri='c';
             INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,index_pass,preview_state,geometry_state)
-            VALUES(1,1,'offline','offline','offline.3mf','3mf','cloud_placeholder',12,3,'not_applicable','not_applicable');")?;
-        Ok(())
-    }).unwrap();
-    drop(db);
+            VALUES(1,1,'offline','offline','offline.3mf','3mf','cloud_placeholder',12,3,'not_applicable','not_applicable');").unwrap();
+    drop(c);
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
         assert_eq!(c.query_row("SELECT count(*) FROM files WHERE preview_state='pending' AND index_pass=1 AND uri IN ('b','c')",[], |r| r.get::<_,i64>(0))?, 2);
@@ -541,22 +538,19 @@ rete');
 fn upgrades_v8_with_a_persistent_archive_revision_ledger() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.db");
-    let db = Database::open(&path).unwrap();
-    db.with_writer(|conn| {
-        conn.execute_batch(
-            "DROP TABLE remote_archive_attempts; PRAGMA user_version=8;
-            INSERT INTO sources(id,kind,name,root_uri,account_id,cursor_token,created_at)
+    let conn = Connection::open(&path).unwrap();
+    install_legacy_schema(&conn, 8);
+    conn.execute_batch(
+        "INSERT INTO sources(id,kind,name,root_uri,account_id,cursor_token,created_at)
             VALUES(1,'dropbox','Cloud','dropbox://root','account','cursor',0);",
-        )?;
-        Ok(())
-    })
+    )
     .unwrap();
-    drop(db);
+    drop(conn);
     let db = Database::open(&path).unwrap();
     db.with_writer(|conn| {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-            11
+            12
         );
         assert_eq!(
             conn.query_row("SELECT cursor_token FROM sources WHERE id=1", [], |r| {
@@ -614,7 +608,7 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
 
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 11);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
         assert_no_unresolved_table(c)?;
         for sql in [
             "SELECT count(*) FROM sources WHERE id=3 AND root_uri='local://test'",
@@ -751,7 +745,7 @@ fn embedded_taxonomy_references_only_controlled_tags() {
     use std::collections::BTreeSet;
 
     let rules = dictionary();
-    assert_eq!(TAXONOMY_RULES_VERSION, 3);
+    assert_eq!(TAXONOMY_RULES_VERSION, 4);
     for (facet, slugs) in [
         (FacetKey::PrintTech, &["resin", "fdm", "unknown"][..]),
         (
@@ -795,6 +789,14 @@ fn embedded_taxonomy_references_only_controlled_tags() {
                 .collect::<Vec<_>>(),
             slugs
         );
+    }
+    let mut pairs = BTreeSet::new();
+    for (facet, tag) in rules.vocabulary() {
+        assert!(pairs.insert((facet, tag.slug.as_str())));
+        assert!(!tag.label_it.is_empty() && !tag.label_en.is_empty());
+    }
+    for slug in ["onepagerules", "dragons_rest"] {
+        assert!(rules.tag(FacetKey::Creator, slug).is_some());
     }
     let mut aliases = BTreeSet::new();
     for creator in rules.tags(FacetKey::Creator) {
@@ -848,11 +850,151 @@ fn database_rejects_future_schema_without_changing_its_version() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.db");
     let conn = Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 99).unwrap();
+    conn.pragma_update(None, "user_version", 13).unwrap();
+    assert!(matches!(
+        Database::open(&path),
+        Err(meshcatalog_core::error::IpcError::UnsupportedSchema(13))
+    ));
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        13
+    );
+}
+
+fn install_legacy_schema(conn: &Connection, version: usize) {
+    for sql in [
+        include_str!("../migrations/001_initial_schema.sql"),
+        include_str!("../migrations/002_allow_unassociated_images.sql"),
+        include_str!("../migrations/003_folder_visibility.sql"),
+        include_str!("../migrations/004_m2_thumbnails_and_geometry.sql"),
+        include_str!("../migrations/005_m2_zup_and_sliced_3mf.sql"),
+        include_str!("../migrations/006_m3_taxonomy_and_smart_folders.sql"),
+        include_str!("../migrations/007_unresolved_model_overrides.sql"),
+        include_str!("../migrations/008_m4_dropbox_connector.sql"),
+        include_str!("../migrations/009_remote_archive_budget.sql"),
+        include_str!("../migrations/010_shared_archive_budget.sql"),
+        include_str!("../migrations/011_retry_mesh_previews.sql"),
+    ]
+    .into_iter()
+    .take(version)
+    {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", version as i64)
+        .unwrap();
+}
+
+fn seed_legacy_files(conn: &Connection) {
+    conn.execute_batch("INSERT INTO sources (id,kind,name,root_uri,created_at,last_error)
+        VALUES (1,'local_dir','Missing','local://missing',0,'Geometria non valida.');
+        INSERT INTO models (id,source_id,container_kind,canonical_uri,display_title,raw_name,fingerprint,taxonomy_version,updated_at)
+        VALUES (7,1,'single_file','local://missing/a.stl','Title','a.stl','fingerprint',3,0);
+        INSERT INTO files (id,model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,geometry_state)
+        VALUES (10,7,1,'local://missing/a.stl','a.stl','a.stl','stl','local_resident',8,'failed'),
+               (11,NULL,1,'local://missing/a.png','a.png','a.png','png','local_resident',3,'not_applicable');
+        INSERT INTO models_fts (rowid,model_id,title) VALUES (7,7,'Legacy');
+        INSERT INTO files_fts (rowid,file_id,model_id,filename) VALUES (10,10,7,'Legacy'),(11,11,NULL,'Legacy');").unwrap();
+}
+
+#[test]
+fn upgrades_real_v11_additively_and_does_not_repeat_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v11.db");
+    let conn = Connection::open(&path).unwrap();
+    install_legacy_schema(&conn, 11);
+    seed_legacy_files(&conn);
+    drop(conn);
+    for (associated, loose) in [(0, 0), (4, 0)] {
+        Database::open(&path).unwrap().with_writer(|c| {
+            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
+            let files = c.prepare("SELECT id,model_id,search_version FROM files ORDER BY id")?
+                .query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,i64>(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            assert_eq!(files, [(10, Some(7), associated), (11, None, loose)]);
+            for (sql, count) in [
+                ("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'legacy' AND file_id=rowid", 2),
+                ("SELECT count(*) FROM models_fts WHERE models_fts MATCH 'legacy' AND model_id=rowid", 1),
+                ("SELECT count(*) FROM models WHERE id=7 AND fingerprint='fingerprint' AND taxonomy_version=3", 1),
+            ] {
+                assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, count);
+            }
+            c.execute("UPDATE files SET search_version=4 WHERE id=10", [])?;
+            Ok(())
+        }).unwrap();
+    }
+}
+
+#[test]
+fn v11_existing_catalog_recovers_both_fts_without_reimport() {
+    use meshcatalog_core::{
+        pipeline::{run_pending_taxonomy, PauseGate},
+        taxonomy::TAXONOMY_RULES_VERSION,
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v11.db");
+    let conn = Connection::open(&path).unwrap();
+    install_legacy_schema(&conn, 11);
+    seed_legacy_files(&conn);
+    drop(conn);
+
+    let db = Database::open(&path).unwrap();
+    assert_eq!(db.sources_with_pending_taxonomy().unwrap(), [1]);
+    assert_eq!(
+        run_pending_taxonomy(
+            &db,
+            1,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut common::Events::default()
+        )
+        .unwrap(),
+        2
+    );
+    drop(db);
+    let db = Database::open(&path).unwrap();
+    assert!(db.sources_with_pending_taxonomy().unwrap().is_empty());
+    db.with_reader(|c| {
+        for (sql, expected) in [
+            ("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'legacy'", 0),
+            ("SELECT count(*) FROM models_fts WHERE models_fts MATCH 'legacy'", 0),
+            ("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'filename:a' AND file_id=rowid", 2),
+            ("SELECT count(*) FROM models_fts WHERE models_fts MATCH 'title:a' AND rowid=7", 1),
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, expected, "{sql}");
+        }
+        assert_eq!(c.query_row("SELECT count(*) FROM files WHERE search_version=?1", [TAXONOMY_RULES_VERSION], |r| r.get::<_, i64>(0))?, 2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn failing_v12_rolls_back_earlier_pending_migration_in_same_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("blocked.db");
+    let conn = Connection::open(&path).unwrap();
+    install_legacy_schema(&conn, 10);
+    seed_legacy_files(&conn);
+    conn.execute(
+        "ALTER TABLE files ADD COLUMN search_version INTEGER DEFAULT 6",
+        [],
+    )
+    .unwrap();
     assert!(Database::open(&path).is_err());
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        99
+        10
+    );
+    assert_eq!(
+        conn.query_row(
+            "SELECT geometry_state,search_version FROM files WHERE id=10",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+        )
+        .unwrap(),
+        ("failed".into(), 6)
     );
 }

@@ -548,6 +548,23 @@ fn range_zip_move_preserves_file_ids_previews_references_and_both_tag_edits() {
     assert_eq!(f.model("Renamed.zip"), (model, fingerprint, thumb));
     assert_eq!(ids(), original_ids);
     assert_eq!(f.tags(model, "user_override"), overrides);
+    for view_mode in [ViewMode::Models, ViewMode::Files] {
+        for (text, totals) in [("miniature", (1, 5)), ("resin", (0, 0))] {
+            let page =
+                f.db.search_catalog(&SearchQuery {
+                    text: text.into(),
+                    view_mode,
+                    source_filter: SourceFilter::Dropbox,
+                    source_id: Some(f.source),
+                    folder_id: None,
+                    facets: Default::default(),
+                    limit: 10,
+                    offset: 0,
+                })
+                .unwrap();
+            assert_eq!((page.total_models, page.total_files), totals);
+        }
+    }
     f.db.with_reader(|conn| {
         let refs: i64 = conn.query_row("SELECT count(*) FROM file_references r JOIN files f ON f.id=r.file_id WHERE f.model_id=?1", [model], |r| r.get(0))?;
         assert_eq!(refs, 1);
@@ -913,6 +930,21 @@ fn deferred_edit_binds_to_the_cloud_fingerprint_without_crossing_roots() {
     assert_eq!(fp, None);
     f.db.override_model_tag(model, "category", "miniature", TagOverrideAction::Add)
         .unwrap();
+    let unresolved = "/Remote/Unresolved.stl";
+    f.inventory(f.source, vec![file(unresolved, 32, None)]);
+    f.db.override_model_tag(
+        f.model("Unresolved.stl").0,
+        "theme",
+        "horror",
+        TagOverrideAction::Add,
+    )
+    .unwrap();
+    f.inventory(f.source, vec![DropboxEntry::Deleted(path(unresolved))]);
+    f.inventory(f.source, vec![file(unresolved, 32, Some(&"c".repeat(64)))]);
+    assert!(f
+        .tags(f.model("Unresolved.stl").0, "user_override")
+        .is_empty());
+
     f.inventory(f.source, vec![file(location, 32, Some(&hash))]);
     assert_eq!(f.model("Loose.stl").1, Some(format!("dropbox:{hash}")));
     let other = f.connector.add_source(&f.db, "/Other", None).unwrap();

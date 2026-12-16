@@ -352,7 +352,17 @@ pub fn run_dropbox_pass2(
             db.finish_source_scan(source_id, SourceStatus::Idle, false)?;
         }
     }
-    run_pending_taxonomy(db, source_id, cancel, pause, sink)?;
+    run_taxonomy(
+        db,
+        source_id,
+        FlowControl {
+            gate: Some(pause),
+            cancel,
+        },
+        TAXONOMY_LABEL,
+        true,
+        sink,
+    )?;
     Ok(())
 }
 

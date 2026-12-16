@@ -33,6 +33,35 @@ fn search_contract_preserves_distinct_path_names_and_untagged_items() {
 }
 
 #[test]
+fn search_affinity_wire_is_additive_and_keeps_direct_fields() {
+    let direct = json!({
+        "totalModels": 0, "totalFiles": 0, "subfolders": [], "items": [],
+        "facetCounts": {"theme": []}, "queryTimeMs": 0.1
+    });
+    assert_wire::<SearchResultPage>(direct.clone());
+    let mut offered = direct.clone();
+    offered["canRequestAffinity"] = json!(true);
+    assert_wire::<SearchResultPage>(offered.clone());
+    offered["affinity"] = json!({"total": 0, "items": []});
+    assert_wire::<SearchResultPage>(offered.clone());
+    for item in [
+        json!({"id": 4, "modelId": null, "sourceId": 1, "folderId": null, "uri": "local://D:/Wall.png",
+            "relPath": "Wall.png", "filename": "Wall.png", "ext": "png", "storageState": "local_resident",
+            "sizeBytes": 30, "mtimeUnix": null, "thumbnail": null, "geometry": null,
+            "parentArchiveId": null, "parentArchiveName": null}),
+        json!({"id": 2, "sourceId": 1, "sourceKind": "local_dir", "folderId": null,
+            "containerKind": "folder_pack", "canonicalUri": "local://D:/Pack", "displayTitle": "Pack",
+            "rawName": "Pack", "relativePath": "Pack", "primaryExt": "stl", "hasCloudPlaceholder": false,
+            "fileCount": 2, "totalBytes": 60, "updatedAt": 0, "heroThumbnail": null, "tags": []}),
+    ] {
+        offered["affinity"] = json!({"total": 1, "items": [item]});
+        assert_wire::<SearchResultPage>(offered.clone());
+    }
+    let error = serde_json::to_value(IpcError::ModelNotFound).unwrap();
+    assert!(serde_json::from_value::<SearchResultPage>(error).is_err());
+}
+
+#[test]
 fn m3_taxonomy_and_smart_folder_contracts_round_trip() {
     for key in [
         "print_tech",

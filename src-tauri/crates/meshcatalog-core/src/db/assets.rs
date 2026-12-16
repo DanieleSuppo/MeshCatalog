@@ -532,7 +532,9 @@ mod archive_budget_tests {
         let db = Database::open(&path).unwrap();
         let source = db.add_dropbox_source("account", "/Remote", None).unwrap();
         db.with_writer(|conn| {
-            conn.execute_batch("DROP TABLE remote_archive_attempts")?;
+            conn.execute_batch(
+                "ALTER TABLE files DROP COLUMN search_version; DROP TABLE remote_archive_attempts",
+            )?;
             conn.execute_batch(include_str!(
                 "../../migrations/009_remote_archive_budget.sql"
             ))?;
