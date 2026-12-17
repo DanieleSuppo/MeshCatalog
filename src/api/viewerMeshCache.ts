@@ -1,5 +1,5 @@
 import { cancel_viewer_fetch, load_mesh_bytes_for_viewer, parseViewerMesh, validate_viewer_cache } from './tauriClient';
-import type { FileCardDto, IpcError, ViewerMeshData } from '../types/catalog';
+import type { FileCardDto, IpcError, ViewerMeshData, ViewerProgressEvent } from '../types/catalog';
 
 export interface MeshConfirmation extends IpcError { code: 'CONFIRMATION_REQUIRED'; stamp: string | null }
 interface Slot {
@@ -16,8 +16,41 @@ interface Slot {
 const slots = new Map<number, Slot>(); // Insertion order is least to most recently used.
 const prompts = new WeakMap<MeshConfirmation, { key: string }>();
 const pendingCancels = new Map<number, Promise<void>>();
+const progressByFile = new Map<number, ViewerProgressEvent>();
+const progressListeners = new Map<number, Set<(event: ViewerProgressEvent | undefined) => void>>();
+
+export function reportViewerProgress(event: ViewerProgressEvent) {
+  progressByFile.set(event.fileId, event);
+  progressListeners.get(event.fileId)?.forEach(listener => listener(event));
+}
+
+export function clearViewerProgress(fileId: number) {
+  progressByFile.delete(fileId);
+  progressListeners.get(fileId)?.forEach(listener => listener(undefined));
+}
+
+export function subscribeViewerProgress(
+  fileId: number,
+  listener: (event: ViewerProgressEvent | undefined) => void,
+): () => void {
+  let set = progressListeners.get(fileId);
+  if (!set) {
+    set = new Set();
+    progressListeners.set(fileId, set);
+  }
+  set.add(listener);
+  listener(progressByFile.get(fileId));
+  return () => {
+    const current = progressListeners.get(fileId);
+    if (!current) return;
+    current.delete(listener);
+    if (current.size === 0) progressListeners.delete(fileId);
+  };
+}
+
 export const waitForViewerCancel = (id: number) => pendingCancels.get(id);
 export function cancelViewerTransfer(id: number) {
+  clearViewerProgress(id);
   const pending = cancel_viewer_fetch(id).catch(() => undefined).finally(() => {
     if (pendingCancels.get(id) === pending) pendingCancels.delete(id);
   });
@@ -46,6 +79,7 @@ export const viewerFileKey = (file: FileCardDto) => JSON.stringify([
 export function invalidateViewerMeshes(sourceId: number, modelIds?: ReadonlySet<number>) {
   for (const [id, slot] of slots) {
     if (slot.sourceId === sourceId && (!modelIds?.size || slot.modelId === null || modelIds.has(slot.modelId))) {
+      clearViewerProgress(id);
       if (slot.fetching) cancelViewerTransfer(id);
       slots.delete(id);
     }
@@ -155,6 +189,9 @@ export async function loadViewerMesh(file: FileCardDto, consent?: MeshConfirmati
     cancelViewerTransfer(id);
   };
   signal?.addEventListener('abort', abort, { once: true });
-  slot.mesh = fill(id, slot, remote).finally(() => signal?.removeEventListener('abort', abort));
+  slot.mesh = fill(id, slot, remote).finally(() => {
+    signal?.removeEventListener('abort', abort);
+    clearViewerProgress(id);
+  });
   return slot.mesh;
 }

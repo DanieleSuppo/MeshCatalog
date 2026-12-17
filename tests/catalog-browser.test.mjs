@@ -168,7 +168,8 @@ test('affinity is explicit-only, separate, paginated, and retired when a direct 
   assert.deepEqual([first[1].query.text, first[1].query.viewMode, first[1].query.offset], ['drago', 'models', 96 - 96, 0].slice(0, 3));
   const affinityScroll = $('[aria-label="Affinità tematiche"]');
   assert.ok(affinityScroll, 'Affinity section is its own labelled virtualized region');
-  affinityScroll.scrollTop = 14500; affinityScroll.dispatchEvent(new window.Event('scroll'));
+  const affinityRowH = Number.parseFloat(affinityScroll.querySelectorAll('.virtual-row')[1]?.style.height || '340');
+  affinityScroll.scrollTop = 48 * affinityRowH + 100; affinityScroll.dispatchEvent(new window.Event('scroll'));
   await until(() => affinityRequests().some(([, args]) => args.query.offset === 96 && args.query.viewMode === 'models'), 'Affinity pagination propagates view mode at offset 96');
   await until(() => affinityScroll.textContent.includes('Cavaliere affinita 96'), 'Second affinity page renders from the affinity branch only');
   assert.ok(!calls.some(([cmd, args]) => cmd === 'search_catalog' && args.query.offset === 96 && !args.requestAffinity && args.query.text === 'drago'), 'Direct branch is never read for affinity pages');

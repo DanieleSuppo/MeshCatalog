@@ -179,3 +179,16 @@ test('indexer listener forwards payload and returns the unsubscribe function', a
     ['plugin:event|unlisten', { event: 'indexer://batch_updated', eventId: 42 }],
   ]);
 });
+
+test('viewer progress listener forwards viewer://progress payload and unsubscribes', async () => {
+  const payload = { fileId: 9, stage: 'parse', loadedBytes: 1024, totalBytes: 1024, parsedTriangles: 65536, totalTriangles: 131072, percent: 62 };
+  const received = [];
+  const unlisten = await client.listenViewerProgress((data) => received.push(data));
+  callback({ event: 'viewer://progress', id: 42, payload });
+  assert.deepEqual(received, [payload]);
+  await unlisten();
+  assert.deepEqual(calls.splice(0), [
+    ['plugin:event|listen', { event: 'viewer://progress', target: { kind: 'Any' }, handler: 7 }],
+    ['plugin:event|unlisten', { event: 'viewer://progress', eventId: 42 }],
+  ]);
+});

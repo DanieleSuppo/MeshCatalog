@@ -410,6 +410,31 @@ pub const INDEXER_PROGRESS: &str = "indexer://progress";
 pub const INDEXER_BATCH_UPDATED: &str = "indexer://batch_updated";
 pub const INDEXER_ERROR: &str = "indexer://error";
 pub const INDEXER_COMPLETED: &str = "indexer://completed";
+pub const VIEWER_PROGRESS: &str = "viewer://progress";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewerLoadStage {
+    Download,
+    Extract,
+    Read,
+    Parse,
+    Prepare,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ViewerProgressEvent {
+    pub file_id: i64,
+    pub stage: ViewerLoadStage,
+    pub loaded_bytes: u64,
+    pub total_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parsed_triangles: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_triangles: Option<u64>,
+    pub percent: u8,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

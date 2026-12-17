@@ -23,15 +23,15 @@ export async function checkLayout(scale = 1) {
         grid.style.width = target ? `${target + 4 + grid.offsetWidth - grid.clientWidth}px` : '';
         await until(() => $(selector) && (target ? Math.abs(rect($(selector)).width - target) < 1 : rect($(selector)).width > 235), 'Column not settled');
         const card = $(selector), bounds = rect(card);
-        const parts = card.querySelectorAll('.card-line,.card-counts,.folder-badge,.card-foot > *,.semantic-chip,.truncate');
+        const parts = card.querySelectorAll('.card-line,.card-counts,.folder-badge,.card-foot > *,.semantic-chip,.truncate,.clamp-2');
         for (const part of parts) {
           const b = rect(part);
           check(b.height > 0 && b.top >= bounds.top && b.left >= bounds.left && b.bottom <= bounds.bottom && b.right <= bounds.right, `Outside ${selector}: ${part.textContent}`);
-          check(part.scrollHeight <= part.clientHeight + 1, `Vertically clipped: ${part.textContent}`);
-          if (!part.matches('.truncate, .card-line')) check(part.scrollWidth <= part.clientWidth + 1, `Horizontally clipped: ${part.textContent}`);
+          if (!part.matches('.clamp-2')) check(part.scrollHeight <= part.clientHeight + 1, `Vertically clipped: ${part.textContent}`);
+          if (!part.matches('.truncate, .clamp-2, .card-line')) check(part.scrollWidth <= part.clientWidth + 1, `Horizontally clipped: ${part.textContent}`);
         }
         const title = card.querySelector('.card-line strong, .card-title');
-        check(title.title === title.textContent && title.scrollWidth > title.clientWidth && w.getComputedStyle(title).textOverflow === 'ellipsis', 'Long title lacks full text or ellipsis');
+        check(title.title === title.textContent && title.scrollHeight > title.clientHeight && w.getComputedStyle(title).webkitLineClamp === '2', 'Long title lacks full text or 2-line clamp');
         const thumb = rect(card.querySelector('.thumbnail'));
         check(thumb.height > 0 && (!card.matches('.item-card') || Math.abs(thumb.width - thumb.height) < 1), 'Preview collapsed or distorted');
         report.cards.push({ kind, width: +bounds.width.toFixed(1), footerInset: +(bounds.bottom - rect(card.querySelector('.card-foot')).bottom).toFixed(1) });
@@ -51,7 +51,7 @@ export async function checkLayout(scale = 1) {
     }
     const sidebar = $('#sources'), tree = $('.tree-nav');
     check(tree.scrollHeight === tree.clientHeight && tree.scrollWidth === tree.clientWidth, 'Nested tree overflows');
-    check(rect(all('.tree-select .truncate').at(-1)).width > 40, 'Deepest name is not readable');
+    check(rect(all('.tree-select .tree-name').at(-1)).width > 40, 'Deepest name is not readable');
     check(all('#sources legend').length === 6 && sidebar.scrollHeight > sidebar.clientHeight && sidebar.scrollWidth === sidebar.clientWidth, 'Sidebar cannot scroll all six facets on one axis');
     const facet = all('.facet-option input').at(-1);
     facet.focus(); check(sidebar.scrollTop > 0 && rect(facet).bottom <= rect(sidebar).bottom, 'Focus did not reveal the last filter');

@@ -17,6 +17,7 @@ import type {
   TagOverrideAction,
   TaxonomyTagDto,
   ViewerMeshData,
+  ViewerProgressEvent,
 } from '../types/catalog';
 
 export const list_sources = () => invoke<SourceDto[]>('list_sources');
@@ -93,4 +94,10 @@ export function listenIndexer<Name extends keyof IndexerEvents>(
   onPayload: (payload: IndexerEvents[Name]) => void,
 ): Promise<UnlistenFn> {
   return listen<IndexerEvents[Name]>(name, ({ payload }) => onPayload(payload));
+}
+
+export function listenViewerProgress(
+  onPayload: (payload: ViewerProgressEvent) => void,
+): Promise<UnlistenFn> {
+  return listen<ViewerProgressEvent>('viewer://progress', ({ payload }) => onPayload(payload));
 }

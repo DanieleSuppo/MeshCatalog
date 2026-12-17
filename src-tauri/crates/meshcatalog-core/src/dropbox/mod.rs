@@ -162,6 +162,18 @@ pub trait DropboxClient: Send + Sync {
         max_bytes: u64,
         cancel: &CancellationToken,
     ) -> DropboxResult<Vec<u8>>;
+    fn download_with_progress(
+        &self,
+        access_token: &str,
+        path: &str,
+        max_bytes: u64,
+        cancel: &CancellationToken,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> DropboxResult<Vec<u8>> {
+        let bytes = self.download(access_token, path, max_bytes, cancel)?;
+        on_progress(bytes.len() as u64);
+        Ok(bytes)
+    }
 }
 
 pub trait RemoteRangeReader: Send + Sync {

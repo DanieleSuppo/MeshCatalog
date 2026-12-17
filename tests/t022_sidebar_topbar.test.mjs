@@ -212,3 +212,54 @@ test('T022 components keep project tokens and stay WebGL-free', async () => {
   }
   assert.ok(/\.scan-notice-drawer[^}]*max-height:\s*12rem/.test(css), 'drawer scrolls within 12rem');
 });
+
+test('tree names allow two-line clamp and panel resizers update widths via keyboard and reset', async () => {
+  const html = renderToStaticMarkup(
+    SourceSidebar({
+      sources: [source],
+      tree: [{ id: 10, sourceId: 1, parentId: null, relPath: '', name: 'Collezione_Molto_Lunga_Che_Prima_Era_Troncata',
+        recursiveModelCount: 12, recursiveFileCount: 30, nestedFolderCount: 0, children: [] }],
+      activeFolderId: null,
+      activeSourceId: null,
+      activePath: [],
+      filter: 'all',
+      onFilter: noop,
+      onNavigate: noop,
+      busySourceId: null,
+      onAddFolder: noop,
+      onScanSource: noop,
+      onRemoveSource: noop,
+    }),
+  );
+  assert.match(html, /class="tree-name clamp-2"/);
+
+  const dom = new JSDOM('<div id="root"></div>', { pretendToBeVisual: true, url: 'http://localhost' });
+  const ResizeObserver = class { observe() {} unobserve() {} disconnect() {} };
+  dom.window.ResizeObserver = ResizeObserver;
+  const globals = { window: dom.window, document: dom.window.document, ResizeObserver, IS_REACT_ACT_ENVIRONMENT: true };
+  Object.assign(globalThis, globals);
+  mockIPC((command, args) => catalogFixture(command, args), { shouldMockEvents: true });
+  const root = createRoot(document.querySelector('#root'));
+  try {
+    const { App } = await server.ssrLoadModule('/src/App.tsx');
+    await act(async () => root.render(createElement(App)));
+    const shell = document.querySelector('.studio-shell');
+    const railSep = document.querySelector('.panel-resizer[data-side="rail"]');
+    const inspSep = document.querySelector('.panel-resizer[data-side="inspector"]');
+    assert.ok(railSep && inspSep);
+    const before = Number(railSep.getAttribute('aria-valuenow'));
+    await act(async () => {
+      railSep.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+    });
+    assert.equal(shell.style.getPropertyValue('--rail-user'), `${before + 16}px`);
+    assert.match(dom.window.localStorage.getItem('meshcatalog.panelWidths') ?? '', new RegExp(`"rail":${before + 16}`));
+    await act(async () => {
+      railSep.dispatchEvent(new dom.window.MouseEvent('dblclick', { bubbles: true }));
+    });
+    assert.equal(shell.style.getPropertyValue('--rail-user'), '');
+  } finally {
+    await act(async () => root.unmount());
+    dom.window.close();
+    for (const name of Object.keys(globals)) delete globalThis[name];
+  }
+});

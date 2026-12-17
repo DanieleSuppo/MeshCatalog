@@ -341,6 +341,18 @@ test('Dropbox remote starts a cancellable direct download; grid selection stays 
     const loading = await until(() => $('#inspector .viewer-loading[role=status]'), 'Remote fetch spinner');
     assert.match(loading.textContent, /Caricamento geometria/);
     assert.match(loading.textContent, /KiB|MiB|GiB/);
+    assert.ok(loading.querySelector('progress.viewer-progress'));
+    await emit('viewer://progress', { fileId: 91, stage: 'download', loadedBytes: 512 * 1024, totalBytes: 1024 * 1024, percent: 36 });
+    const dlDetail = await until(() => loading.querySelector('.viewer-progress-detail'), 'Download progress detail');
+    assert.match(dlDetail.textContent, /Scaricamento Dropbox.*36%/);
+    assert.equal(loading.querySelector('progress.viewer-progress')?.getAttribute('value'), '36');
+    await emit('viewer://progress', { fileId: 91, stage: 'parse', loadedBytes: 1024 * 1024, totalBytes: 1024 * 1024, parsedTriangles: 500000, totalTriangles: 1000000, percent: 83 });
+    const parseDetail = await until(() => {
+      const text = loading.querySelector('.viewer-progress-detail')?.textContent ?? '';
+      return /Analisi geometria 3D.*83%/.test(text) ? text : null;
+    }, 'Parse progress detail');
+    assert.match(parseDetail, /Analisi geometria 3D.*500\.000 \/ 1\.000\.000 triangoli.*83%/);
+    assert.equal(loading.querySelector('progress.viewer-progress')?.getAttribute('value'), '83');
     (await until(() => button('Annulla download', $('#inspector')), 'Cancellable remote fetch')).click();
     await until(() => button('Riprova vista 3D', $('#inspector')), 'Cancel restores 2D retry');
     assert.ok(calls.slice(before).some(([name, args]) => name === 'cancel_viewer_fetch' && args.fileId === 91), 'Cancel aborts the transfer');
@@ -353,6 +365,7 @@ test('Dropbox remote starts a cancellable direct download; grid selection stays 
     (await until(() => button('Astrolabio 1', $('main')), 'Select another model')).click();
     await until(() => button('Carica vista 3D', $('#inspector')), 'Switch returns to 2D');
   } finally {
+    pendingBytes?.resolve(); pendingBytes = undefined;
     zipEntryOnlineOnly = false;
     await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
   }

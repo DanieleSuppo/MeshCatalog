@@ -2,6 +2,7 @@ use std::{
     fs::File,
     io::{BufReader, Read},
     path::Path,
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use rusqlite::{OptionalExtension, Row};
@@ -40,6 +41,7 @@ pub(crate) struct CatalogAsset {
     archive_parent: Option<i64>,
     archive_csize: Option<i64>,
     archive_method: Option<i64>,
+    pub triangle_count: Option<u64>,
 }
 
 const ASSET_COLUMNS: &str = "f.id,f.model_id,f.source_id,f.rel_path,f.filename,f.ext,
@@ -47,7 +49,7 @@ const ASSET_COLUMNS: &str = "f.id,f.model_id,f.source_id,f.rel_path,f.filename,f
     CASE WHEN p.id IS NULL THEN f.mtime_unix ELSE p.mtime_unix END,f.zip_entry_offset,
     s.root_uri,p.storage_state,f.thumb_id IS NOT NULL,(f.model_id IS NULL OR m.hero_thumb_id IS NULL),
     f.mtime_unix,f.parent_archive_id,f.zip_entry_csize,f.zip_entry_method,coalesce(p.dropbox_rev,f.dropbox_rev),
-    CASE WHEN p.id IS NULL THEN f.content_hash ELSE p.content_hash END";
+    CASE WHEN p.id IS NULL THEN f.content_hash ELSE p.content_hash END,f.triangle_count";
 const ASSET_TABLES: &str = "files f JOIN sources s ON s.id=f.source_id
     LEFT JOIN files p ON p.id=f.parent_archive_id AND p.source_id=f.source_id
     LEFT JOIN models m ON m.id=f.model_id";
@@ -97,6 +99,9 @@ fn map_asset(row: &Row<'_>) -> rusqlite::Result<CatalogAsset> {
         archive_parent: row.get(17)?,
         archive_csize: row.get(18)?,
         archive_method: row.get(19)?,
+        triangle_count: row
+            .get::<_, Option<i64>>(22)?
+            .and_then(|n| u64::try_from(n).ok()),
     })
 }
 
@@ -305,20 +310,34 @@ impl CatalogAsset {
         self.archive_parent.is_some()
     }
 
-    pub(crate) fn read_remote(
+    pub(crate) fn remote_transfer_bytes(&self) -> u64 {
+        self.archive_csize
+            .and_then(|n| u64::try_from(n).ok())
+            .filter(|&n| self.is_archive_entry() && n > 0)
+            .unwrap_or(self.size)
+    }
+
+    pub(crate) fn read_remote_with_progress(
         &self,
         db: &Database,
         connector: &DropboxConnector,
         cancel: &CancellationToken,
         limit: u64,
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Vec<u8>, IpcError> {
         if self.size > limit {
             return Err(IpcError::MeshTooLargeBlocked);
         }
         if self.is_archive_entry() {
             let reader = self.remote_reader(db, connector, cancel)?;
+            let progress_reader = ProgressRangeReader {
+                inner: reader,
+                downloaded: AtomicU64::new(0),
+                total: self.remote_transfer_bytes().max(1),
+                on_progress,
+            };
             return self
-                .extract_remote(&mut RemoteZip::for_viewer(&*reader, u64::MAX))
+                .extract_remote(&mut RemoteZip::for_viewer(&progress_reader, u64::MAX))
                 .map_err(remote_zip_error);
         }
         let (_, account, _) = db.dropbox_scan_state(self.source_id)?;
@@ -332,7 +351,9 @@ impl CatalogAsset {
         let bytes = connector
             .tokens
             .account_request(&account, client, cancel, None, |access| {
-                client.download(access, &selector, self.size, cancel)
+                client.download_with_progress(access, &selector, self.size, cancel, &|loaded| {
+                    on_progress(loaded, self.size)
+                })
             })?;
         if bytes.len() as u64 != self.size {
             return Err(IpcError::CorruptMeshOrAsset);
@@ -419,6 +440,18 @@ impl CatalogAsset {
         inspector: &impl EntryMetadataInspector,
         limit: u64,
     ) -> Result<Vec<u8>, CheckedReadError> {
+        let cancel = CancellationToken::new();
+        self.read_with_progress(root, inspector, limit, &cancel, |_| {})
+    }
+
+    pub(crate) fn read_with_progress(
+        &self,
+        root: &Path,
+        inspector: &impl EntryMetadataInspector,
+        limit: u64,
+        cancel: &CancellationToken,
+        on_progress: impl FnMut(u64),
+    ) -> Result<Vec<u8>, CheckedReadError> {
         if self.size > limit {
             return Err(IpcError::MeshTooLargeBlocked.into());
         }
@@ -439,10 +472,46 @@ impl CatalogAsset {
             {
                 return Err(IpcError::CorruptMeshOrAsset.into());
             }
-            Ok(read_bounded(entry, self.size, limit)?)
+            Ok(read_bounded_with_progress(
+                entry,
+                self.size,
+                limit,
+                Some(cancel),
+                on_progress,
+            )?)
         } else {
-            Ok(read_bounded(file, self.size, limit)?)
+            Ok(read_bounded_with_progress(
+                file,
+                self.size,
+                limit,
+                Some(cancel),
+                on_progress,
+            )?)
         }
+    }
+}
+
+struct ProgressRangeReader<'a> {
+    inner: Box<dyn RemoteRangeReader>,
+    downloaded: AtomicU64,
+    total: u64,
+    on_progress: &'a (dyn Fn(u64, u64) + Send + Sync),
+}
+
+impl RemoteRangeReader for ProgressRangeReader<'_> {
+    fn content_len(&self) -> u64 {
+        self.inner.content_len()
+    }
+
+    fn read_range(&self, start: u64, end_inclusive: u64) -> Result<Vec<u8>, IpcError> {
+        let bytes = self.inner.read_range(start, end_inclusive)?;
+        let loaded = self
+            .downloaded
+            .fetch_add(bytes.len() as u64, Ordering::Relaxed)
+            .saturating_add(bytes.len() as u64)
+            .min(self.total);
+        (self.on_progress)(loaded, self.total);
+        Ok(bytes)
     }
 }
 
@@ -490,14 +559,39 @@ pub(crate) fn read_bounded(
     expected: u64,
     limit: u64,
 ) -> Result<Vec<u8>, IpcError> {
+    read_bounded_with_progress(reader, expected, limit, None, |_| {})
+}
+
+pub(crate) fn read_bounded_with_progress(
+    reader: impl Read,
+    expected: u64,
+    limit: u64,
+    cancel: Option<&CancellationToken>,
+    mut on_progress: impl FnMut(u64),
+) -> Result<Vec<u8>, IpcError> {
     if expected > limit {
         return Err(IpcError::MeshTooLargeBlocked);
     }
     let mut bytes = Vec::new();
-    reader
-        .take(expected.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| IpcError::CorruptMeshOrAsset)?;
+    let _ = bytes.try_reserve_exact(expected.min(limit) as usize);
+    let mut limited = reader.take(expected.saturating_add(1));
+    let mut chunk = [0u8; 128 * 1024];
+    loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(IpcError::InternalError);
+        }
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|_| IpcError::CorruptMeshOrAsset)?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..n]);
+        if bytes.len() as u64 > expected {
+            return Err(IpcError::CorruptMeshOrAsset);
+        }
+        on_progress(bytes.len() as u64);
+    }
     if bytes.len() as u64 != expected {
         return Err(IpcError::CorruptMeshOrAsset);
     }

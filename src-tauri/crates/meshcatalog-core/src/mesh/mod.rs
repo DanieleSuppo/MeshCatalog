@@ -23,6 +23,8 @@ pub enum MeshError {
     Corrupt,
     #[error("La mesh supera il limite di triangoli ({0}).")]
     TriangleLimit(u64),
+    #[error("Operazione annullata.")]
+    Cancelled,
 }
 
 type MeshResult<T> = Result<T, MeshError>;
@@ -115,6 +117,8 @@ fn parse_with_builder(
     mesh.finish()
 }
 
+type ProgressFn = std::sync::Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
+
 struct MeshBuilder {
     positions: Vec<Vertex>,
     normals: Vec<Vertex>,
@@ -122,6 +126,9 @@ struct MeshBuilder {
     confirmation_limit: Option<u64>,
     confirmation_count: Option<u64>,
     triangles: u64,
+    expected_triangles: Option<u64>,
+    cancel: Option<tokio_util::sync::CancellationToken>,
+    progress: Option<ProgressFn>,
 }
 
 impl MeshBuilder {
@@ -133,6 +140,9 @@ impl MeshBuilder {
             confirmation_limit: None,
             confirmation_count: None,
             triangles: 0,
+            expected_triangles: None,
+            cancel: None,
+            progress: None,
         }
     }
 
@@ -140,6 +150,27 @@ impl MeshBuilder {
         Self {
             confirmation_limit: (!confirmed).then_some(DIRECT_VIEWER_TRIANGLES),
             ..Self::new(MAX_VIEWER_TRIANGLES)
+        }
+    }
+
+    pub(crate) fn with_viewer_progress(
+        mut self,
+        expected_triangles: Option<u64>,
+        cancel: tokio_util::sync::CancellationToken,
+        progress: ProgressFn,
+    ) -> Self {
+        self.expected_triangles = expected_triangles;
+        self.cancel = Some(cancel);
+        self.progress = Some(progress);
+        self
+    }
+
+    pub(super) fn hint_total_triangles(&mut self, total: u64) {
+        self.expected_triangles = Some(total);
+        if self.confirmation_count.is_none() {
+            if let Some(progress) = &self.progress {
+                progress(self.triangles, Some(total));
+            }
         }
     }
 
@@ -165,6 +196,20 @@ impl MeshBuilder {
     fn push(&mut self, positions: [Vertex; 3]) -> MeshResult<()> {
         self.budget(1)?;
         self.triangles += 1;
+        if self.triangles & 0xFFFF == 0 {
+            if self
+                .cancel
+                .as_ref()
+                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
+                return Err(MeshError::Cancelled);
+            }
+            if self.confirmation_count.is_none() {
+                if let Some(progress) = &self.progress {
+                    progress(self.triangles, self.expected_triangles);
+                }
+            }
+        }
         if !positions.iter().flatten().all(|coord| coord.is_finite()) {
             return Ok(());
         }
@@ -201,6 +246,9 @@ impl MeshBuilder {
     fn finish(mut self) -> MeshResult<NormalizedMesh> {
         if let Some(count) = self.confirmation_count {
             return Err(MeshError::TriangleLimit(count));
+        }
+        if let Some(progress) = &self.progress {
+            progress(self.triangles, Some(self.triangles));
         }
         let mut lo = *self.positions.first().ok_or(MeshError::Corrupt)?;
         let mut hi = lo;

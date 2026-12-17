@@ -571,6 +571,7 @@ fn mesh_error_geometry(err: MeshError) -> GeometryWrite {
         MeshError::TooLarge => ("skipped_size", Some(err.to_string())),
         MeshError::TriangleLimit(_) => ("skipped_triangles", Some(err.to_string())),
         MeshError::Corrupt => ("failed", Some(err.to_string())),
+        MeshError::Cancelled => ("pending", None),
     };
     GeometryWrite {
         state,

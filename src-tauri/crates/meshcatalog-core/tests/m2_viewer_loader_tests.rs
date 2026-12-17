@@ -9,8 +9,12 @@ use std::{
 use common::{Events, Fixture};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
 use meshcatalog_core::{
+    contracts::{ViewerLoadStage, ViewerProgressEvent},
     error::IpcError,
-    mesh::viewer_loader::{load_resident_image_bytes, load_resident_mesh_msh1},
+    mesh::viewer_loader::{
+        load_mesh_msh1_with_progress, load_resident_image_bytes, load_resident_mesh_msh1,
+        ViewerConsent,
+    },
     pipeline::{run_pass1, run_scan},
     scanner::attr_guard::{
         EntryMetadata, EntryMetadataInspector, MockMetadataInspector, OsMetadataInspector,
@@ -545,4 +549,58 @@ fn viewer_requires_confirmation_for_high_face_count_independently_of_file_size()
         serde_json::json!({"sizeBytes": size, "triangleCount": 15_000_001, "reason": "large_size"})
     );
     assert_eq!(&load(true).unwrap()[..12], b"MSH1\x01\0\0\0\x01\0\0\0");
+}
+
+#[test]
+fn viewer_reports_monotonic_progress_for_heavy_binary_stl_and_requires_confirmation_first() {
+    use std::sync::{Arc, Mutex};
+
+    let f = Fixture::new();
+    let count = 66_000_u32;
+    let mut stl = Vec::with_capacity(84 + count as usize * 50);
+    stl.extend_from_slice(&[b' '; 80]);
+    stl.extend_from_slice(&count.to_le_bytes());
+    let mut facet = [0u8; 50];
+    // One non-degenerate triangle; remaining zero-area facets exercise push() without giant buffers.
+    facet[24..28].copy_from_slice(&1.0f32.to_le_bytes());
+    facet[40..44].copy_from_slice(&1.0f32.to_le_bytes());
+    stl.extend_from_slice(&facet);
+    let empty_facet = [0u8; 50];
+    for _ in 1..count {
+        stl.extend_from_slice(&empty_facet);
+    }
+    f.file("dense.stl", &stl);
+    drop(stl);
+    run_pass1(
+        &f.db,
+        f.source,
+        &OsMetadataInspector,
+        &CancellationToken::new(),
+        &mut Events::default(),
+    )
+    .unwrap();
+    let file = id(&f, "dense.stl");
+    let events = Arc::new(Mutex::new(Vec::<ViewerProgressEvent>::new()));
+    let sink = Arc::clone(&events);
+    let bytes = load_mesh_msh1_with_progress(
+        &f.db,
+        file,
+        ViewerConsent::default(),
+        false,
+        &OsMetadataInspector,
+        None,
+        &CancellationToken::new(),
+        move |event| sink.lock().unwrap().push(event),
+    )
+    .unwrap();
+    assert_eq!(&bytes[..12], b"MSH1\x01\0\0\0\x01\0\0\0");
+    let captured = events.lock().unwrap();
+    assert!(!captured.is_empty());
+    assert!(captured.iter().all(|e| e.file_id == file));
+    assert!(captured.windows(2).all(|w| w[0].percent <= w[1].percent));
+    assert!(captured.iter().any(|e| e.stage == ViewerLoadStage::Read));
+    assert!(captured
+        .iter()
+        .any(|e| e.stage == ViewerLoadStage::Parse && e.total_triangles == Some(u64::from(count))));
+    assert_eq!(captured.last().unwrap().stage, ViewerLoadStage::Prepare);
 }

@@ -41,7 +41,7 @@ function Branch({ node, ...nav }: TreeProps & { node: FolderTreeNode }) {
       {node.children.length > 0 ? <button className="tree-toggle" aria-expanded={expanded} aria-label={`${expanded ? 'Comprimi' : 'Espandi'} ${node.name}`} onClick={() => setExpanded(e => !e)}><Icon name="arrow" /></button> : <span className="tree-spacer" />}
       <button className="tree-select" aria-current={node.id === nav.activeFolderId ? 'location' : undefined} title={node.relPath || node.name}
         onClick={() => { nav.onNavigate(node.sourceId, node.id); setExpanded(true); }}>
-        <Icon name="folder" /><span className="truncate">{node.name}</span><span className="tree-count" aria-label={modelCountLabel(node.recursiveModelCount)}>{formatNumber(node.recursiveModelCount)}</span>
+        <Icon name="folder" /><span className="tree-name clamp-2">{node.name}</span><span className="tree-count" aria-label={modelCountLabel(node.recursiveModelCount)}>{formatNumber(node.recursiveModelCount)}</span>
       </button>
     </div>
     {expanded && node.children.length > 0 && <ul className="tree-children">{node.children.map(child => <Branch key={child.id} node={child} {...nav} />)}</ul>}
@@ -54,7 +54,7 @@ function SourceEntry({ source, root, props }: { source: SourceDto; root?: Folder
   const [confirm, setConfirm] = useState(false);
   return <li className="source-entry">
     {root ? <ul><Branch node={root} activeFolderId={props.activeFolderId} activePath={props.activePath ?? []} onNavigate={props.onNavigate} /></ul>
-      : <button className="tree-select" aria-current={props.activeSourceId === source.id ? 'location' : undefined} onClick={() => props.onNavigate(source.id, null)}><Icon name="folder" /><span className="truncate">{source.name}</span></button>}
+      : <button className="tree-select" aria-current={props.activeSourceId === source.id ? 'location' : undefined} onClick={() => props.onNavigate(source.id, null)}><Icon name="folder" /><span className="tree-name clamp-2">{source.name}</span></button>}
     <details className="source-details">
       <summary data-status={source.status}>{states[source.status]} · {formatNumber(source.fileCount)} file</summary>
       <p className="break-path">{source.rootDisplayPath}</p>

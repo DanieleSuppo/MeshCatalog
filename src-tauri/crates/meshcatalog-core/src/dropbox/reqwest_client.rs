@@ -257,6 +257,30 @@ impl DropboxClient for ReqwestDropboxClient {
         max_bytes: u64,
         cancel: &CancellationToken,
     ) -> DropboxResult<Vec<u8>> {
+        self.download_inner(access, path, max_bytes, cancel, None)
+    }
+
+    fn download_with_progress(
+        &self,
+        access: &str,
+        path: &str,
+        max_bytes: u64,
+        cancel: &CancellationToken,
+        on_progress: &(dyn Fn(u64) + Send + Sync),
+    ) -> DropboxResult<Vec<u8>> {
+        self.download_inner(access, path, max_bytes, cancel, Some(on_progress))
+    }
+}
+
+impl ReqwestDropboxClient {
+    fn download_inner(
+        &self,
+        access: &str,
+        path: &str,
+        max_bytes: u64,
+        cancel: &CancellationToken,
+        on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
+    ) -> DropboxResult<Vec<u8>> {
         if cancel.is_cancelled() {
             return Err(DropboxError::Cancelled);
         }
@@ -283,11 +307,11 @@ impl DropboxClient for ReqwestDropboxClient {
             .await?;
             let status = response.status();
             match status.as_u16() {
-                200..=299 => read_content(response, max_bytes, false).await,
+                200..=299 => read_content(response, max_bytes, false, on_progress).await,
                 429 | 500..=599 => Err(status_error(status, response.headers())),
                 _ => {
                     let body = zeroize::Zeroizing::new(
-                        read_content(response, 32 * 1024, false)
+                        read_content(response, 32 * 1024, false, None)
                             .await
                             .unwrap_or_default(),
                     );
@@ -368,7 +392,7 @@ impl RemoteRangeReader for HttpRangeReader {
             if response.content_length().is_some_and(|got| got != length) {
                 return Err(IpcError::RemoteRangeUnsupported.into());
             }
-            let bytes = read_content(response, length, true)
+            let bytes = read_content(response, length, true, None)
                 .await
                 .map_err(|error| {
                     if matches!(error, DropboxError::Ipc(IpcError::MeshTooLargeBlocked)) {
@@ -457,6 +481,7 @@ async fn read_content(
     mut response: reqwest::Response,
     max: u64,
     is_range: bool,
+    on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> DropboxResult<Vec<u8>> {
     if response.content_length().is_some_and(|length| length > max) {
         return Err(IpcError::MeshTooLargeBlocked.into());
@@ -472,6 +497,9 @@ async fn read_content(
             return Err(IpcError::MeshTooLargeBlocked.into());
         }
         bytes.extend_from_slice(&chunk);
+        if let Some(cb) = on_progress {
+            cb(bytes.len() as u64);
+        }
         // Never poll for additional bytes once the reserved Range window is filled.
         if is_range && bytes.len() as u64 == max {
             break;

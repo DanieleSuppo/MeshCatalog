@@ -1,9 +1,9 @@
 import { Component, lazy, Suspense, useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { load_image_for_viewer } from '../api/tauriClient';
-import { cancelViewerTransfer, confirmationDetails, loadViewerMesh, viewerFileKey, waitForViewerCancel, type MeshConfirmation } from '../api/viewerMeshCache';
+import { cancelViewerTransfer, clearViewerProgress, confirmationDetails, loadViewerMesh, subscribeViewerProgress, viewerFileKey, waitForViewerCancel, type MeshConfirmation } from '../api/viewerMeshCache';
 import { userMessage } from '../api/useCatalogRead';
-import type { FileCardDto, GeometryMetricsDto, IpcError, ThumbnailDto, ViewerMeshData } from '../types/catalog';
+import type { FileCardDto, GeometryMetricsDto, IpcError, ThumbnailDto, ViewerMeshData, ViewerProgressEvent } from '../types/catalog';
 import { cloudFileNotice, formatBytes, formatMegabytes, formatNumber } from './CatalogLabels';
 import { ThumbnailPreview } from './ThumbnailPreview';
 
@@ -35,11 +35,36 @@ class ViewportBoundary extends Component<{ children: ReactNode; fallback: ReactN
 interface AssetProps { file: FileCardDto; preview?: ThumbnailDto | null; onDropboxAuthRequired?: () => void;
   onTerminalFailure?: (file: FileCardDto, message: string) => void; }
 
+function formatProgressDetail(progress: ViewerProgressEvent) {
+  const pct = `${formatNumber(progress.percent)}%`;
+  switch (progress.stage) {
+    case 'download':
+      return `Scaricamento Dropbox · ${formatBytes(progress.loadedBytes)} / ${formatBytes(progress.totalBytes)} · ${pct}`;
+    case 'extract':
+      return `Estrazione archivio · ${formatBytes(progress.loadedBytes)} / ${formatBytes(progress.totalBytes)} · ${pct}`;
+    case 'read':
+      return `Lettura file · ${formatBytes(progress.loadedBytes)} / ${formatBytes(progress.totalBytes)} · ${pct}`;
+    case 'parse': {
+      const tris = progress.parsedTriangles ?? 0;
+      const total = progress.totalTriangles;
+      return total
+        ? `Analisi geometria 3D · ${formatNumber(tris)} / ${formatNumber(total)} triangoli · ${pct}`
+        : `Analisi geometria 3D · ${formatNumber(tris)} triangoli · ${pct}`;
+    }
+    case 'prepare':
+      return `Preparazione vista 3D · ${pct}`;
+  }
+}
+
 function ViewerLoading({ file, preview, label }: AssetProps & { label: string }) {
+  const [progress, setProgress] = useState<ViewerProgressEvent>();
+  useEffect(() => subscribeViewerProgress(file.id, setProgress), [file.id]);
   return <div className="viewer-loading" role="status">
     <ThumbnailPreview thumb={preview} />
     <div className="viewer-loading-label"><span className="viewer-spinner" aria-hidden="true" />
       <span>{label}</span><small>{formatBytes(file.sizeBytes)}</small>
+      <progress className="viewer-progress" aria-label="Avanzamento caricamento" max={100} {...(progress ? { value: progress.percent } : {})} />
+      {progress && <small className="viewer-progress-detail">{formatProgressDetail(progress)}</small>}
     </div>
   </div>;
 }
@@ -162,12 +187,13 @@ function ImageViewer({ file, preview, caption, onDropboxAuthRequired, onTerminal
         }
         setResult({ error });
       }
-      finally { fetching = false; }
+      finally { fetching = false; clearViewerProgress(file.id); }
     };
     void load();
     return () => { current = false; if (fetching) cancelViewerTransfer(file.id); };
   }, [file.id, file.ext, remote, confirmed, sizeBytes, attempt]);
   const reset = () => {
+    clearViewerProgress(file.id);
     setConfirmed(false);
     setResult(undefined);
     setImageState('loading');

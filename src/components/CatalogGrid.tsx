@@ -28,7 +28,7 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
   const [columns, setColumns] = useState(1);
   useEffect(() => {
     const node = viewport.current!;
-    const resize = () => setColumns(Math.max(1, Math.floor((node.clientWidth + 10) / 250)));
+    const resize = () => setColumns(Math.max(1, Math.floor((node.clientWidth + 10) / 260)));
     resize();
     const observer = new ResizeObserver(resize);
     observer.observe(node);
@@ -42,8 +42,8 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
   const itemHeader = folderRows ? folderRows + 1 : 0;
   const firstItemRow = itemHeader + 1;
   const rowCount = itemHeader + (count ? 1 + Math.ceil(count / columns) : headingText ? 1 : 0);
-  const itemRowHeight = query.viewMode === 'models' ? 300 : 260;
-  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 284 : itemRowHeight;
+  const itemRowHeight = query.viewMode === 'models' ? 340 : 300;
+  const rowHeight = (i: number) => i === 0 || i === itemHeader ? 42 : i < itemHeader ? 324 : itemRowHeight;
   const rows = useVirtualizer({ count: rowCount, getScrollElement: () => viewport.current, estimateSize: rowHeight, overscan: 2 });
   // Reset scroll only when the navigation or search criteria change.
   // Refresh (revision/firstPage) and pagination (offset pages) must keep the position.

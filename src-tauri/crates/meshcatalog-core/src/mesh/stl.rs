@@ -11,6 +11,7 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
             .all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
         if !textual && count > 0 && end <= bytes.len() as u64 {
             mesh.budget(count)?;
+            mesh.hint_total_triangles(count);
             for facet in bytes[84..end as usize].as_chunks::<50>().0 {
                 mesh.push(std::array::from_fn(|v| {
                     std::array::from_fn(|coord| {

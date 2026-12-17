@@ -280,6 +280,18 @@ export interface IndexerCompletedEvent {
   errorsCount: number;
 }
 
+export type ViewerLoadStage = 'download' | 'extract' | 'read' | 'parse' | 'prepare';
+
+export interface ViewerProgressEvent {
+  fileId: number;
+  stage: ViewerLoadStage;
+  loadedBytes: number;
+  totalBytes: number;
+  parsedTriangles?: number;
+  totalTriangles?: number;
+  percent: number;
+}
+
 export interface IndexerEvents {
   'indexer://progress': IndexerProgressEvent;
   'indexer://batch_updated': IndexerBatchUpdatedEvent;

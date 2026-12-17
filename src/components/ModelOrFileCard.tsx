@@ -24,8 +24,8 @@ export function ModelOrFileCard({ item, selected, onInspect }: {
   const content = <>
     {thumbnail && <span className="item-preview"><ThumbnailPreview thumb={thumbnail} scrub /></span>}
     <span className="card-line"><span className="format-badge">{ext?.toUpperCase() || 'PACK'}</span><span className="kind-label">{model ? containers[item.containerKind] : placeholder ? 'File' : storage[item.storageState]}</span></span>
-    <strong className="card-title truncate" title={title}>{title}</strong>
-    <span className="card-path truncate" title={path}>{path || 'Radice sorgente'}</span>
+    <strong className="card-title clamp-2" title={title}>{title}</strong>
+    <span className="card-path clamp-2" title={path}>{path || 'Radice sorgente'}</span>
     {model && <SemanticChips tags={item.tags} />}
     <span className="card-foot"><span>{model ? `${formatNumber(item.fileCount)} file · ` : ''}{formatBytes(model ? item.totalBytes : item.sizeBytes)}</span>{cloud ? <CloudBadge placeholder={placeholder} /> : <span className="origin-badge" data-origin="local">Locale</span>}</span>
   </>;

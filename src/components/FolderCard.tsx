@@ -36,7 +36,7 @@ export function FolderCard({ folder, onOpen }: { folder: FolderCardDto; onOpen: 
   return <button type="button" className="catalog-card folder-card" onClick={() => onOpen(folder)}
     aria-label={`Apri cartella ${folder.name}`} aria-describedby={`${id}-summary${hero ? '' : ` ${id}-samples`}${count ? ` ${id}-keys` : ''}`}
     aria-keyshortcuts={count ? 'ArrowLeft ArrowRight Escape' : undefined} onKeyDown={previewKey} onBlur={() => setCursor(null)}>
-    <span className="card-line"><Icon name="folder" /><strong className="truncate" title={folder.name}>{folder.name}</strong><Icon name="arrow" /></span>
+    <span className="card-line"><Icon name="folder" /><strong className="clamp-2" title={folder.name}>{folder.name}</strong><Icon name="arrow" /></span>
     <span className="folder-bento" onPointerMove={count ? scrub : undefined}
       onPointerLeave={event => { if (event.pointerType !== 'touch') setCursor(null); }}>
       {hero ? <>
@@ -50,7 +50,7 @@ export function FolderCard({ folder, onOpen }: { folder: FolderCardDto; onOpen: 
       {count > 0 && <span id={`${id}-keys`} className="folder-key-hint" hidden={!!item}>Usa le frecce per le anteprime</span>}
       {item && cursor && <span className="folder-scrub-preview">
         <ThumbnailPreview thumb={item.thumbnail} />
-        <span className="folder-scrub-title truncate" title={item.displayTitle}>{item.displayTitle}</span>
+        <span className="folder-scrub-title clamp-2" title={item.displayTitle}>{item.displayTitle}</span>
         <progress aria-hidden="true" className="folder-scrub-meter" max={count} value={cursor.index + 1} />
       </span>}
     </span>

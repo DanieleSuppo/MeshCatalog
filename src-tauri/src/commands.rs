@@ -5,12 +5,12 @@ use meshcatalog_core::{
         DropboxAccountStatusDto, DropboxConnectResultDto, DropboxRemoteFolderDto, FolderTreeNode,
         IndexerSettingsDto, ModelDetailDto, ScanStatusDto, SearchQuery, SearchResultPage,
         SourceDto, SourceFilter, TagOverrideAction, TaxonomyTagDto, INDEXER_BATCH_UPDATED,
-        INDEXER_COMPLETED, INDEXER_ERROR, INDEXER_PROGRESS,
+        INDEXER_COMPLETED, INDEXER_ERROR, INDEXER_PROGRESS, VIEWER_PROGRESS,
     },
     error::IpcError,
     mesh::viewer_loader::{
-        load_image_bytes, load_mesh_msh1, validate_viewer_cache as validate_cache_metadata,
-        ViewerConsent,
+        load_image_bytes_with_progress, load_mesh_msh1_with_progress,
+        validate_viewer_cache as validate_cache_metadata, ViewerConsent,
     },
     scanner::attr_guard::OsMetadataInspector,
 };
@@ -244,6 +244,7 @@ pub(crate) async fn validate_viewer_cache(
 
 #[tauri::command]
 pub(crate) async fn load_mesh_bytes_for_viewer(
+    app: AppHandle,
     state: State<'_, AppState>,
     file_id: i64,
     allow_remote_fetch: Option<bool>,
@@ -257,7 +258,7 @@ pub(crate) async fn load_mesh_bytes_for_viewer(
     let _cancel_on_drop = cancel.clone().drop_guard();
     blocking(move || {
         let _active = active;
-        load_mesh_msh1(
+        load_mesh_msh1_with_progress(
             &db,
             file_id,
             ViewerConsent {
@@ -268,6 +269,9 @@ pub(crate) async fn load_mesh_bytes_for_viewer(
             &OsMetadataInspector,
             scans.dropbox_connector(),
             &cancel,
+            move |event| {
+                let _ = app.emit(VIEWER_PROGRESS, event);
+            },
         )
         .map(Response::new)
     })
@@ -276,6 +280,7 @@ pub(crate) async fn load_mesh_bytes_for_viewer(
 
 #[tauri::command]
 pub(crate) async fn load_image_for_viewer(
+    app: AppHandle,
     state: State<'_, AppState>,
     file_id: i64,
     allow_remote_fetch: Option<bool>,
@@ -294,7 +299,7 @@ pub(crate) async fn load_image_for_viewer(
     let _cancel_on_drop = cancel.clone().drop_guard();
     blocking(move || {
         let _active = active;
-        load_image_bytes(
+        load_image_bytes_with_progress(
             &db,
             file_id,
             ViewerConsent {
@@ -304,6 +309,9 @@ pub(crate) async fn load_image_for_viewer(
             &OsMetadataInspector,
             scans.dropbox_connector(),
             &cancel,
+            move |event| {
+                let _ = app.emit(VIEWER_PROGRESS, event);
+            },
         )
         .map(Response::new)
     })

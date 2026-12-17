@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import { getVersion } from '@tauri-apps/api/app';
 import * as ipc from './api/tauriClient';
-import { invalidateViewerMeshes } from './api/viewerMeshCache';
+import { invalidateViewerMeshes, reportViewerProgress } from './api/viewerMeshCache';
 import { useCatalogRead, userMessage, type ReadFailure } from './api/useCatalogRead';
 import { CatalogGrid, EmptyCatalog } from './components/CatalogGrid';
 import { formatNumber, Icon, modelCountLabel } from './components/CatalogLabels';
@@ -13,6 +13,40 @@ import { isEmbeddedPreview, isImage, isMesh, isOnlineOnly } from './components/V
 import { canonicalNoticeLine, type DismissTarget } from './components/ScanNoticeCenter';
 import { TopCommandBar } from './components/TopCommandBar';
 import type { FacetKey, FileCardDto, FolderTreeNode, IndexerErrorEvent, IndexerProgressEvent, ModelCardDto, ScanStatusDto, SearchQuery, SourceFilter, ViewMode } from './types/catalog';
+
+const PANEL_STORAGE_KEY = 'meshcatalog.panelWidths';
+const PANEL_BOUNDS = {
+  rail: { min: 190, max: 480, step: 16, defaultWide: 292, defaultDesktop: 256 },
+  inspector: { min: 220, max: 560, step: 16, defaultWide: 340, defaultDesktop: 296 },
+} as const;
+type PanelSide = keyof typeof PANEL_BOUNDS;
+type PanelWidths = Partial<Record<PanelSide, number>>;
+
+function clampPanelWidth(side: PanelSide, value: number) {
+  const { min, max } = PANEL_BOUNDS[side];
+  return Math.round(Math.max(min, Math.min(max, value)));
+}
+
+function readStoredPanelWidths(): PanelWidths {
+  try {
+    const raw = window.localStorage?.getItem(PANEL_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const next: PanelWidths = {};
+    for (const side of ['rail', 'inspector'] as const) {
+      if (typeof parsed[side] === 'number' && Number.isFinite(parsed[side])) {
+        next[side] = clampPanelWidth(side, parsed[side]);
+      }
+    }
+    return next;
+  } catch {
+    return {};
+  }
+}
+
+function defaultPanelWidth(side: PanelSide) {
+  return window.innerWidth >= 1500 ? PANEL_BOUNDS[side].defaultWide : PANEL_BOUNDS[side].defaultDesktop;
+}
 
 function pathTo(nodes: FolderTreeNode[], id: number | null): FolderTreeNode[] {
   if (id === null) return [];
@@ -88,6 +122,9 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
         window.clearTimeout(batchTimer); window.clearTimeout(progressTimer);
         batchTimer = progressTimer = undefined;
         changedModels = new Set(); refresh(); void syncStatus();
+      }),
+      ipc.listenViewerProgress(progress => {
+        if (alive) reportViewerProgress(progress);
       }),
     ];
     void Promise.all(subscriptions.map(sub => sub.then(dispose => { if (alive) disposers.push(dispose); else dispose(); })))
@@ -388,9 +425,66 @@ export function App() {
     select({ modelId, itemId, item, revision: 0 }); selectPiece(undefined); setQuickLook(false);
   };
   const closeInspector = () => { select(null); setQuickLook(false); (opener.current?.isConnected ? opener.current : heading.current)?.focus(); };
+  const [panelWidths, setPanelWidths] = useState<PanelWidths>(readStoredPanelWidths);
+  const [draggingSide, setDraggingSide] = useState<PanelSide | null>(null);
+  const dragCleanup = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    try {
+      if (panelWidths.rail === undefined && panelWidths.inspector === undefined) {
+        window.localStorage?.removeItem(PANEL_STORAGE_KEY);
+      } else {
+        window.localStorage?.setItem(PANEL_STORAGE_KEY, JSON.stringify(panelWidths));
+      }
+    } catch {
+      // Persistence is optional when storage is unavailable.
+    }
+  }, [panelWidths]);
+  useEffect(() => () => dragCleanup.current?.(), []);
+  const startResize = (side: PanelSide, event: ReactPointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    dragCleanup.current?.();
+    const startX = event.clientX;
+    const base = panelWidths[side] ?? (side === 'rail'
+      ? document.getElementById('sources')?.getBoundingClientRect().width
+      : document.getElementById('inspector')?.getBoundingClientRect().width) ?? defaultPanelWidth(side);
+    setDraggingSide(side);
+    const onMove = (move: PointerEvent) => {
+      const delta = side === 'rail' ? move.clientX - startX : startX - move.clientX;
+      setPanelWidths(prev => ({ ...prev, [side]: clampPanelWidth(side, base + delta) }));
+    };
+    const onStop = () => {
+      setDraggingSide(null);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onStop);
+      window.removeEventListener('pointercancel', onStop);
+      dragCleanup.current = null;
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onStop);
+    window.addEventListener('pointercancel', onStop);
+    dragCleanup.current = onStop;
+  };
+  const resetPanel = (side: PanelSide) => setPanelWidths(prev => {
+    const next = { ...prev };
+    delete next[side];
+    return next;
+  });
+  const resizeByKey = (side: PanelSide, event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight' && event.key !== 'Home') return;
+    event.preventDefault();
+    if (event.key === 'Home') { resetPanel(side); return; }
+    const direction = event.key === 'ArrowRight' ? 1 : -1;
+    const delta = (side === 'rail' ? direction : -direction) * PANEL_BOUNDS[side].step;
+    setPanelWidths(prev => ({ ...prev, [side]: clampPanelWidth(side, (prev[side] ?? defaultPanelWidth(side)) + delta) }));
+  };
+  const shellStyle: CSSProperties = {
+    ...(panelWidths.rail !== undefined ? { '--rail-user': `${panelWidths.rail}px` } : {}),
+    ...(panelWidths.inspector !== undefined ? { '--inspector-user': `${panelWidths.inspector}px` } : {}),
+  } as CSSProperties;
   const firstRun = sources.value?.length === 0;
   const hasContent = page && (page.subfolders.length > 0 || page.items.length > 0);
-  return <div className="studio-shell" data-nav-open={navOpen}>
+  return <div className="studio-shell" data-nav-open={navOpen} style={shellStyle}>
     <TopCommandBar version={version} status={indexer.status} scanError={indexer.scanError} onScanAll={() => void indexer.scan()} onCancelScan={indexer.cancel}
       onPauseScan={indexer.pause} onResumeScan={indexer.resume}
       viewMode={viewMode} onView={mode => { setView(mode); select(null); setQuickLook(false); }} searchText={searchText} onSearch={value => { setSearchText(value); select(null); setQuickLook(false); }}
@@ -413,6 +507,11 @@ export function App() {
       onConnectDropbox={() => void updateDropboxAccount(true)} onDisconnectDropbox={() => void updateDropboxAccount(false)}
       onAddDropboxFolder={() => setDropboxPicker(true)}
       loading={!sources.value && !sources.error} loadFailed={!!sources.failure} />
+    <div role="separator" tabIndex={0} className="panel-resizer" data-side="rail" data-dragging={draggingSide === 'rail'}
+      aria-orientation="vertical" aria-label="Ridimensiona pannello cartelle"
+      aria-valuemin={PANEL_BOUNDS.rail.min} aria-valuemax={PANEL_BOUNDS.rail.max} aria-valuenow={panelWidths.rail ?? defaultPanelWidth('rail')}
+      title="Trascina per allargare (doppio clic per ripristinare)"
+      onPointerDown={event => startResize('rail', event)} onDoubleClick={() => resetPanel('rail')} onKeyDown={event => resizeByKey('rail', event)} />
     <main className="catalog-main">
       <div className="catalog-heading">
         <nav className="breadcrumbs" aria-label="Percorso del catalogo"><button onClick={() => changeFilter(activeSourceFilter)}>Catalogo</button>{trail.slice(0, -1).map(n => <span key={n.id}><Icon name="arrow" /><button onClick={() => navigate(n.sourceId, n.id)}>{n.name}</button></span>)}</nav>
@@ -436,6 +535,11 @@ export function App() {
         {affinity.total === 0 ? <p role="status">Nessuna affinità tematica disponibile per i criteri correnti.</p> : null}
       </section> : null}
     </main>
+    <div role="separator" tabIndex={0} className="panel-resizer" data-side="inspector" data-dragging={draggingSide === 'inspector'}
+      aria-orientation="vertical" aria-label="Ridimensiona pannello Inspector"
+      aria-valuemin={PANEL_BOUNDS.inspector.min} aria-valuemax={PANEL_BOUNDS.inspector.max} aria-valuenow={panelWidths.inspector ?? defaultPanelWidth('inspector')}
+      title="Trascina per allargare (doppio clic per ripristinare)"
+      onPointerDown={event => startResize('inspector', event)} onDoubleClick={() => resetPanel('inspector')} onKeyDown={event => resizeByKey('inspector', event)} />
     <InspectorPanel key={selectedItem ? `${itemFile ? 'file' : 'model'}:${selectedItem.id}` : 'empty'} item={selectedItem}
       detail={detail.value} file={selectedFile} error={detail.error} onRetry={detail.retry} onSelectFile={selectPiece}
       taxonomyTags={taxonomy.value} taxonomyError={taxonomy.error} onRetryTaxonomy={taxonomy.retry} onOverrideTag={overrideTag}
