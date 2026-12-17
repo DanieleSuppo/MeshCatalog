@@ -46,7 +46,9 @@ export const dismiss_scan_notices = (sourceId?: number | null, message?: string 
   });
 export const get_folder_tree = (sourceFilter: SourceFilter) =>
   invoke<FolderTreeNode[]>('get_folder_tree', { sourceFilter });
-export const search_catalog = (query: SearchQuery) => invoke<SearchResultPage>('search_catalog', { query });
+// Ordinary browsing always sends exactly { query }; only an explicit user action adds requestAffinity.
+export const search_catalog = (query: SearchQuery, requestAffinity?: boolean) =>
+  invoke<SearchResultPage>('search_catalog', requestAffinity ? { query, requestAffinity: true } : { query });
 export const get_model_detail = (modelId: number) => invoke<ModelDetailDto>('get_model_detail', { modelId });
 export const list_taxonomy_tags = () => invoke<TaxonomyTagDto[]>('list_taxonomy_tags');
 export const override_model_tag = (modelId: number, facet: string, slug: string, action: TagOverrideAction) =>

@@ -4,7 +4,7 @@ use common::{Events, Fixture};
 use meshcatalog_core::{
     contracts::{FolderCardDto, FolderOriginKind, SearchQuery, ThumbnailOrigin},
     pipeline::{
-        run_graphics_scan, run_pending_taxonomy, run_scan_with_previews, GraphicsPasses, PauseGate,
+        run_graphics_scan, run_pending_passes, run_scan_with_previews, GraphicsPasses, PauseGate,
     },
     scanner::attr_guard::{
         MockMetadataInspector, OsMetadataInspector, RawWin32AttrFlags, FILE_ATTRIBUTE_OFFLINE,
@@ -71,22 +71,40 @@ fn model(c: &Connection, source: i64, m: Model<'_>) -> rusqlite::Result<()> {
 }
 
 fn refresh(f: &Fixture) {
+    // Trigger the normal preview refresh without making the synthetic candidates pending.
+    let name = "refresh-probe.png";
+    let probe = f.root.join(name);
+    image::RgbImage::new(96, 96).save(&probe).unwrap();
+    let length = fs::metadata(&probe).unwrap().len() as i64;
     f.db.with_writer(|c| {
-        c.execute("INSERT OR IGNORE INTO models(id, source_id, container_kind,canonical_uri,display_title,raw_name,updated_at) VALUES(999,?1,'single_file','fixture://refresh','refresh','refresh.stl',0)", [f.source])?;
-        c.execute("UPDATE models SET taxonomy_version=0 WHERE id=999", [])?;
+        c.execute("UPDATE files SET preview_state='not_applicable',geometry_state='not_applicable'", [])?;
+        c.execute("INSERT INTO files(source_id,uri,rel_path,filename,ext,storage_state,size_bytes,preview_state,geometry_state)
+            SELECT id,root_uri || '/' || ?2,?2,?2,'png','local_resident',?3,'pending','not_applicable' FROM sources WHERE id=?1", params![f.source, name, length])?;
         Ok(())
     }).unwrap();
-    assert_eq!(
-        run_pending_taxonomy(
-            &f.db,
-            f.source,
-            &CancellationToken::new(),
-            &PauseGate::default(),
-            &mut Events::default()
-        )
-        .unwrap(),
-        1
-    );
+    let mut events = Events::default();
+    run_pending_passes(
+        &f.db,
+        f.source,
+        &OsMetadataInspector,
+        &CancellationToken::new(),
+        &mut events,
+        GraphicsPasses {
+            cache: &initialize_cache(&f.root.with_file_name("refresh-cache")).unwrap(),
+            renderer: &MockThumbnailRenderer,
+            gate: &PauseGate::default(),
+        },
+    )
+    .unwrap();
+    assert!(events.errors.is_empty(), "{:?}", events.errors);
+    f.db.with_writer(|c| {
+        c.execute(
+            "DELETE FROM files WHERE source_id=?1 AND filename=?2",
+            params![f.source, name],
+        )?;
+        Ok(())
+    })
+    .unwrap();
 }
 
 fn summary(f: &Fixture, folder: i64) -> Value {

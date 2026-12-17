@@ -420,6 +420,274 @@ fn matched_move_does_not_import_a_deleted_copys_correction() {
     assert_registered(&f, &hash.unwrap(), "fdm", false);
 }
 
+#[derive(Default)]
+struct SemanticEvents {
+    events: Events,
+    batches: Vec<IndexerBatchUpdatedEvent>,
+}
+
+impl PipelineSink for SemanticEvents {
+    fn error(&mut self, e: IndexerErrorEvent) {
+        self.events.error(e);
+    }
+    fn progress(&mut self, e: IndexerProgressEvent) {
+        self.events.progress(e);
+    }
+    fn batch_updated(&mut self, e: IndexerBatchUpdatedEvent) {
+        self.batches.push(e);
+    }
+}
+
+#[test]
+fn semantic_batches_are_atomic_resumable_and_use_only_catalog_metadata() {
+    let mut f = Fixture::new();
+    f.file("Fantasy/Quartz.stl", b"mesh");
+    f.file("Neutral/Amber.stl", b"other mesh");
+    scan(&f, &OsMetadataInspector);
+    let quartz = model(&f, "Quartz.stl").0;
+    let orphan_root = f.root.with_file_name("orphan-source");
+    fs::create_dir(&orphan_root).unwrap();
+    let orphan_source = f.db.add_local_source(&orphan_root, None).unwrap();
+    fs::remove_dir(&orphan_root).unwrap();
+    let parked = f.root.with_file_name("parked-source");
+    fs::rename(&f.root, &parked).unwrap();
+    let before = snapshot(&parked);
+    f.db.with_writer(|c| {
+        c.execute_batch(
+            "UPDATE models SET taxonomy_version=CASE WHEN raw_name='Quartz.stl' THEN 3 ELSE 0 END;
+             DELETE FROM models_fts WHERE rowid IN (SELECT id FROM models WHERE taxonomy_version=0);
+             UPDATE models_fts SET tags_it_en='fantasy dragon wizard';
+             UPDATE files SET search_version=0;
+             UPDATE files_fts SET filename='obsolete';",
+        )?;
+        c.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<250)
+             INSERT INTO files(source_id,uri,rel_path,filename,ext,storage_state,size_bytes)
+             SELECT ?1,s.root_uri || '/Wall' || i || '.png','Wall' || i || '.png',
+                    'Wall' || i || '.png','png','local_resident',1 FROM n,sources s WHERE s.id=?1",
+            [f.source],
+        )?;
+        c.execute(
+            "INSERT INTO files(source_id,uri,rel_path,filename,ext,storage_state,size_bytes)
+             SELECT id,root_uri || '/Dragon''s Rest/Wall.png','Dragon''s Rest/Wall.png',
+                    'Wall.png','png','cloud_placeholder',1 FROM sources WHERE id=?1",
+            [orphan_source],
+        )?;
+        c.execute_batch(
+            "CREATE TEMP TRIGGER fail_semantic BEFORE UPDATE OF search_version ON files
+             WHEN OLD.model_id IS NULL BEGIN SELECT RAISE(ABORT,'test semantic failure'); END;
+             CREATE TEMP TRIGGER preserve_folder_covers BEFORE UPDATE OF hero_thumb_id,preview_json,scrub_json ON folders
+             BEGIN SELECT RAISE(ABORT,'semantic work must not touch folder covers'); END;"
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let path_db = f.root.with_file_name("catalog.db");
+    let cancel = CancellationToken::new();
+    let gate = PauseGate::default();
+    let mut events = SemanticEvents::default();
+    let source = f.source;
+    let run = |db: &Database,
+               cancel: &CancellationToken,
+               gate: &PauseGate,
+               events: &mut SemanticEvents| {
+        run_pending_taxonomy(db, source, cancel, gate, events)
+    };
+    assert!(run(&f.db, &cancel, &gate, &mut events).is_err());
+    assert!(events.batches.is_empty());
+    assert!(indexed(&f, quartz, "dragon"));
+    let reader = Connection::open(&path_db).unwrap();
+    let versions = |reader: &Connection| {
+        reader
+            .query_row(
+                "SELECT (SELECT sum(taxonomy_version) FROM models),
+                    (SELECT count(*) FROM files WHERE search_version=?1),
+                    (SELECT count(*) FROM files_fts WHERE files_fts MATCH 'filename:obsolete')",
+                [TAXONOMY_RULES_VERSION],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .unwrap()
+    };
+    assert_eq!(versions(&reader), (3, 0, 2));
+    assert_eq!(
+        f.db.sources_with_pending_taxonomy().unwrap(),
+        [f.source, orphan_source]
+    );
+    f.db.with_writer(|c| Ok(c.execute_batch("DROP TRIGGER fail_semantic")?))
+        .unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(versions(&reader), (3, 0, 2));
+
+    struct Interrupt<'a> {
+        f: &'a Fixture,
+        quartz: i64,
+        gate: &'a PauseGate,
+        paused: std::sync::mpsc::Sender<()>,
+        batches: usize,
+    }
+    impl PipelineSink for Interrupt<'_> {
+        fn error(&mut self, e: IndexerErrorEvent) {
+            panic!("{e:?}");
+        }
+        fn progress(&mut self, e: IndexerProgressEvent) {
+            assert_eq!(e.total, 252);
+            if e.processed > 0 {
+                assert_eq!(e.processed, 250);
+                assert!(self.gate.is_paused());
+                self.paused.send(()).unwrap();
+            }
+        }
+        fn batch_updated(&mut self, e: IndexerBatchUpdatedEvent) {
+            self.batches += 1;
+            assert_eq!(e.updated_model_ids.len(), 2);
+            assert!(!indexed(self.f, self.quartz, "dragon"));
+            self.f
+                .db
+                .override_model_tag(self.quartz, "theme", "horror", Add)
+                .unwrap();
+            self.f
+                .db
+                .override_model_tag(self.quartz, "theme", "fantasy", Exclude)
+                .unwrap();
+            self.gate.set_paused(true);
+        }
+    }
+    std::thread::scope(|scope| {
+        use std::{sync::mpsc, time::Duration};
+        let (paused, waiting) = mpsc::channel();
+        let (done, result) = mpsc::channel();
+        let fixture = &f;
+        let cancel_token = &cancel;
+        let pause_gate = &gate;
+        let worker = scope.spawn(move || {
+            let mut sink = Interrupt {
+                f: fixture,
+                quartz,
+                gate: pause_gate,
+                paused,
+                batches: 0,
+            };
+            done.send(run_pending_taxonomy(
+                &fixture.db,
+                fixture.source,
+                cancel_token,
+                pause_gate,
+                &mut sink,
+            ))
+            .unwrap();
+            sink.batches
+        });
+        let reached = waiting.recv_timeout(Duration::from_secs(5));
+        let stopped = result.recv_timeout(Duration::from_millis(50));
+        cancel.cancel();
+        reached.unwrap();
+        assert!(matches!(stopped, Err(mpsc::RecvTimeoutError::Timeout)));
+        assert_eq!(
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap(),
+            250
+        );
+        assert_eq!(worker.join().unwrap(), 1);
+    });
+    assert_eq!(versions(&reader), (3, 0, 2));
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(versions(&reader), (2 * TAXONOMY_RULES_VERSION, 250, 0));
+    assert_theme_search(&f, "horror", 1);
+    assert_theme_search(&f, "fantasy", 0);
+
+    drop(f.db);
+    f.db = Database::open(&path_db).unwrap();
+    assert_eq!(backfill(&f), 2);
+    let mut events = SemanticEvents::default();
+    assert_eq!(
+        run_pending_taxonomy(
+            &f.db,
+            orphan_source,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut events
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(events.batches.len(), 1);
+    assert!(events.batches[0].updated_model_ids.is_empty());
+    assert!(events.batches[0].updated_folder_ids.is_empty());
+    assert_eq!(events.events.progress.last().unwrap().processed, 1);
+    for (text, expected) in [("Dragon’s Rest", 1), ("dragon", 0)] {
+        let page =
+            f.db.search_catalog(&SearchQuery {
+                text: text.into(),
+                view_mode: ViewMode::Files,
+                source_filter: SourceFilter::All,
+                source_id: Some(orphan_source),
+                folder_id: None,
+                facets: Default::default(),
+                limit: 10,
+                offset: 0,
+            })
+            .unwrap();
+        assert_eq!((page.total_models, page.total_files), (0, expected));
+        assert!(page.facet_counts["creator"].is_empty());
+    }
+    assert_theme_search(&f, "horror", 1);
+    assert_theme_search(&f, "fantasy", 0);
+    assert_eq!(versions(&reader), (2 * TAXONOMY_RULES_VERSION, 253, 0));
+    assert_eq!(snapshot(&parked), before);
+    assert!(!f.root.exists() && !orphan_root.exists());
+    drop(f.db);
+    let db = Database::open(&path_db).unwrap();
+    assert!(db.sources_with_pending_taxonomy().unwrap().is_empty());
+    assert_eq!(
+        run(
+            &db,
+            &CancellationToken::new(),
+            &PauseGate::default(),
+            &mut SemanticEvents::default()
+        )
+        .unwrap(),
+        0
+    );
+}
+
+fn assert_theme_search(f: &Fixture, slug: &str, expected: i64) {
+    for view_mode in [ViewMode::Models, ViewMode::Files] {
+        for (text, facets) in [
+            (slug, Default::default()),
+            ("", [("theme".into(), vec![slug.into()])].into()),
+        ] {
+            let page =
+                f.db.search_catalog(&SearchQuery {
+                    view_mode,
+                    text: text.into(),
+                    facets,
+                    source_filter: SourceFilter::All,
+                    source_id: None,
+                    folder_id: None,
+                    limit: 10,
+                    offset: 0,
+                })
+                .unwrap();
+            assert_eq!((page.total_models, page.total_files), (expected, expected));
+            assert_eq!(
+                page.facet_counts["theme"]
+                    .iter()
+                    .find(|c| c.slug == slug)
+                    .map_or(0, |c| c.count),
+                expected
+            );
+        }
+    }
+}
+
 #[test]
 fn known_manual_technology_blocks_only_automatic_unknown_during_backfill() {
     let f = Fixture::new();
@@ -887,7 +1155,7 @@ fn legacy_v7_schema_and_rows_survive_reopen_rescan_and_source_removal() {
         assert_eq!(expected.len(), 3); // DDL plus a historical exclusion and addition.
     });
     check_removal_and_rescan(f, |c| {
-        assert_eq!(legacy_rows(c, 11)?, expected);
+        assert_eq!(legacy_rows(c, 12)?, expected);
         Ok(())
     });
 }

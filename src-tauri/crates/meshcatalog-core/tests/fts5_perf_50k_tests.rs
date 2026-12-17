@@ -54,6 +54,7 @@ fn global_and_recursive_fts_50k_respect_budget_and_literal_punctuation() {
                 ("Kin* OR Thr", 0),
                 (".st", all),
                 (".stl", all),
+                ("sculpture", all - k),
                 ("\".*-", 0),
             ] {
                 let start = Instant::now();
@@ -73,6 +74,50 @@ fn global_and_recursive_fts_50k_respect_budget_and_literal_punctuation() {
                 );
                 assert!(page.subfolders.is_empty());
             }
+        }
+    }
+    for view in [ViewMode::Models, ViewMode::Files] {
+        let mut deep = query(".st", view, Some(2));
+        deep.offset = 49_990;
+        let page = db.search_catalog(&deep).unwrap();
+        eprintln!("{view:?} deep prefix: {:.2} ms", page.query_time_ms);
+        assert_eq!(
+            (page.total_models, page.total_files, page.items.len()),
+            (50_000, 50_000, 10)
+        );
+    }
+    db.with_writer(|c| Ok(c.execute_batch(
+        "INSERT INTO model_tags(model_id,tag_id,origin,confidence)
+         SELECT m.id,t.id,'auto',1 FROM models m CROSS JOIN tags t
+         WHERE t.facet='category' AND t.slug=CASE m.id%4 WHEN 0 THEN 'miniature' ELSE 'scenery' END;",
+    )?)).unwrap();
+    for view in [ViewMode::Models, ViewMode::Files] {
+        let mut deep = query("sculpture", view, Some(2));
+        deep.facets
+            .insert("category".into(), vec!["miniature".into()]);
+        for (offset, length) in [(12_490, 10), (12_500, 0)] {
+            deep.offset = offset;
+            let page = db.search_catalog(&deep).unwrap();
+            eprintln!(
+                "{view:?} frequent scoped facet, offset {offset}: {:.2} ms",
+                page.query_time_ms
+            );
+            assert_eq!(
+                (page.total_models, page.total_files, page.items.len()),
+                (12_500, 12_500, length)
+            );
+            let counts = &page.facet_counts["category"];
+            assert_eq!(
+                counts.iter().find(|c| c.slug == "miniature").unwrap().count,
+                12_500
+            );
+            assert_eq!(
+                counts.iter().find(|c| c.slug == "scenery").unwrap().count,
+                37_499
+            );
+            // The IPC payload contains only the requested page, never all hits.
+            let payload = serde_json::to_value(&page).unwrap();
+            assert_eq!(payload["items"].as_array().unwrap().len(), length);
         }
     }
     let mut q = query("King-Thror", ViewMode::Files, None);

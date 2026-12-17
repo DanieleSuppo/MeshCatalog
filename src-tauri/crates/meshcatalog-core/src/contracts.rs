@@ -318,6 +318,17 @@ pub struct SearchResultPage {
     pub items: Vec<SearchItemDto>,
     pub facet_counts: BTreeMap<String, Vec<FacetCount>>,
     pub query_time_ms: f64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub can_request_affinity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub affinity: Option<AffinityPage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AffinityPage {
+    pub total: i64,
+    pub items: Vec<SearchItemDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -79,7 +79,7 @@ impl PauseGate {
 
 #[derive(Clone, Copy)]
 pub(super) struct FlowControl<'a> {
-    gate: Option<&'a PauseGate>,
+    pub(super) gate: Option<&'a PauseGate>,
     pub cancel: &'a CancellationToken,
 }
 impl<'a> FlowControl<'a> {
@@ -113,6 +113,7 @@ pub fn run_pending_taxonomy(
             cancel,
         },
         TAXONOMY_LABEL,
+        false,
         sink,
     )
 }
@@ -122,6 +123,7 @@ pub(super) fn run_taxonomy(
     source_id: i64,
     control: FlowControl<'_>,
     label: &str,
+    refresh_previews: bool,
     sink: &mut impl PipelineSink,
 ) -> Result<u64, IpcError> {
     if !control.wait() {
@@ -143,10 +145,10 @@ pub(super) fn run_taxonomy(
     let mut processed = 0;
     sink.progress(progress(processed));
     while control.wait() {
-        let Some(event) = apply_taxonomy_batch(db, source_id)? else {
+        let Some((event, units)) = apply_taxonomy_batch(db, source_id, refresh_previews)? else {
             break;
         };
-        processed += event.updated_model_ids.len() as u64;
+        processed += units;
         sink.batch_updated(event);
         sink.progress(progress(processed));
         std::thread::yield_now();

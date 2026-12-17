@@ -3,7 +3,8 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::taxonomy::{
-    alias_prefix, dictionary, leading_release, without_releases, words, CreatorMatch,
+    alias_prefix, dictionary, editorial_creator_path, leading_release, without_releases, words,
+    CreatorMatch,
 };
 
 static PREFIX: LazyLock<Regex> = LazyLock::new(|| {
@@ -43,9 +44,11 @@ pub(crate) fn is_bare_pose_title(title: &str) -> bool {
 pub(crate) fn contextual_display_title(
     raw_name: &str,
     folder_pack: bool,
-    path: &[(&str, Option<CreatorMatch>)],
+    source: &str,
+    folder: &str,
     is_technical_dir: impl Fn(&str) -> bool,
 ) -> String {
+    let path = editorial_creator_path(source, folder, raw_name, folder_pack);
     let ((_, creator), ancestors) = path.split_last().expect("model name in creator path");
     let clean = display_title(raw_name, folder_pack, creator.as_ref());
     if is_bare_pose_title(&clean) {

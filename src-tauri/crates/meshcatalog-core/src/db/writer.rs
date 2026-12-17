@@ -14,12 +14,12 @@ use crate::{
     scanner::{
         attr_guard::unix_seconds,
         grouping::{absorbable_candidate, is_image, parent_path, technical, Grouping},
-        title::contextual_display_title,
+        title::{contextual_display_title, stem},
         walker::{InventoryEntry, WalkCoverage},
     },
     taxonomy::{
-        classify_model, creator_path, dictionary, unknown_print_tech, ClassificationInput,
-        Evidence, TaxonomyFile, TAXONOMY_RULES_VERSION,
+        classify_model, creator_token, dictionary, role_path, unknown_print_tech,
+        ClassificationInput, Evidence, Role, TaxonomyFile, SEARCH_BOUNDARY, TAXONOMY_RULES_VERSION,
     },
 };
 
@@ -263,9 +263,10 @@ pub(crate) fn write_inventory_batch(
                     let storage = if cloud { "cloud_placeholder" } else { "local_resident" };
                     let (pass, state) = if cloud { (3, "not_applicable") } else { (1, "pending") };
                     let size = i64::try_from(metadata.size_bytes).map_err(|_| IpcError::InternalError)?;
-                    let existing: Option<(Option<i64>, Option<i64>, String)> = tx.prepare_cached(
-                        "SELECT model_id, folder_id, storage_state FROM files WHERE uri=?1",
-                    )?.query_row([&uri], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+                    let existing: Option<(Option<i64>, Option<i64>, bool)> = tx.prepare_cached(
+                        "SELECT model_id, folder_id, (storage_state,size_bytes,mtime_unix,ext,filename) IS NOT (?2,?3,?4,?5,?6)
+                         FROM files WHERE uri=?1",
+                    )?.query_row(params![uri, storage, size, metadata.mtime_unix, ext, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
                     let (model, folder) = match &existing {
                         Some((model, current_folder, _)) => (*model, current_folder.unwrap_or(folder)),
                         None if is_image(ext) => (None, folder),
@@ -293,14 +294,14 @@ pub(crate) fn write_inventory_batch(
                     )?.query_row(params![model, source_id, folder, uri, name, ext, storage, size, metadata.mtime_unix, pass, state], |r| r.get(0)).optional()?;
                     let id = changed.map_or_else(|| tx.prepare_cached("UPDATE files SET folder_id=?2 WHERE uri=?1 RETURNING id")?
                         .query_row(params![uri, folder], |r| r.get(0)), Ok)?;
-                    sync_file_fts(&tx, id, model, name, rel_path, ext)?;
+                    sync_file_fts(&tx, id)?;
                     if let Some(model) = model {
-                        if let Some((_, _, previous_storage)) = existing {
-                            if previous_storage != storage || (ext == "3mf" && !cloud && changed.is_some()) {
-                                tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?.execute([model])?;
+                        if let Some((_, _, metadata_changed)) = existing {
+                            if metadata_changed || (ext == "3mf" && !cloud && changed.is_some()) {
+                                invalidate_model(&tx, model)?;
                             }
                         } else {
-                            tx.prepare_cached("UPDATE models SET primary_file_id=?2 WHERE id=?1")?.execute(params![model, id])?;
+                            tx.prepare_cached("UPDATE models SET primary_file_id=?2, taxonomy_version=0 WHERE id=?1")?.execute(params![model, id])?;
                         }
                         models.insert(model);
                     }
@@ -349,6 +350,7 @@ fn write_groups_in(
 ) -> Result<Vec<i64>, IpcError> {
     let (root, source_name) = source(tx, source_id)?;
     let mut model_ids = BTreeSet::new();
+    let mut previous_models = BTreeSet::new();
     for model in &grouping.models {
         let folder = folder_id(tx, source_id, model.folder)?;
         let uri = local_uri(&root, model.path);
@@ -371,10 +373,8 @@ fn write_groups_in(
             } else {
                 relative_to(model.folder, member.path)
             };
-            let file_id: i64 = tx.prepare_cached(
-                    "UPDATE files SET model_id=?2, folder_id=?3, rel_path=?4 WHERE uri=?1 RETURNING id",
-                )?.query_row(params![member_uri, id, folder, rel], |r| r.get(0))?;
-            sync_file_fts(tx, file_id, Some(id), member.name, member.path, member.ext)?;
+            let file_id =
+                assign_file(tx, &member_uri, Some(id), folder, rel, &mut previous_models)?;
             if member.path == primary.path {
                 tx.prepare_cached("UPDATE models SET primary_file_id=?2 WHERE id=?1")?
                     .execute(params![id, file_id])?;
@@ -390,12 +390,16 @@ fn write_groups_in(
         }
         let folder = folder_id(tx, source_id, parent)?;
         let uri = local_uri(&root, member.path);
-        let file_id: i64 = tx.prepare_cached(
-                "UPDATE files SET model_id=NULL, folder_id=?2, rel_path=?3 WHERE uri=?1 RETURNING id",
-            )?.query_row(params![uri, folder, relative_to(parent, member.path)], |r| r.get(0))?;
-        sync_file_fts(tx, file_id, None, member.name, member.path, member.ext)?;
+        assign_file(
+            tx,
+            &uri,
+            None,
+            folder,
+            relative_to(parent, member.path),
+            &mut previous_models,
+        )?;
     }
-    for &id in &model_ids {
+    for &id in model_ids.union(&previous_models) {
         sync_model(tx, &root, id)?;
     }
     // Models emptied by regrouping need not survive until move reconciliation unless historical.
@@ -422,6 +426,35 @@ fn write_groups_in(
         }
     }
     Ok(model_ids.into_iter().collect())
+}
+
+fn assign_file(
+    tx: &Transaction<'_>,
+    uri: &str,
+    model: Option<i64>,
+    folder: i64,
+    rel: &str,
+    previous_models: &mut BTreeSet<i64>,
+) -> rusqlite::Result<i64> {
+    let (id, previous, changed): (i64, Option<i64>, bool) = tx.prepare_cached(
+        "SELECT id, model_id, (model_id, folder_id, rel_path) IS NOT (?2,?3,?4) FROM files WHERE uri=?1",
+    )?.query_row(params![uri, model, folder, rel], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    if changed {
+        tx.prepare_cached("UPDATE files SET model_id=?2, folder_id=?3, rel_path=?4 WHERE id=?1")?
+            .execute(params![id, model, folder, rel])?;
+        for affected in [previous, model].into_iter().flatten() {
+            invalidate_model(tx, affected)?;
+        }
+        previous_models.extend(previous);
+    }
+    sync_file_fts(tx, id)?;
+    Ok(id)
+}
+
+fn invalidate_model(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<()> {
+    tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?
+        .execute([model])?;
+    Ok(())
 }
 
 pub(crate) struct FileAnalysis<'a> {
@@ -476,12 +509,11 @@ pub(crate) fn write_analysis(
             let (parent, model, folder): (i64, i64, i64) = tx.prepare_cached(
                 "SELECT id, model_id, folder_id FROM files WHERE uri=?1",
             )?.query_row([&parent_uri], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            let mut previous = tx.prepare_cached("SELECT f.id,f.rel_path,coalesce(t.origin='3mf_plate',0)
-                FROM files f LEFT JOIN thumbnails t ON t.id=f.thumb_id WHERE f.parent_archive_id=?1")?;
-            let mut previous = previous.query_map([parent], |r| Ok((r.get::<_, String>(1)?, (r.get::<_, i64>(0)?, r.get::<_, bool>(2)?))))?
+            let mut previous = tx.prepare_cached("SELECT rel_path,id FROM files WHERE parent_archive_id=?1")?;
+            let mut previous = previous.query_map([parent], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?
                 .collect::<Result<BTreeMap<_, _>, _>>()?;
-            // Reanalysis clears previews; previously cataloged plate signals must be reevaluated.
-            let mut structural_change = previous.values().any(|&(_, plate)| plate);
+            // Reanalysis can change member metadata even when tokens stay equal.
+            invalidate_model(&tx, model)?;
             for entry in entries {
                 // Escape percent and the URI delimiter in the parent to prevent ambiguous zip IDs.
                 let archive_uri = parent_uri.replace('%', "%25").replace('#', "%23");
@@ -500,17 +532,10 @@ pub(crate) fn write_analysis(
                      RETURNING id",
                 )?.query_row(params![model, source_id, folder, parent, uri, entry.path, name, entry.ext,
                                      entry.size, entry.compressed_size, entry.offset, entry.method], |r| r.get(0))?;
-                if previous.get(&entry.path).is_some_and(|&(old_id, _)| old_id == id) {
-                    previous.remove(&entry.path);
-                } else {
-                    structural_change = true;
-                }
-                sync_file_fts(&tx, id, Some(model), name, &format!("{path}/{}", entry.path), &entry.ext)?;
+                previous.remove(&entry.path);
+                sync_file_fts(&tx, id)?;
             }
-            if structural_change || !previous.is_empty() {
-                tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?.execute([model])?;
-            }
-            for (id, _) in previous.into_values() {
+            for id in previous.into_values() {
                 tx.prepare_cached("DELETE FROM files_fts WHERE rowid=?1")?.execute([id])?;
                 tx.prepare_cached("DELETE FROM files WHERE id=?1")?.execute([id])?;
             }
@@ -744,7 +769,6 @@ fn finish_scan_in(
             if remote {
                 preserved_files.extend(dropbox::relocate_remote_members(
                     tx,
-                    &root,
                     *original,
                     *destination,
                 )?);
@@ -829,8 +853,11 @@ fn read_scan_files(
 
 fn delete_disk_files(tx: &Transaction<'_>, ids: &[i64]) -> rusqlite::Result<()> {
     let mut fts = tx.prepare_cached("DELETE FROM files_fts WHERE rowid=?1 OR rowid IN (SELECT id FROM files WHERE parent_archive_id=?1)")?;
+    let mut invalidate = tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE taxonomy_version<>0 AND id IN
+        (SELECT model_id FROM files WHERE id=?1 UNION SELECT model_id FROM files WHERE parent_archive_id=?1)")?;
     let mut files = tx.prepare_cached("DELETE FROM files WHERE id=?1")?;
     for id in ids {
+        invalidate.execute([id])?;
         fts.execute([id])?;
         files.execute([id])?;
     }
@@ -846,23 +873,13 @@ fn delete_model(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
 }
 
 fn reconcile_move(tx: &Transaction<'_>, original: i64, destination: i64) -> rusqlite::Result<()> {
-    let mut indexed = tx.prepare_cached(
-        "SELECT f.id,i.filename,i.rel_path,i.ext FROM files f JOIN files_fts i ON i.rowid=f.id WHERE f.model_id=?1",
-    )?;
-    let indexed = indexed
-        .query_map([destination], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?
+    let mut moved =
+        tx.prepare_cached("UPDATE files SET model_id=?1 WHERE model_id=?2 RETURNING id")?;
+    let moved = moved
+        .query_map(params![original, destination], |r| r.get::<_, i64>(0))?
         .collect::<Result<Vec<_>, _>>()?;
-    tx.prepare_cached("UPDATE files SET model_id=?1 WHERE model_id=?2")?
-        .execute(params![original, destination])?;
-    for (id, name, path, ext) in indexed {
-        sync_file_fts(tx, id, Some(original), &name, &path, &ext)?;
+    for id in moved {
+        sync_file_fts(tx, id)?;
     }
     // Free the unique canonical URI before assigning it to the preserved model row.
     let mut update = tx.prepare_cached(
@@ -999,8 +1016,7 @@ fn upsert_model(
     cloud: bool,
 ) -> rusqlite::Result<i64> {
     let pack = kind == "folder_pack";
-    let path = creator_path(source_name, folder_rel_path, name, pack);
-    let title = contextual_display_title(name, pack, &path, technical);
+    let title = contextual_display_title(name, pack, source_name, folder_rel_path, technical);
     tx.prepare_cached(
         "INSERT INTO models (source_id, folder_id, container_kind, canonical_uri, raw_name, display_title,
            primary_ext, has_cloud_placeholder, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)
@@ -1014,21 +1030,85 @@ fn upsert_model(
     )?.query_row(params![source, folder, kind, uri, name, title, ext, cloud, unix_seconds(SystemTime::now())], |r| r.get(0))
 }
 
-fn sync_file_fts(
-    tx: &Transaction<'_>,
-    id: i64,
-    model: Option<i64>,
-    name: &str,
-    path: &str,
-    ext: &str,
-) -> rusqlite::Result<()> {
+struct SearchFile {
+    filename: String,
+    ext: String,
+    uri: String,
+    rel_path: String,
+    archive_uri: Option<String>,
+}
+
+impl SearchFile {
+    fn read(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            filename: row.get(0)?,
+            ext: row.get(1)?,
+            uri: row.get(2)?,
+            rel_path: row.get(3)?,
+            archive_uri: row.get(4)?,
+        })
+    }
+
+    fn project(&self, root: &str, source: &str, orphan: bool) -> (String, String) {
+        let local = |uri| source_relative(root, uri).unwrap_or_default();
+        let path = if let Some(archive) = &self.archive_uri {
+            format!("{}/{}", local(archive), self.rel_path)
+        } else {
+            local(&self.uri).to_owned()
+        };
+        let name = stem(&self.filename);
+        let name = if name == self.filename && !self.ext.is_empty() {
+            name.rsplit_once('.')
+                .filter(|(_, suffix)| suffix.eq_ignore_ascii_case(&self.ext))
+                .map_or(name, |(stem, _)| stem)
+        } else {
+            name
+        };
+        let sections = role_path(source, parent_path(&path), name, false, true);
+        let (leaf, ancestors) = sections.split_last().expect("file name in role path");
+        let filename = leaf.projection(|role| !matches!(role, Role::Creator | Role::Release));
+        let context = join_search_spans(
+            ancestors
+                .iter()
+                .skip(usize::from(!orphan))
+                .map(|s| s.projection(|role| role != Role::Creator))
+                .chain(std::iter::once(
+                    leaf.projection(|role| role == Role::Release),
+                ))
+                .chain(sections.iter().filter_map(|s| {
+                    s.creator
+                        .as_ref()
+                        .filter(|_| orphan)
+                        .map(|m| creator_token(&m.rule.slug))
+                })),
+        );
+        (filename, context)
+    }
+}
+
+fn join_search_spans(spans: impl IntoIterator<Item = String>) -> String {
+    spans
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(&format!(" {SEARCH_BOUNDARY} "))
+}
+
+fn sync_file_fts(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
+    let (file, model, root, source): (_, Option<i64>, String, String) = tx.prepare_cached(
+        "SELECT f.filename,f.ext,f.uri,f.rel_path,p.uri,f.model_id,s.root_uri,s.name
+         FROM files f JOIN sources s ON s.id=f.source_id LEFT JOIN files p ON p.id=f.parent_archive_id WHERE f.id=?1",
+    )?.query_row([id], |r| Ok((SearchFile::read(r)?, r.get(5)?, r.get(6)?, r.get(7)?)))?;
+    let (name, context) = file.project(&root, &source, model.is_none());
     tx.prepare_cached(
         "INSERT OR REPLACE INTO files_fts (rowid, file_id, model_id, filename, rel_path, ext)
          SELECT ?1,?1,?2,?3,?4,?5 WHERE NOT EXISTS (
            SELECT 1 FROM files_fts WHERE rowid=?1 AND file_id IS ?1 AND model_id IS ?2
              AND filename IS ?3 AND rel_path IS ?4 AND ext IS ?5)",
     )?
-    .execute(params![id, model, name, path, ext])?;
+    .execute(params![id, model, name, context, file.ext])?;
+    tx.prepare_cached("UPDATE files SET search_version=?2 WHERE id=?1 AND search_version<>?2")?
+        .execute(params![id, TAXONOMY_RULES_VERSION])?;
     Ok(())
 }
 
@@ -1043,37 +1123,61 @@ fn sync_model(tx: &Transaction<'_>, root: &str, model: i64) -> rusqlite::Result<
                  ELSE hero_thumb_id END
          FROM totals WHERE id=?1 AND (file_count,total_bytes,has_cloud_placeholder) IS NOT (n,bytes,cloud)",
     )?.execute([model])?;
-    sync_model_fts(tx, root, model, true)
+    sync_model_fts(tx, root, model)
 }
 
-fn sync_model_fts(
-    tx: &Transaction<'_>,
-    root: &str,
-    model: i64,
-    detect_membership_change: bool,
-) -> rusqlite::Result<()> {
-    let file_tokens: Option<String> = tx.prepare_cached(
-        "SELECT group_concat(rel_path || ' ' || ext, ' ' ORDER BY rel_path, id) FROM files WHERE model_id=?1",
-    )?.query_row([model], |r| r.get(0))?;
-    // Grouping, ZIP analysis and pruning all converge here. Dirty only changed member metadata.
-    if detect_membership_change {
-        tx.prepare_cached(
-            "UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0
-            AND NOT EXISTS (SELECT 1 FROM models_fts WHERE rowid=?1 AND file_tokens IS ?2)",
+fn sync_model_fts(tx: &Transaction<'_>, root: &str, model: i64) -> rusqlite::Result<()> {
+    let (raw, uri, source, pack): (String, String, String, bool) = tx
+        .prepare_cached(
+            "SELECT m.raw_name,m.canonical_uri,s.name,m.container_kind='folder_pack'
+         FROM models m JOIN sources s ON s.id=m.source_id WHERE m.id=?1",
         )?
-        .execute(params![model, file_tokens])?;
-    }
+        .query_row([model], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })?;
+    let path = source_relative(root, &uri).unwrap_or_default();
+    let sections = role_path(&source, parent_path(path), &raw, pack, false);
+    let (leaf, ancestors) = sections.split_last().expect("model name in role path");
+    // Do not feed a contextual or technical display-title fallback back as evidence.
+    let title = join_search_spans(
+        ancestors
+            .iter()
+            .map(|s| s.projection(|role| role == Role::Subject))
+            .chain([leaf.projection(|role| {
+                !matches!(role, Role::Creator | Role::Release | Role::Collection)
+            })]),
+    );
+    let context = join_search_spans(
+        ancestors
+            .iter()
+            .map(|s| s.projection(|role| !matches!(role, Role::Creator | Role::Subject)))
+            .chain([leaf.projection(|role| matches!(role, Role::Collection | Role::Release))]),
+    );
+    let mut members = tx.prepare_cached(
+        "SELECT f.filename,f.ext,f.uri,f.rel_path,p.uri FROM files f
+         LEFT JOIN files p ON p.id=f.parent_archive_id WHERE f.model_id=?1 ORDER BY f.rel_path,f.id",
+    )?;
+    let file_tokens = join_search_spans(
+        members
+            .query_map([model], SearchFile::read)?
+            .map(|file| {
+                let file = file?;
+                if file.ext == "zip" && file.archive_uri.is_none() {
+                    // The container's name is already model evidence, not a component.
+                    return Ok(file.ext);
+                }
+                let (name, _) = file.project(root, &source, false);
+                Ok(format!("{name} {}", file.ext))
+            })
+            .collect::<Result<Vec<_>, rusqlite::Error>>()?,
+    );
     let tag_tokens = active_tag_tokens(tx, model)?;
     tx.prepare_cached(
-        "WITH desired(id, title, path_tokens) AS (
-           SELECT id, display_title || ' ' || raw_name, substr(canonical_uri,length(?2)+1)
-           FROM models WHERE id=?1
-         )
-         INSERT OR REPLACE INTO models_fts (rowid, model_id, title, path_tokens, file_tokens, tags_it_en)
-         SELECT id,id,title,path_tokens,?3,?4 FROM desired d WHERE NOT EXISTS (
-           SELECT 1 FROM models_fts i WHERE i.rowid=d.id AND i.model_id IS d.id AND i.title IS d.title
-             AND i.path_tokens IS d.path_tokens AND i.file_tokens IS ?3 AND i.tags_it_en IS ?4)",
-    )?.execute(params![model, root.trim_end_matches('/'), file_tokens, tag_tokens])?;
+        "INSERT OR REPLACE INTO models_fts (rowid, model_id, title, path_tokens, file_tokens, tags_it_en)
+         SELECT ?1,?1,?2,?3,?4,?5 WHERE NOT EXISTS (
+           SELECT 1 FROM models_fts WHERE rowid=?1 AND model_id IS ?1 AND title IS ?2
+             AND path_tokens IS ?3 AND file_tokens IS ?4 AND tags_it_en IS ?5)",
+    )?.execute(params![model, title, context, file_tokens, tag_tokens])?;
     Ok(())
 }
 
@@ -1093,7 +1197,7 @@ fn active_tag_tokens(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<Optio
             .query_expansions
             .iter()
             .filter(|rule| rule.facet.as_str() == facet && rule.slug == slug)
-            .flat_map(|rule| rule.phrases.iter().chain(&rule.synonyms).cloned());
+            .flat_map(|rule| rule.phrases.iter().cloned());
         for token in ordered.into_iter().chain(expansions) {
             if seen.insert(token.clone()) {
                 tokens.push(token);
@@ -1135,8 +1239,8 @@ impl Database {
                 sync_unknown_fallback(&tx, model)?;
             }
             export_fingerprint_overrides(&tx, model, Some(tag))?;
-            sync_model_fts(&tx, &root, model, false)?;
-            refresh_folders(&tx, source)?;
+            sync_model_fts(&tx, &root, model)?;
+            refresh_folder_aggregates(&tx, source, false)?;
             tx.commit()?;
             Ok(())
         })
@@ -1278,11 +1382,15 @@ fn restore_fingerprint_overrides(tx: &Transaction<'_>, model: i64) -> rusqlite::
 }
 
 const TAXONOMY_BATCH_SIZE: i64 = 250;
+const PENDING_MODELS: &str = "FROM models WHERE taxonomy_version<?1";
+const PENDING_ORPHANS: &str = "FROM files WHERE model_id IS NULL AND search_version<?1";
 
 impl Database {
     pub fn sources_with_pending_taxonomy(&self) -> Result<Vec<i64>, IpcError> {
         self.with_reader(|conn| {
-            let mut stmt = conn.prepare_cached("SELECT DISTINCT source_id FROM models WHERE taxonomy_version<?1 ORDER BY source_id")?;
+            let mut stmt = conn.prepare_cached(&format!(
+                "SELECT source_id {PENDING_MODELS} UNION SELECT source_id {PENDING_ORPHANS} ORDER BY source_id"
+            ))?;
             let ids = stmt.query_map([TAXONOMY_RULES_VERSION], |row| row.get(0))?;
             Ok(ids.collect::<Result<_, _>>()?)
         })
@@ -1292,47 +1400,79 @@ impl Database {
 pub(crate) fn count_pending_taxonomy(db: &Database, source: i64) -> Result<u64, IpcError> {
     db.with_reader(|conn| {
         let count: i64 = conn
-            .prepare_cached(
-                "SELECT count(*) FROM models WHERE source_id=?1 AND taxonomy_version<?2",
-            )?
-            .query_row(params![source, TAXONOMY_RULES_VERSION], |row| row.get(0))?;
+            .prepare_cached(&format!(
+                "SELECT (SELECT count(*) {PENDING_MODELS} AND source_id=?2)
+                  + (SELECT count(*) {PENDING_ORPHANS} AND source_id=?2)"
+            ))?
+            .query_row(params![TAXONOMY_RULES_VERSION, source], |row| row.get(0))?;
         Ok(count as u64)
     })
 }
 
-fn pending_taxonomy_models(tx: &Transaction<'_>, source: i64) -> rusqlite::Result<Vec<i64>> {
-    let mut stmt = tx.prepare_cached(
-        "SELECT id FROM models WHERE source_id=?1 AND taxonomy_version<?2 ORDER BY id LIMIT ?3",
-    )?;
-    let rows = stmt.query_map(
-        params![source, TAXONOMY_RULES_VERSION, TAXONOMY_BATCH_SIZE],
-        |row| row.get(0),
-    )?;
+fn pending_taxonomy_ids(
+    tx: &Transaction<'_>,
+    pending: &str,
+    source: i64,
+    limit: i64,
+) -> rusqlite::Result<Vec<i64>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT id {pending} AND source_id=?2 ORDER BY id LIMIT ?3"
+    ))?;
+    let rows = stmt.query_map(params![TAXONOMY_RULES_VERSION, source, limit], |row| {
+        row.get(0)
+    })?;
     rows.collect()
 }
 
 pub(crate) fn apply_taxonomy_batch(
     db: &Database,
     source_id: i64,
-) -> Result<Option<IndexerBatchUpdatedEvent>, IpcError> {
+    refresh_previews: bool,
+) -> Result<Option<(IndexerBatchUpdatedEvent, u64)>, IpcError> {
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
         // Read pending IDs and inputs in the write transaction so a rescan cannot invalidate the snapshot.
-        let ids = pending_taxonomy_models(&tx, source_id)?;
-        if ids.is_empty() {
+        let ids = pending_taxonomy_ids(&tx, PENDING_MODELS, source_id, TAXONOMY_BATCH_SIZE)?;
+        let orphans = pending_taxonomy_ids(
+            &tx,
+            PENDING_ORPHANS,
+            source_id,
+            TAXONOMY_BATCH_SIZE - ids.len() as i64,
+        )?;
+        let units = (ids.len() + orphans.len()) as u64;
+        if units == 0 {
             return Ok(None);
         }
-        let (root, source_name) = source(&tx, source_id)?;
-        for &id in &ids {
-            apply_taxonomy(&tx, id, &root, &source_name)?;
+        let folders = if ids.is_empty() {
+            Vec::new()
+        } else {
+            let (root, source_name) = source(&tx, source_id)?;
+            let mut members =
+                tx.prepare_cached("SELECT id FROM files WHERE model_id=?1 ORDER BY id")?;
+            for &id in &ids {
+                let file_ids = members.query_map([id], |r| r.get(0))?;
+                for file_id in file_ids {
+                    sync_file_fts(&tx, file_id?)?;
+                }
+                apply_taxonomy(&tx, id, &root, &source_name)?;
+            }
+            refresh_folder_aggregates(&tx, source_id, refresh_previews)?
+        };
+        for id in orphans {
+            sync_file_fts(&tx, id)?;
         }
-        let folders = refresh_folders(&tx, source_id)?;
         tx.commit()?;
-        Ok(Some(IndexerBatchUpdatedEvent {
-            source_id,
-            updated_model_ids: ids,
-            updated_folder_ids: folders,
-        }))
+        Ok(Some((
+            IndexerBatchUpdatedEvent {
+                source_id,
+                updated_model_ids: ids,
+                updated_folder_ids: folders,
+            },
+            units,
+        )))
     })
 }
 
@@ -1429,7 +1569,7 @@ fn apply_taxonomy(
         "UPDATE models SET display_title=?2 WHERE id=?1 AND display_title IS NOT ?2",
     )?
     .execute(params![id, classification.display_title])?;
-    sync_model_fts(tx, root, id, false)?;
+    sync_model_fts(tx, root, id)?;
     tx.prepare_cached("UPDATE models SET taxonomy_version=?2 WHERE id=?1")?
         .execute(params![id, TAXONOMY_RULES_VERSION])?;
     Ok(())
@@ -1667,6 +1807,14 @@ pub(crate) fn refresh_source_folders(db: &Database, source: i64) -> Result<Vec<i
 }
 
 fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcError> {
+    refresh_folder_aggregates(tx, source, true)
+}
+
+fn refresh_folder_aggregates(
+    tx: &Transaction<'_>,
+    source: i64,
+    refresh_previews: bool,
+) -> Result<Vec<i64>, IpcError> {
     // Canonical relative paths sort strictly after their ancestors.
     let folders = tx.prepare("SELECT id, parent_id, is_visible, lower(name) FROM folders WHERE source_id=?1 ORDER BY rel_path COLLATE BINARY DESC")?
         .query_map([source], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
@@ -1705,13 +1853,22 @@ fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcErr
         let index = usize::from(row.get::<_, bool>(1)?);
         direct.entry(row.get(0)?).or_default().tech[index] = row.get(2)?;
     }
-    load_folder_previews(tx, source, &mut direct)?;
+    // A semantic update may change display titles, but must not reselect folder covers.
+    let (preview_set, preview_columns, preview_values) = if refresh_previews {
+        load_folder_previews(tx, source, &mut direct)?;
+        (
+            ",hero_thumb_id=?9,preview_json=?10,scrub_json=?11",
+            ",hero_thumb_id,preview_json,scrub_json",
+            ",?9,?10,?11",
+        )
+    } else {
+        ("", "", "")
+    };
     let mut recursive = BTreeMap::<i64, Aggregate>::new();
-    let mut update = tx.prepare("UPDATE folders SET model_count=?2,file_count=?3,recursive_model_count=?4,
-        recursive_file_count=?5,nested_folder_count=?6,sample_titles_json=?7,summary_json=?8,
-        hero_thumb_id=?9,preview_json=?10,scrub_json=?11 WHERE id=?1
-        AND (model_count,file_count,recursive_model_count,recursive_file_count,nested_folder_count,sample_titles_json,summary_json,
-            hero_thumb_id,preview_json,scrub_json) IS NOT (?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")?;
+    let mut update = tx.prepare(&format!("UPDATE folders SET model_count=?2,file_count=?3,recursive_model_count=?4,
+        recursive_file_count=?5,nested_folder_count=?6,sample_titles_json=?7,summary_json=?8{preview_set} WHERE id=?1
+        AND (model_count,file_count,recursive_model_count,recursive_file_count,nested_folder_count,sample_titles_json,summary_json{preview_columns})
+            IS NOT (?2,?3,?4,?5,?6,?7,?8{preview_values})"))?;
     let mut ids = Vec::with_capacity(folders.len());
     for (id, parent, visible, name) in folders {
         let mut here = direct.remove(&id).unwrap_or_default();
@@ -1736,34 +1893,42 @@ fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcErr
         summary["placeholders"] = json!(tree.storage.placeholders);
         summary["resin"] = json!(tree.tech[0]);
         summary["fdm"] = json!(tree.tech[1]);
-        here.previews
-            .fill_from_children(&mut std::mem::take(&mut tree.children));
-        let (hero, mosaic) = here.previews.hero_and_mosaic();
-        let scrub: Vec<_> = here
-            .previews
-            .samples
-            .iter()
-            .map(|sample| &sample.item)
-            .collect();
-        update.execute(params![
-            id,
-            model_count,
-            file_count,
-            tree.models,
-            tree.files,
-            tree.folder_count,
-            json!(tree.titles).to_string(),
-            summary.to_string(),
-            hero,
-            json!(mosaic).to_string(),
-            json!(scrub).to_string(),
-        ])?;
+        let titles = json!(tree.titles).to_string();
+        let summary = summary.to_string();
+        let base = [
+            &id as &dyn rusqlite::ToSql,
+            &model_count,
+            &file_count,
+            &tree.models,
+            &tree.files,
+            &tree.folder_count,
+            &titles,
+            &summary,
+        ];
+        if refresh_previews {
+            here.previews
+                .fill_from_children(&mut std::mem::take(&mut tree.children));
+            let (hero, mosaic) = here.previews.hero_and_mosaic();
+            let scrub: Vec<_> = here
+                .previews
+                .samples
+                .iter()
+                .map(|sample| &sample.item)
+                .collect();
+            update.execute(rusqlite::params_from_iter(base.into_iter().chain([
+                &hero as &dyn rusqlite::ToSql,
+                &json!(mosaic).to_string(),
+                &json!(scrub).to_string(),
+            ])))?;
+        } else {
+            update.execute(base.as_slice())?;
+        }
         ids.push(id);
         if let Some(parent) = parent {
             tree.folder_count += i64::from(visible);
             let parent = recursive.entry(parent).or_default();
             parent.merge(tree);
-            if visible {
+            if visible && refresh_previews {
                 parent.children.push((name, id, here.previews));
             }
         }

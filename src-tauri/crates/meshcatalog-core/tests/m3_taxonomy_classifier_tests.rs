@@ -162,14 +162,169 @@ fn pass_two_classifies_all_six_facets_and_indexes_bilingual_evidence() {
         expected(&[("print_tech", "fdm"), ("category", "scenery")])
     );
     f.db.with_reader(|c| {
-        let (indexed_title, file_tokens, tag_tokens): (String,String,String) = c.query_row("SELECT i.title, i.file_tokens, i.tags_it_en FROM models_fts i JOIN models m ON m.id=i.rowid WHERE m.raw_name=?1", [raw], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        assert_eq!(indexed_title, format!("King Thror (Dwarves) {raw}"));
-        assert!(file_tokens.contains("Torso.stl"));
-        for token in ["Miniatura", "Miniature", "miniature", "figurine", "pupazzetti", "già supportato"] {
-            assert!(tag_tokens.contains(token), "missing {token} in {tag_tokens}");
+        for (query, count) in [
+            (r#"title:"King Thror" AND title:Dwarves AND file_tokens:torso AND file_tokens:stl"#, 1),
+            ("title:AG", 0),
+            ("title:2025", 0),
+            ("path_tokens:2025", 1),
+            (r#"tags_it_en:miniatura AND tags_it_en:miniature AND tags_it_en:figurine AND tags_it_en:pupazzetti AND tags_it_en:"gia supportato""#, 1),
+            ("tags_it_en:dragon OR tags_it_en:goblin OR tags_it_en:wizard", 0),
+        ] {
+            assert_eq!(model_document_hits(c, raw, query)?, count, "{query}");
         }
         Ok(())
     }).unwrap();
+}
+
+fn model_document_hits(c: &rusqlite::Connection, raw: &str, query: &str) -> rusqlite::Result<i64> {
+    c.query_row("SELECT count(*) FROM models_fts i JOIN models m ON m.id=i.rowid WHERE m.raw_name=?1 AND models_fts MATCH ?2", [raw, query], |r| r.get(0))
+}
+
+#[test]
+fn projected_search_terms_distinguish_subject_studio_and_member_boundaries() {
+    let f = Fixture::new();
+    let studio = "Dragon’s Rest";
+    let raw = "Dragon’s Rest_Bluedragon32mm_AB007.zip";
+    archive(
+        &f,
+        &format!("Resina/{studio}/Dragon Valley/{raw}"),
+        &["Dragon's Rest/FDMShield.stl", "Dragon's Rest/Sword.stl"],
+    );
+    archive(
+        &f,
+        "Resina/Dragon's Rest/Citta\u{300}/Wall/32mm/Hollow/Wall.zip",
+        &["Dragon’s Rest/Wall.stl"],
+    );
+    f.file("Dragon’s Rest/Wall.png", b"standalone image");
+    f.file("OPR-12.stl", b"code");
+    f.file("Xbluedragon.stl", b"unknown compound");
+    scan(&f);
+    assert_eq!(title(&f, raw), "Dragon’s Rest Bluedragon32mm AB007");
+    assert!(tags(&f, "Wall.zip").contains(&("creator".into(), "dragons_rest".into())));
+    assert!(!tags(&f, "Wall.zip")
+        .iter()
+        .any(|(facet, slug)| facet == "support_state" || slug == "creature_vehicle"));
+    f.db.with_reader(|c| {
+        for (query, count) in [
+            (r#"title:"blue dragon" AND title:bluedragon AND title:32mm AND title:AB007"#, 1),
+            ("title:rest OR file_tokens:dragon OR file_tokens:rest OR title:valley", 0),
+            ("path_tokens:valley AND file_tokens:fdm AND file_tokens:shield", 1),
+            (r#"file_tokens:"stl sword""#, 0),
+        ] {
+            assert_eq!(model_document_hits(c, raw, query)?, count, "{query}");
+        }
+        assert_eq!(model_document_hits(c, "OPR-12.stl", r#"title:"opr 12""#)?, 1);
+        assert_eq!(model_document_hits(c, "Xbluedragon.stl", "title:dragon")?, 0);
+        assert_eq!(model_document_hits(c, "Wall.zip", "title:wall AND path_tokens:citta AND path_tokens:32mm AND path_tokens:hollow")?, 1);
+        assert_eq!(model_document_hits(c, "Wall.zip", "title:dragon OR file_tokens:dragon OR path_tokens:dragon")?, 0);
+        assert_eq!(c.query_row("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'filename:wall AND ext:png AND rel_path:ʬmeshcatalogauthordragonsrest NOT rel_path:dragon' AND model_id IS NULL", [], |r| r.get::<_, i64>(0))?, 1);
+        assert_eq!(c.query_row("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'rel_path:ʬmeshcatalogauthordragonsrest' AND model_id IS NOT NULL", [], |r| r.get::<_, i64>(0))?, 0);
+        assert_eq!(c.query_row("SELECT count(*) FROM files_fts i JOIN files f ON f.id=i.rowid WHERE f.search_version=4 AND i.file_id=f.id AND i.model_id IS f.model_id", [], |r| r.get::<_, i64>(0))?, 8);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn path_roles_explain_creator_and_do_not_promote_subjects_from_collection_or_parts() {
+    let f = Fixture::new();
+    let wall = "Wall.zip";
+    archive(
+        &f,
+        "Resina/Dragon’s Rest/Città/Wall/32mm/Hollow/Wall.zip",
+        &["Dragon's Rest/Wall.stl"],
+    );
+    archive(
+        &f,
+        "Dragon Valley/Parcel.zip",
+        &["DragonWing.stl", "Peg.stl"],
+    );
+    archive(&f, "Q12/Resina/FDM_Terrain/Structure.zip", &["Panel.stl"]);
+    archive(&f, "UnlistedStudio/Hollow.zip", &["Hollow/Panel.stl"]);
+    archive(
+        &f,
+        "Hollow1/Container.zip",
+        &["Hollow/Presupported/Panel.stl"],
+    );
+    archive(
+        &f,
+        "Hollow2/Vessel.zip",
+        &["Presupported/Panel.stl", "Unsupported/Peg.stl"],
+    );
+    archive(&f, "Pack.zip", &["Dragon's Rest/Wall.stl"]);
+    f.file("One Page Rules/Guard.stl", b"mesh");
+    f.file("OPR_2025-03/Scout.stl", b"mesh");
+    f.file("UnlistedStudio/OPR-12.stl", b"mesh");
+    scan(&f);
+    assert_eq!(
+        tags(&f, wall),
+        expected(&[
+            ("print_tech", "resin"),
+            ("creator", "dragons_rest"),
+            ("category", "scenery"),
+            ("scale", "32mm")
+        ])
+    );
+    assert_eq!(
+        tags(&f, "Parcel.zip"),
+        expected(&[("print_tech", "unknown")])
+    );
+    assert!(tags(&f, "Structure.zip").contains(&("print_tech".into(), "fdm".into())));
+    assert_eq!(
+        tags(&f, "Hollow.zip"),
+        expected(&[("print_tech", "unknown")])
+    );
+    assert_eq!(
+        tags(&f, "OPR-12.stl"),
+        expected(&[("print_tech", "unknown")])
+    );
+    for (name, facet, slug) in [
+        ("Guard.stl", "creator", "onepagerules"),
+        ("Scout.stl", "creator", "onepagerules"),
+        ("Pack.zip", "creator", "dragons_rest"),
+        ("Container.zip", "support_state", "presupported"),
+        ("Vessel.zip", "support_state", "mixed"),
+    ] {
+        assert!(
+            tags(&f, name).contains(&(facet.into(), slug.into())),
+            "{name}"
+        );
+    }
+    let wall_id =
+        f.db.with_reader(|conn| {
+            Ok(
+                conn.query_row("SELECT id FROM models WHERE raw_name=?1", [wall], |r| {
+                    r.get(0)
+                })?,
+            )
+        })
+        .unwrap();
+    let detail = f.db.get_model_detail(wall_id).unwrap();
+    let creator = detail
+        .tags
+        .iter()
+        .find(|t| t.slug == "dragons_rest")
+        .unwrap();
+    assert!(creator.motivation_it.contains("autore"));
+    assert!(creator.motivation_it.contains("Dragon’s Rest"));
+    assert!(!creator.motivation_it.contains("Wall"));
+    assert!(creator
+        .motivation_it
+        .contains(&format!("v{TAXONOMY_RULES_VERSION}")));
+}
+
+#[test]
+fn member_support_state_overrides_opposite_archive_context() {
+    let f = Fixture::new();
+    archive(&f, "Presupported/Vessel.zip", &["Unsupported/part.stl"]);
+    archive(&f, "Unsupported/Ship.zip", &["Presupported/part.stl"]);
+    scan(&f);
+    for (name, expected) in [("Vessel.zip", "unsupported"), ("Ship.zip", "presupported")] {
+        let states: Vec<_> = tags(&f, name)
+            .into_iter()
+            .filter_map(|(facet, slug)| (facet == "support_state").then_some(slug))
+            .collect();
+        assert_eq!(states, [expected], "{name}");
+    }
 }
 
 #[test]
@@ -558,6 +713,47 @@ fn pass_one_leaves_models_pending_and_pass_two_sets_the_current_version() {
 }
 
 #[test]
+fn inventory_invalidates_model_on_metadata_change_even_when_documents_are_equal() {
+    let f = Fixture::new();
+    let path = "Shield.stl";
+    f.file(path, b"small");
+    scan(&f);
+    let snapshot = || {
+        f.db.with_reader(|c| {
+            Ok(c.query_row(
+                "SELECT m.taxonomy_version,f.search_version,i.title,i.file_tokens FROM models m
+            JOIN files f ON f.model_id=m.id JOIN models_fts i ON i.rowid=m.id",
+                [],
+                |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            )?)
+        })
+        .unwrap()
+    };
+    let (version, file_version, title, tokens) = snapshot();
+    assert_eq!(
+        (version, file_version),
+        (TAXONOMY_RULES_VERSION, TAXONOMY_RULES_VERSION)
+    );
+    fs::write(f.root.join(path), b"new metadata and content").unwrap();
+    run_pass1(
+        &f.db,
+        f.source,
+        &OsMetadataInspector,
+        &CancellationToken::new(),
+        &mut Events::default(),
+    )
+    .unwrap();
+    assert_eq!(snapshot(), (0, file_version, title, tokens));
+}
+
+#[test]
 fn standalone_three_mf_is_reclassified_when_extraction_adds_or_loses_plate_metadata() {
     let f = Fixture::new();
     let cache = meshcatalog_core::thumbs::initialize_cache(&f.root.with_file_name("app")).unwrap();
@@ -621,6 +817,19 @@ fn zip_member_replacement_and_move_change_tags_without_losing_model_identity() {
         .unwrap()
     };
     let original = model_id();
+    f.db.with_reader(|c| {
+        assert_eq!(model_document_hits(c, "Parcel.zip", "file_tokens:head")?, 0);
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM files_fts WHERE files_fts MATCH 'filename:head'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            0
+        );
+        Ok(())
+    })
+    .unwrap();
     fs::create_dir(f.root.join("FDM")).unwrap();
     fs::rename(f.root.join(path), f.root.join("FDM/Parcel.zip")).unwrap();
     scan(&f);
@@ -629,6 +838,18 @@ fn zip_member_replacement_and_move_change_tags_without_losing_model_identity() {
         tags(&f, "Parcel.zip"),
         expected(&[("print_tech", "fdm"), ("category", "scenery")])
     );
+    f.db.with_reader(|c| {
+        let (model, version, path): (i64, i64, String) = c.query_row(
+            "SELECT i.model_id,f.search_version,i.rel_path FROM files f JOIN files_fts i ON i.rowid=f.id
+             WHERE f.parent_archive_id IS NOT NULL AND i.file_id=f.id", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        assert_eq!((model, version), (original, TAXONOMY_RULES_VERSION));
+        let tokens: Vec<_> = path.split_whitespace().collect();
+        for token in ["fdm", "parcel", "structure"] {
+            assert_eq!(tokens.iter().filter(|&&t| t == token).count(), 1, "{path}");
+        }
+        assert!(!tokens.contains(&"resina") && !tokens.contains(&"stone"));
+        Ok(())
+    }).unwrap();
 }
 
 #[test]

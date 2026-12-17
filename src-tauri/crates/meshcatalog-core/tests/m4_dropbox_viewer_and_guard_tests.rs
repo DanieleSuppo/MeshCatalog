@@ -17,7 +17,7 @@ use meshcatalog_core::{
     dropbox::{DropboxEntry, DropboxListPage, DropboxPath, RemoteRangeReader},
     error::IpcError,
     mesh::viewer_loader::{load_image_bytes, load_mesh_msh1, validate_viewer_cache, ViewerConsent},
-    pipeline::{run_dropbox_pass1, run_pass1, PauseGate},
+    pipeline::{run_dropbox_pass1, run_pass1, run_pending_taxonomy, PauseGate},
     scanner::attr_guard::{EntryMetadata, EntryMetadataInspector},
     scanner::attr_guard::{MockMetadataInspector, RawWin32AttrFlags, FILE_ATTRIBUTE_OFFLINE},
 };
@@ -243,6 +243,33 @@ fn browsing_uses_source_kind_and_recursive_origin_separate_from_placeholder_flag
     )
     .unwrap();
     client.calls.lock().unwrap().clear();
+    let parked = f.root.with_file_name("unavailable-local-source");
+    std::fs::rename(&f.root, &parked).unwrap();
+    f.db.with_writer(|c| {
+        Ok(c.execute_batch(
+            "UPDATE models SET taxonomy_version=3;
+        UPDATE files SET search_version=0; DELETE FROM models_fts; DELETE FROM files_fts;",
+        )?)
+    })
+    .unwrap();
+    for (id, count) in [(f.source, 2), (source, 1)] {
+        assert_eq!(
+            run_pending_taxonomy(
+                &f.db,
+                id,
+                &cancel,
+                &PauseGate::default(),
+                &mut Events::default()
+            )
+            .unwrap(),
+            count
+        );
+    }
+    assert!(!f.root.exists());
+    assert_eq!(
+        std::fs::read(parked.join("Cached/Dragon.obj")).unwrap(),
+        OBJ
+    );
     let mut query = SearchQuery {
         text: String::new(),
         view_mode: ViewMode::Models,

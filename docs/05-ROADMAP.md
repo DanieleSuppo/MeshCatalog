@@ -10,7 +10,8 @@
 | **M3** | Motore Tassonomico Automatico + Smart Folder Preview + UI Completa | **Completata** |
 | **M4** | Connettore Dropbox "Zero-Explosion" (`OAuth PKCE` + `HTTP Range` ZIP) | **Completata** |
 | **005 — Windows v1.0** | Installer personale NSIS x64, icone, Dropbox e conservazione dati | **Completata** |
-| **M5 (v2+)** | 006–009 Ricerca e navigazione, 010 Slicer, 011 Duplicati, 012 AI Vision opzionale | Prossima |
+| **006 — Ricerca e tassonomia v2** | Ranking per rilevanza, soggetti vs temi, studi e backfill SQLite offline | **Completata** |
+| **M5 (v2+)** | 007–009 Copertine, famiglie e navigazione, 010 Slicer, 011 Duplicati, 012 AI Vision opzionale | In corso |
 
 ---
 
@@ -55,7 +56,7 @@ Ogni `spec_prompt.md` è l’input per `/speckit-specify`, non una specifica app
 
 | Ordine e prompt | Risultato atteso |
 | :--- | :--- |
-| [006 · Ricerca e tassonomia](../specs/006-search-taxonomy-v2/spec_prompt.md) | Rilevanza, sinonimi bilingui e riconoscimento dei creatori. |
+| [006 · Ricerca e tassonomia](../specs/006-search-taxonomy-v2/spec.md) | **Completata** — Rilevanza, sinonimi diretti vs temi, studi e backfill SQLite v4 ([evidenze](../specs/006-search-taxonomy-v2/quickstart.md)). |
 | [007 · Copertine intelligenti](../specs/007-smart-preview-v2/spec_prompt.md) | Soggetto rappresentativo, confronto tra immagini e render, angolazione iniziale. |
 | [008 · Famiglie virtuali](../specs/008-model-families/spec_prompt.md) | Distinguere modelli, preparazioni, varianti e parti senza fondere gli originali. |
 | [009 · Navigazione adattiva](../specs/009-adaptive-browsing/spec_prompt.md) | Schede e mosaici adatti a soggetti, kit e raccolte. |

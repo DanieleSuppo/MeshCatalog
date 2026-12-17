@@ -3,14 +3,17 @@ use std::{
     time::Instant,
 };
 
-use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
+mod selection;
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use selection::{active_facets, Selection};
 
 use crate::{
     contracts::{
-        ContainerKind, FacetCount, FacetKey, FileCardDto, FolderCardDto, FolderOriginKind,
+        AffinityPage, ContainerKind, FacetCount, FileCardDto, FolderCardDto, FolderOriginKind,
         FolderScrubItemDto, FolderTreeNode, GeometryMetricsDto, ModelCardDto, ModelDetailDto,
-        ModelTagDto, SearchItemDto, SearchQuery, SearchResultPage, SourceFilter, StorageState,
-        TagOrigin, TaxonomyTagDto, ThumbnailDto, ThumbnailOrigin, ViewMode,
+        ModelTagDto, SearchQuery, SearchResultPage, SourceFilter, StorageState, TagOrigin,
+        TaxonomyTagDto, ThumbnailDto, ThumbnailOrigin, ViewMode,
     },
     error::IpcError,
     taxonomy::{
@@ -71,6 +74,14 @@ impl Database {
     }
 
     pub fn search_catalog(&self, query: &SearchQuery) -> Result<SearchResultPage, IpcError> {
+        self.search_catalog_with_affinity(query, false)
+    }
+
+    pub fn search_catalog_with_affinity(
+        &self,
+        query: &SearchQuery,
+        request_affinity: bool,
+    ) -> Result<SearchResultPage, IpcError> {
         let start = Instant::now();
         let browse = query.text.trim().is_empty();
         let groups = parse_bilingual_query(&query.text);
@@ -85,6 +96,8 @@ impl Database {
             items: Vec::new(),
             facet_counts: BTreeMap::new(),
             query_time_ms: 0.0,
+            can_request_affinity: false,
+            affinity: None,
         };
         self.with_reader(|conn| {
             // Results, tags and disjunctive counts all see the same catalog revision.
@@ -97,39 +110,61 @@ impl Database {
                 ViewMode::Models => &models,
                 ViewMode::Files => &files,
             };
+            let mut counts = BTreeMap::new();
             if matchable {
-                if filtered || query.folder_id.is_some() {
-                    let (count, items) = selection.count_and_items(&tx, query, &facets)?;
-                    page.items = items;
-                    match query.view_mode {
-                        ViewMode::Models => {
-                            page.total_models = count;
-                            page.total_files = files.count(&tx, &facets)?;
-                        }
-                        ViewMode::Files => {
-                            page.total_models = models.count(&tx, &facets)?;
-                            page.total_files = count;
-                        }
-                    }
+                let shared_total = if !has_active_tags(&tx)? {
+                    None
+                } else if !filtered && query.folder_id.is_some() {
+                    // Browse cards/total are immediate children; sidebar counts cover the subtree.
+                    (_, counts) = Selection::new(query, query.view_mode, true, &groups)
+                        .statistics(&tx, &facets, &vocabulary)?;
+                    None
                 } else {
-                    page.total_models = models.count(&tx, &facets)?;
-                    page.total_files = files.count(&tx, &facets)?;
+                    let (total, options) = selection.statistics(&tx, &facets, &vocabulary)?;
+                    counts = options;
+                    Some(total)
+                };
+                let current_total = match shared_total {
+                    Some(total) => total,
+                    None => selection.count(&tx, &facets)?,
+                };
+                match query.view_mode {
+                    ViewMode::Models => {
+                        page.total_models = current_total;
+                        page.total_files = files.count(&tx, &facets)?;
+                    }
+                    ViewMode::Files => {
+                        page.total_models = models.count(&tx, &facets)?;
+                        page.total_files = current_total;
+                    }
+                }
+                if current_total > i64::from(query.offset)
+                    && (filtered || query.folder_id.is_some())
+                {
+                    page.items = selection.items(&tx, &facets)?;
+                }
+                page.can_request_affinity =
+                    current_total == 0 && groups.iter().any(|g| g.theme().is_some());
+                if request_affinity && page.can_request_affinity {
+                    let themes: Vec<_> = groups
+                        .iter()
+                        .map(|g| g.theme().map_or_else(|| g.clone(), QueryGroup::Theme))
+                        .collect();
+                    let affinity = Selection::new(query, query.view_mode, filtered, &themes);
+                    let total = affinity.count(&tx, &facets)?;
+                    page.affinity = Some(AffinityPage {
+                        total,
+                        items: if total > i64::from(query.offset) {
+                            affinity.items(&tx, &facets)?
+                        } else {
+                            Vec::new()
+                        },
+                    });
                 }
                 if !filtered {
                     page.subfolders = subfolders(&tx, query)?;
                 }
             }
-            let counts = if !matchable || !has_active_tags(&tx)? {
-                BTreeMap::new()
-            } else if !filtered && query.folder_id.is_some() {
-                Selection::new(query, query.view_mode, true, &groups).facet_counts(
-                    &tx,
-                    &facets,
-                    &vocabulary,
-                )?
-            } else {
-                selection.facet_counts(&tx, &facets, &vocabulary)?
-            };
             page.facet_counts = format_facet_counts(query, vocabulary, counts);
             tx.commit()?;
             Ok(())
@@ -177,704 +212,6 @@ impl Database {
             Ok(detail)
         })
     }
-}
-
-struct ActiveFacet {
-    key: Option<FacetKey>,
-    tag_ids: Vec<i64>,
-}
-
-impl ActiveFacet {
-    fn predicate_for(&self, alias: &str) -> String {
-        if self.tag_ids.is_empty() {
-            return "0".into();
-        }
-        let ids = self
-            .tag_ids
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        format!("{alias}.is_excluded=0 AND {alias}.tag_id IN ({ids})")
-    }
-
-    fn predicate(&self) -> String {
-        self.predicate_for("mt")
-    }
-
-    fn matches(&self, model: &str) -> String {
-        format!(
-            "EXISTS (SELECT 1 FROM model_tags mt WHERE mt.model_id={model} AND {})",
-            self.predicate()
-        )
-    }
-}
-
-fn active_facets(query: &SearchQuery, vocabulary: &[TaxonomyTagDto]) -> Vec<ActiveFacet> {
-    let mut facets = Vec::new();
-    for (key, selected) in &query.facets {
-        if selected.is_empty() {
-            continue;
-        }
-        let tags = || vocabulary.iter().filter(|t| t.facet.as_str() == key);
-        let key = tags().next().map(|t| t.facet);
-        // Unknown facets cannot match or be counted. Collapse them to one failed predicate.
-        if key.is_some() || !facets.iter().any(|f: &ActiveFacet| f.key.is_none()) {
-            let tag_ids = tags()
-                .filter(|t| selected.contains(&t.slug))
-                .map(|t| t.id)
-                .collect();
-            facets.push(ActiveFacet { key, tag_ids });
-        }
-    }
-    facets
-}
-
-struct FileGroup {
-    fts_param: usize,
-    models_sql: String,
-}
-
-struct Selection {
-    view: ViewMode,
-    recursive: bool,
-    folder_param: Option<usize>,
-    source_param: Option<usize>,
-    kind_param: Option<usize>,
-    cte: &'static str,
-    model_groups: Vec<String>,
-    file_groups: Vec<FileGroup>,
-    params: Vec<Value>,
-}
-
-impl Selection {
-    fn new(query: &SearchQuery, view: ViewMode, filtered: bool, groups: &[QueryGroup]) -> Self {
-        let recursive = filtered && query.folder_id.is_some();
-        let mut params = Vec::with_capacity(3 + groups.len() * 4);
-        let folder_param = query.folder_id.map(|id| {
-            params.push(Value::Integer(id));
-            params.len()
-        });
-        let source_param = query.source_id.map(|id| {
-            params.push(Value::Integer(id));
-            params.len()
-        });
-        let kind_param = source_kind(query.source_filter).map(|kind| {
-            params.push(Value::Text(kind.into()));
-            params.len()
-        });
-        let mut selection = Self {
-            view,
-            recursive,
-            folder_param,
-            source_param,
-            kind_param,
-            cte: if recursive { SUBTREE } else { "" },
-            model_groups: Vec::with_capacity(groups.len()),
-            file_groups: Vec::with_capacity(groups.len()),
-            params,
-        };
-        for group in groups {
-            selection.add_group(group);
-        }
-        selection
-    }
-
-    fn add_group(&mut self, group: &QueryGroup) {
-        self.params.push(Value::Text(group.fts.clone()));
-        let fts_param = self.params.len();
-        let model_param = if self.view == ViewMode::Files {
-            self.params.push(Value::Text(format!(
-                "{{title path_tokens tags_it_en}} : ({})",
-                group.fts
-            )));
-            self.params.len()
-        } else {
-            fts_param
-        };
-        let mut models =
-            format!("SELECT rowid AS id FROM models_fts WHERE models_fts MATCH ?{model_param}");
-        if let Some(concept) = group.expansion {
-            let facet = self.params.len() + 1;
-            let slug = facet + 1;
-            self.params.extend([
-                Value::Text(concept.facet.as_str().into()),
-                Value::Text(concept.slug.clone()),
-            ]);
-            models.push_str(&format!(
-                " UNION SELECT mt.model_id AS id FROM tags t JOIN model_tags mt ON mt.tag_id=t.id
-                WHERE t.facet=?{facet} AND t.slug=?{slug} AND mt.is_excluded=0"
-            ));
-        }
-        match self.view {
-            ViewMode::Models => self.model_groups.push(models),
-            ViewMode::Files => self.file_groups.push(FileGroup {
-                fts_param,
-                models_sql: models,
-            }),
-        }
-    }
-
-    fn has_scope(&self) -> bool {
-        self.folder_param.is_some() || self.source_param.is_some() || self.kind_param.is_some()
-    }
-
-    fn source_clauses(&self, alias: &str) -> Vec<String> {
-        let mut clauses = Vec::with_capacity(2);
-        if let Some(param) = self.source_param {
-            clauses.push(format!("{alias}.source_id=?{param}"));
-        }
-        if let Some(param) = self.kind_param {
-            clauses.push(format!(
-                "{alias}.source_id IN (SELECT id FROM sources WHERE kind=?{param})"
-            ));
-        }
-        clauses
-    }
-
-    fn scope_clauses(&self, alias: &str) -> Vec<String> {
-        let mut clauses = Vec::with_capacity(3);
-        if let Some(param) = self.folder_param {
-            if self.recursive {
-                clauses.push(format!("{alias}.folder_id IN (SELECT id FROM subtree)"));
-            } else {
-                clauses.push(format!("{alias}.folder_id=?{param}"));
-            }
-        }
-        clauses.extend(self.source_clauses(alias));
-        clauses
-    }
-
-    fn scope_where(&self, alias: &str) -> String {
-        let clauses = self.scope_clauses(alias);
-        if clauses.is_empty() {
-            "1=1".into()
-        } else {
-            clauses.join(" AND ")
-        }
-    }
-
-    fn scope_where_clause(&self, alias: &str) -> String {
-        let clauses = self.scope_clauses(alias);
-        if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        }
-    }
-
-    fn scope_and(&self, alias: &str) -> String {
-        let clauses = self.scope_clauses(alias);
-        if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" AND {}", clauses.join(" AND "))
-        }
-    }
-
-    fn source_where(&self, alias: &str) -> String {
-        let clauses = self.source_clauses(alias);
-        if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        }
-    }
-
-    fn source_and(&self, alias: &str) -> String {
-        let clauses = self.source_clauses(alias);
-        if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" AND {}", clauses.join(" AND "))
-        }
-    }
-
-    fn table(&self) -> &'static str {
-        match self.view {
-            ViewMode::Models => "models i",
-            ViewMode::Files => "files i",
-        }
-    }
-
-    fn models_from_and_where(&self, facets: &[ActiveFacet]) -> (String, String) {
-        let mut clauses = self.scope_clauses("i");
-        let from_sql = if self.model_groups.is_empty() {
-            if self.folder_param.is_none() {
-                if let Some((first, rest)) = facets.split_first() {
-                    clauses.push(format!(
-                        "i.id IN (SELECT mt.model_id FROM model_tags mt WHERE {})",
-                        first.predicate()
-                    ));
-                    for facet in rest {
-                        clauses.push(facet.matches("i.id"));
-                    }
-                }
-            } else {
-                for facet in facets {
-                    clauses.push(facet.matches("i.id"));
-                }
-            }
-            "models i".to_owned()
-        } else {
-            let hm_sql = if self.model_groups.len() == 1 {
-                self.model_groups[0].clone()
-            } else {
-                self.model_groups
-                    .iter()
-                    .map(|g| format!("SELECT id FROM ({g})"))
-                    .collect::<Vec<_>>()
-                    .join(" INTERSECT ")
-            };
-            for facet in facets {
-                clauses.push(facet.matches("i.id"));
-            }
-            format!("({hm_sql}) hm CROSS JOIN models i ON i.id=hm.id")
-        };
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        };
-        (from_sql, where_sql)
-    }
-
-    fn file_group_ctes(
-        &self,
-        facets: &[ActiveFacet],
-        include_filtered_models: bool,
-    ) -> (String, String, String, &'static str) {
-        let mut ctes = Vec::with_capacity(self.file_groups.len() * 2 + 2);
-        for (index, group) in self.file_groups.iter().enumerate() {
-            ctes.push(format!(
-                "mh_{index}(id) AS MATERIALIZED ({})",
-                group.models_sql
-            ));
-        }
-        let (ff_union, extra_checks) = if self.file_groups.len() == 1 {
-            ctes.push("model_hits(id) AS (SELECT id FROM mh_0)".into());
-            (
-                format!(
-                    "SELECT rowid AS id FROM files_fts WHERE files_fts MATCH ?{}",
-                    self.file_groups[0].fts_param
-                ),
-                String::new(),
-            )
-        } else {
-            for (index, group) in self.file_groups.iter().enumerate() {
-                ctes.push(format!(
-                    "ff_{index}(id) AS MATERIALIZED (SELECT rowid FROM files_fts WHERE files_fts MATCH ?{})",
-                    group.fts_param
-                ));
-            }
-            let intersect = (0..self.file_groups.len())
-                .map(|index| format!("SELECT id FROM mh_{index}"))
-                .collect::<Vec<_>>()
-                .join(" INTERSECT ");
-            ctes.push(format!("model_hits(id) AS MATERIALIZED ({intersect})"));
-            let ff_union = (0..self.file_groups.len())
-                .map(|index| format!("SELECT id FROM ff_{index}"))
-                .collect::<Vec<_>>()
-                .join(" UNION ");
-            let extra_checks: String = (0..self.file_groups.len())
-                .map(|index| {
-                    format!(
-                        " AND (i.id IN (SELECT id FROM ff_{index})
-                          OR (i.model_id IS NOT NULL AND i.model_id IN (SELECT id FROM mh_{index})))"
-                    )
-                })
-                .collect();
-            (ff_union, extra_checks)
-        };
-        let model_source = if include_filtered_models && !facets.is_empty() {
-            let facet_exists = facets
-                .iter()
-                .map(|facet| facet.matches("hm.id"))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            ctes.push(format!(
-                "filtered_models(id) AS MATERIALIZED (SELECT hm.id FROM model_hits hm WHERE {facet_exists})"
-            ));
-            "filtered_models"
-        } else {
-            "model_hits"
-        };
-        let prefix = if self.cte.is_empty() {
-            format!("WITH {} ", ctes.join(", "))
-        } else {
-            format!("{}, {} ", self.cte, ctes.join(", "))
-        };
-        (prefix, ff_union, extra_checks, model_source)
-    }
-
-    fn files_match_arms(
-        &self,
-        facets: &[ActiveFacet],
-        with_sort: bool,
-    ) -> (String, String, String) {
-        let select_cols = if with_sort {
-            "i.id,i.filename AS sort_name"
-        } else {
-            "i.id"
-        };
-        let (prefix, ff_union, extra_checks, model_source) = self.file_group_ctes(facets, true);
-        let first_arm = format!(
-            "SELECT {select_cols} FROM {model_source} fm
-             CROSS JOIN files i INDEXED BY idx_files_model ON i.model_id=fm.id{}",
-            self.scope_where_clause("i")
-        );
-        let ff_facets = if facets.is_empty() {
-            String::new()
-        } else {
-            let checks: String = facets
-                .iter()
-                .map(|facet| format!(" AND {}", facet.matches("i.model_id")))
-                .collect();
-            format!(" AND i.model_id IS NOT NULL{checks}")
-        };
-        let second_arm = format!(
-            "SELECT {select_cols} FROM ({ff_union}) ff
-             JOIN files i ON i.id=ff.id
-             WHERE NOT EXISTS (SELECT 1 FROM model_hits hm_ex WHERE hm_ex.id=i.model_id){}{extra_checks}{ff_facets}",
-            self.scope_and("i")
-        );
-        (prefix, first_arm, second_arm)
-    }
-
-    fn files_match_select(&self, facets: &[ActiveFacet], with_sort: bool) -> (String, String) {
-        let select_cols = if with_sort {
-            "i.id,i.filename AS sort_name"
-        } else {
-            "i.id"
-        };
-        if !self.file_groups.is_empty() {
-            let (prefix, first_arm, second_arm) = self.files_match_arms(facets, with_sort);
-            return (prefix, format!("{first_arm} UNION ALL {second_arm}"));
-        }
-        if self.folder_param.is_none() {
-            if let Some((first, rest)) = facets.split_first() {
-                let distinct = if first.tag_ids.len() > 1 {
-                    "DISTINCT "
-                } else {
-                    ""
-                };
-                let rest_exists: String = rest
-                    .iter()
-                    .map(|facet| format!(" AND {}", facet.matches("ot.model_id")))
-                    .collect();
-                let prefix = format!(
-                    "WITH filtered_models(id) AS MATERIALIZED (
-                        SELECT {distinct}ot.model_id AS id FROM model_tags ot WHERE {}{rest_exists}
-                    ) ",
-                    first.predicate_for("ot")
-                );
-                let sql = format!(
-                    "SELECT {select_cols} FROM filtered_models fm
-                     CROSS JOIN files i INDEXED BY idx_files_model ON i.model_id=fm.id{}",
-                    self.source_where("i")
-                );
-                return (prefix, sql);
-            }
-            return (
-                String::new(),
-                format!(
-                    "SELECT {select_cols} FROM files i{}",
-                    self.source_where("i")
-                ),
-            );
-        }
-        if let Some((first, rest)) = facets.split_first() {
-            let distinct = if first.tag_ids.len() > 1 {
-                "DISTINCT "
-            } else {
-                ""
-            };
-            let rest_exists: String = rest
-                .iter()
-                .map(|facet| format!(" AND {}", facet.matches("ot.model_id")))
-                .collect();
-            let sql = format!(
-                "SELECT {select_cols} FROM files i
-                 WHERE {} AND i.model_id IN (
-                    SELECT {distinct}ot.model_id FROM model_tags ot WHERE {}{rest_exists}
-                 )",
-                self.scope_where("i"),
-                first.predicate_for("ot")
-            );
-            return (self.cte.to_owned(), sql);
-        }
-        (
-            self.cte.to_owned(),
-            format!(
-                "SELECT {select_cols} FROM files i WHERE {}",
-                self.scope_where("i")
-            ),
-        )
-    }
-
-    fn count(&self, conn: &Connection, facets: &[ActiveFacet]) -> rusqlite::Result<i64> {
-        if self.view == ViewMode::Files && !self.file_groups.is_empty() {
-            let (prefix, first_arm, second_arm) = self.files_match_arms(facets, false);
-            return conn
-                .prepare_cached(&format!(
-                    "{prefix}SELECT (SELECT count(*) FROM ({first_arm})) + (SELECT count(*) FROM ({second_arm}))"
-                ))?
-                .query_row(params_from_iter(&self.params), |row| row.get(0));
-        }
-        if self.view == ViewMode::Files {
-            if facets.is_empty() && !self.has_scope() {
-                return conn
-                    .prepare_cached("SELECT count(*) FROM files")?
-                    .query_row([], |row| row.get(0));
-            }
-            let (prefix, body) = self.files_match_select(facets, false);
-            return conn
-                .prepare_cached(&format!("{prefix}SELECT count(*) FROM ({body})"))?
-                .query_row(params_from_iter(&self.params), |row| row.get(0));
-        }
-        let (from_sql, where_sql) = self.models_from_and_where(facets);
-        let sql = format!("{}SELECT count(*) FROM {from_sql}{where_sql}", self.cte);
-        conn.prepare_cached(&sql)?
-            .query_row(params_from_iter(&self.params), |row| row.get(0))
-    }
-
-    fn count_and_items(
-        &self,
-        conn: &Connection,
-        query: &SearchQuery,
-        facets: &[ActiveFacet],
-    ) -> rusqlite::Result<(i64, Vec<SearchItemDto>)> {
-        let (columns, joins, sort_name) = match self.view {
-            ViewMode::Models => (
-                MODEL_COLUMNS,
-                "LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id",
-                "i.display_title",
-            ),
-            ViewMode::Files => (
-                FILE_COLUMNS,
-                "LEFT JOIN files p ON p.id=i.parent_archive_id AND p.source_id=i.source_id LEFT JOIN thumbnails t ON t.id=i.thumb_id",
-                "i.filename",
-            ),
-        };
-        let table = self.table();
-        let (prefix, matched_sql) = if self.view == ViewMode::Files {
-            let (mut prefix, body) = self.files_match_select(facets, true);
-            if prefix.is_empty() {
-                prefix.push_str("WITH ");
-            } else {
-                prefix.push_str(", ");
-            }
-            (prefix, body)
-        } else {
-            let with = if self.cte.is_empty() { "WITH " } else { ", " };
-            let (from_sql, where_sql) = self.models_from_and_where(facets);
-            (
-                format!("{}{with}", self.cte),
-                format!("SELECT i.id,{sort_name} AS sort_name FROM {from_sql}{where_sql}"),
-            )
-        };
-        let limit_param = self.params.len() + 1;
-        let offset_param = limit_param + 1;
-        // Share the match work, then hydrate only the requested page. LEFT JOIN preserves the count on empty pages.
-        let mut stmt = conn.prepare_cached(&format!(
-            "{prefix}matched AS MATERIALIZED (
-                {matched_sql}
-            ), page AS (
-                SELECT id,sort_name FROM matched ORDER BY sort_name COLLATE NOCASE,id LIMIT ?{limit_param} OFFSET ?{offset_param}
-            )
-            SELECT {columns},total.n AS result_count FROM (SELECT count(*) AS n FROM matched) total
-            LEFT JOIN page ON 1 LEFT JOIN {table} ON i.id=page.id
-            LEFT JOIN sources s ON s.id=i.source_id {joins}
-            ORDER BY page.sort_name COLLATE NOCASE,page.id",
-        ))?;
-        let mut rows = stmt.query(params_from_iter(
-            self.params
-                .iter()
-                .cloned()
-                .chain([Value::from(query.limit), Value::from(query.offset)]),
-        ))?;
-        let mut row = rows.next()?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        let count = row.get("result_count")?;
-        let mut items = Vec::new();
-        while row.get_ref(0)?.as_i64_or_null()?.is_some() {
-            items.push(match self.view {
-                ViewMode::Models => SearchItemDto::Model(model_card(row)?),
-                ViewMode::Files => SearchItemDto::File(file_card(row, true)?),
-            });
-            let Some(next) = rows.next()? else { break };
-            row = next;
-        }
-        if self.view == ViewMode::Models && !items.is_empty() {
-            let ids: Vec<_> = items
-                .iter()
-                .filter_map(|item| match item {
-                    SearchItemDto::Model(model) => Some(model.id),
-                    SearchItemDto::File(_) => None,
-                })
-                .collect();
-            let mut tags = model_tags(conn, &ids)?;
-            for item in &mut items {
-                if let SearchItemDto::Model(model) = item {
-                    model.tags = tags.remove(&model.id).unwrap_or_default();
-                }
-            }
-        }
-        Ok((count, items))
-    }
-
-    fn facet_counts(
-        &self,
-        conn: &Connection,
-        facets: &[ActiveFacet],
-        vocabulary: &[TaxonomyTagDto],
-    ) -> rusqlite::Result<BTreeMap<i64, i64>> {
-        if facets.len() > 64 {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
-        if facets.iter().any(|f| f.key.is_none())
-            || facets.iter().filter(|f| f.tag_ids.is_empty()).count() >= 2
-        {
-            return Ok(BTreeMap::new());
-        }
-        let (prefix, candidates) = match self.view {
-            ViewMode::Models => {
-                let (from_sql, where_sql) = self.models_from_and_where(&[]);
-                (
-                    self.cte.to_owned(),
-                    format!("SELECT i.id FROM {from_sql}{where_sql}"),
-                )
-            }
-            ViewMode::Files if self.file_groups.is_empty() && self.folder_param.is_none() => (
-                self.cte.to_owned(),
-                format!(
-                    "SELECT m.id FROM models m WHERE EXISTS (SELECT 1 FROM files i WHERE i.model_id=m.id{})",
-                    self.source_and("i")
-                ),
-            ),
-            ViewMode::Files if self.file_groups.is_empty() => (
-                self.cte.to_owned(),
-                format!(
-                    "SELECT DISTINCT i.model_id AS id FROM files i WHERE i.model_id IS NOT NULL AND {}",
-                    self.scope_where("i")
-                ),
-            ),
-            ViewMode::Files => {
-                let (prefix, ff_union, extra_checks, _) = self.file_group_ctes(&[], false);
-                let scope_and = self.scope_and("i");
-                (
-                    prefix,
-                    format!(
-                        "SELECT hm.id FROM model_hits hm
-                         WHERE EXISTS (SELECT 1 FROM files i WHERE i.model_id=hm.id{scope_and})
-                         UNION ALL
-                         SELECT DISTINCT i.model_id AS id
-                         FROM ({ff_union}) ff
-                         JOIN files i ON i.id=ff.id
-                         WHERE i.model_id IS NOT NULL
-                           AND NOT EXISTS (SELECT 1 FROM model_hits hm_ex WHERE hm_ex.id=i.model_id){scope_and}{extra_checks}"
-                    ),
-                )
-            }
-        };
-        let max_id = vocabulary.iter().map(|t| t.id).max().unwrap_or(0).max(0) as usize;
-        let mut pass_mask = vec![0u64; max_id + 1];
-        let mut ignore_mask = vec![0u64; max_id + 1];
-        let mut counts = vec![0i64; max_id + 1];
-        let mut all_mask = 0u64;
-        for (index, facet) in facets.iter().enumerate() {
-            let bit = 1u64 << index;
-            all_mask |= bit;
-            for &tag_id in &facet.tag_ids {
-                if let Some(slot) = usize::try_from(tag_id)
-                    .ok()
-                    .and_then(|idx| pass_mask.get_mut(idx))
-                {
-                    *slot |= bit;
-                }
-            }
-            if let Some(key) = facet.key {
-                for tag in vocabulary.iter().filter(|t| t.facet == key) {
-                    if let Some(slot) = usize::try_from(tag.id)
-                        .ok()
-                        .and_then(|idx| ignore_mask.get_mut(idx))
-                    {
-                        *slot |= bit;
-                    }
-                }
-            }
-        }
-        let sql = format!(
-            "{prefix}SELECT c.id, mt.tag_id
-             FROM ({candidates}) c
-             CROSS JOIN model_tags mt INDEXED BY idx_model_tags_model
-             ON mt.model_id=c.id AND mt.is_excluded=0"
-        );
-        let mut stmt = conn.prepare_cached(&sql)?;
-        let mut rows = stmt.query(params_from_iter(&self.params))?;
-        if facets.is_empty() {
-            while let Some(row) = rows.next()? {
-                let tag_id = row.get::<_, i64>(1)?;
-                if let Ok(tid) = usize::try_from(tag_id) {
-                    if let Some(slot) = counts.get_mut(tid) {
-                        *slot += 1;
-                    }
-                }
-            }
-        } else {
-            let mut current_model: Option<i64> = None;
-            let mut passed = 0u64;
-            let mut group_tags = Vec::with_capacity(16);
-            while let Some(row) = rows.next()? {
-                let model_id: i64 = row.get(0)?;
-                let tag_id: i64 = row.get(1)?;
-                if current_model != Some(model_id) {
-                    if current_model.is_some() {
-                        flush_facet_group(
-                            &mut group_tags,
-                            passed,
-                            all_mask,
-                            &ignore_mask,
-                            &mut counts,
-                        );
-                    }
-                    current_model = Some(model_id);
-                    passed = 0;
-                }
-                if let Ok(tid) = usize::try_from(tag_id) {
-                    if tid < pass_mask.len() {
-                        passed |= pass_mask[tid];
-                        group_tags.push(tid);
-                    }
-                }
-            }
-            if current_model.is_some() {
-                flush_facet_group(&mut group_tags, passed, all_mask, &ignore_mask, &mut counts);
-            }
-        }
-        Ok(counts
-            .into_iter()
-            .enumerate()
-            .filter_map(|(tid, count)| (count > 0).then_some((tid as i64, count)))
-            .collect())
-    }
-}
-
-fn flush_facet_group(
-    group_tags: &mut Vec<usize>,
-    passed: u64,
-    all_mask: u64,
-    ignore_mask: &[u64],
-    counts: &mut [i64],
-) {
-    let failed = all_mask & !passed;
-    if (failed & failed.wrapping_sub(1)) == 0 {
-        for &tid in group_tags.iter() {
-            if (failed & !ignore_mask[tid]) == 0 {
-                counts[tid] += 1;
-            }
-        }
-    }
-    group_tags.clear();
 }
 
 fn has_active_tags(conn: &Connection) -> rusqlite::Result<bool> {

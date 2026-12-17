@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -67,7 +67,11 @@ enum SourceWork {
     Inventory,
     Dropbox,
     DropboxRender,
-    Startup { taxonomy: bool, graphics: bool },
+    Startup {
+        taxonomy: bool,
+        graphics: bool,
+        cloud_render: bool,
+    },
 }
 
 impl SourceWork {
@@ -147,8 +151,10 @@ impl ScannerService {
         let was_enabled = self.0.cloud_render_enabled.swap(enabled, Ordering::AcqRel);
         if enabled && !was_enabled {
             // A scan may already have passed its last toggle check but still own the source.
-            for active in state.active.values_mut() {
-                if matches!(active.work, SourceWork::Dropbox | SourceWork::DropboxRender) {
+            for (&id, active) in &mut state.active {
+                if matches!(active.work, SourceWork::Dropbox | SourceWork::DropboxRender)
+                    || (matches!(active.work, SourceWork::Startup { .. }) && sources.contains(&id))
+                {
                     active.cloud_render_requested = true;
                 }
             }
@@ -231,7 +237,17 @@ impl ScannerService {
             .active
             .iter()
             .filter_map(|(&id, source)| {
-                matches!(source.work, SourceWork::Dropbox | SourceWork::DropboxRender).then_some(id)
+                (source.cloud_render_requested
+                    || matches!(
+                        source.work,
+                        SourceWork::Dropbox
+                            | SourceWork::DropboxRender
+                            | SourceWork::Startup {
+                                cloud_render: true,
+                                ..
+                            }
+                    ))
+                .then_some(id)
             })
             .collect();
         for id in &ids {
@@ -306,38 +322,34 @@ impl ScannerService {
         emit: impl FnMut(ScanEvent) + Send + 'static,
     ) -> Result<(), IpcError> {
         let _gate = self.source_gate();
-        let local: BTreeSet<_> = self
-            .0
-            .db
-            .list_sources()?
-            .into_iter()
-            .filter(|s| s.kind == SourceKind::LocalDir)
-            .map(|s| s.id)
-            .collect();
-        let mut sources = BTreeMap::<i64, (bool, bool)>::new();
+        // Taxonomy only reads SQLite, including for disconnected Dropbox sources.
+        let mut sources = BTreeMap::<i64, (bool, bool, bool)>::new();
         for id in self.0.db.sources_with_pending_taxonomy()? {
-            if local.contains(&id) {
-                sources.entry(id).or_default().0 = true;
-            }
+            sources.entry(id).or_default().0 = true;
         }
         for id in self.0.db.sources_with_pending_graphics()? {
-            if local.contains(&id) {
-                sources.entry(id).or_default().1 = true;
+            sources.entry(id).or_default().1 = true;
+        }
+        if self.0.dropbox.is_some() && self.settings().render_cloud_stl_in_ram {
+            for id in self.0.db.sources_with_pending_cloud_render()? {
+                sources.entry(id).or_default().2 = true;
             }
         }
-        let mut work: BTreeMap<_, _> = sources
+        let work = sources
             .into_iter()
-            .map(|(id, (taxonomy, graphics))| (id, SourceWork::Startup { taxonomy, graphics }))
+            .map(|(id, (taxonomy, graphics, cloud_render))| {
+                let work = if cloud_render && !taxonomy {
+                    SourceWork::DropboxRender
+                } else {
+                    SourceWork::Startup {
+                        taxonomy,
+                        graphics,
+                        cloud_render,
+                    }
+                };
+                (id, work)
+            })
             .collect();
-        if self.0.dropbox.is_some() && self.settings().render_cloud_stl_in_ram {
-            work.extend(
-                self.0
-                    .db
-                    .sources_with_pending_cloud_render()?
-                    .into_iter()
-                    .map(|id| (id, SourceWork::DropboxRender)),
-            );
-        }
         self.schedule(work, None, emit)
     }
 
@@ -565,11 +577,14 @@ impl Job {
                 files_indexed: 0,
                 errors_count: 0,
             },
+            taxonomy_progress: None,
         };
         while let Some((&id, token)) = self.pending.first_key_value() {
             let reservation = self.service.state().reservation(id, token).map(|source| {
                 source.running = true;
-                source.cloud_render_requested = false;
+                if !matches!(source.work, SourceWork::Startup { .. }) {
+                    source.cloud_render_requested = false;
+                }
                 (source.work, source.gate.clone())
             });
             let Some((work, gate)) = reservation else {
@@ -587,29 +602,48 @@ impl Job {
                 SourceWork::Startup {
                     taxonomy,
                     graphics: pending_graphics,
+                    cloud_render,
                 } => {
                     let classified = if taxonomy {
-                        run_pending_taxonomy(&service.db, id, token, &gate, &mut sink)
+                        sink.taxonomy_progress = Some((0, 0));
+                        let classified =
+                            run_pending_taxonomy(&service.db, id, token, &gate, &mut sink);
+                        let (units, models) = sink.taxonomy_progress.take().unwrap_or_default();
+                        sink.completed.models_indexed += models;
+                        sink.completed.files_indexed += units - models;
+                        classified.map(|_| ())
                     } else {
-                        Ok(0)
+                        Ok(())
                     };
-                    classified.and_then(|count| {
-                        sink.completed.models_indexed += count;
+                    classified.and_then(|()| {
                         if pending_graphics && !token.is_cancelled() {
-                            run_pending_passes(
+                            return run_pending_passes(
                                 &service.db,
                                 id,
                                 &OsMetadataInspector,
                                 token,
                                 &mut sink,
                                 graphics,
-                            )
-                        } else {
-                            Ok(Pass1Stats {
-                                cancelled: token.is_cancelled(),
-                                ..Pass1Stats::default()
-                            })
+                            );
                         }
+                        if cloud_render
+                            && !token.is_cancelled()
+                            && service.cloud_render_enabled.load(Ordering::Acquire)
+                        {
+                            run_dropbox_pass3(
+                                &service.db,
+                                id,
+                                self.service.dropbox()?,
+                                token,
+                                &mut sink,
+                                graphics,
+                                &service.cloud_render_enabled,
+                            )?;
+                        }
+                        Ok(Pass1Stats {
+                            cancelled: token.is_cancelled(),
+                            ..Pass1Stats::default()
+                        })
                     })
                 }
                 SourceWork::Dropbox => self.service.dropbox().and_then(|connector| {
@@ -712,10 +746,15 @@ struct EventSink<F> {
     service: ScannerService,
     emit: F,
     completed: IndexerCompletedEvent,
+    // Committed semantic units and actual model IDs, independent of inventory counts.
+    taxonomy_progress: Option<(u64, u64)>,
 }
 
 impl<F: FnMut(ScanEvent)> PipelineSink for EventSink<F> {
     fn progress(&mut self, mut event: IndexerProgressEvent) {
+        if let Some((units, _)) = &mut self.taxonomy_progress {
+            *units = event.processed;
+        }
         if let Some(source) = self.service.state().active.get_mut(&event.source_id) {
             event.is_paused = Some(source.gate.is_paused());
             source.progress = Some(event.clone());
@@ -724,6 +763,9 @@ impl<F: FnMut(ScanEvent)> PipelineSink for EventSink<F> {
     }
 
     fn batch_updated(&mut self, event: IndexerBatchUpdatedEvent) {
+        if let Some((_, models)) = &mut self.taxonomy_progress {
+            *models += event.updated_model_ids.len() as u64;
+        }
         (self.emit)(ScanEvent::BatchUpdated(event));
     }
 
@@ -785,6 +827,7 @@ mod tests {
                 files_indexed: 0,
                 errors_count: 0,
             },
+            taxonomy_progress: None,
         };
         let event: IndexerErrorEvent = serde_json::from_value(serde_json::json!({
             "sourceId": source, "message": "bad%\nmesh", "path": "box.zip/part.stl", "recoverable": true
@@ -938,6 +981,93 @@ mod tests {
             SourceStatus::Unavailable
         );
         assert!(!service.status().is_running);
+    }
+
+    #[test]
+    fn startup_recovers_mixed_and_orphan_only_sources_without_inventory_or_graphics() {
+        use meshcatalog_core::taxonomy::TAXONOMY_RULES_VERSION;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = Arc::new(Database::open(&root.join("catalog.db")).unwrap());
+        let source_root = root.join("removed");
+        fs::create_dir(&source_root).unwrap();
+        let mixed = db.add_local_source(&source_root, None).unwrap();
+        fs::remove_dir(&source_root).unwrap();
+        let orphan_only = db
+            .add_dropbox_source("dbid:test", "/Offline", None)
+            .unwrap();
+        db.with_writer(|c| {
+            c.execute("INSERT INTO models(id,source_id,canonical_uri,container_kind,display_title,raw_name,updated_at)
+                SELECT 10,id,root_uri || '/Amber.stl','single_file','Amber','Amber.stl',0 FROM sources WHERE id=?1", [mixed])?;
+            c.execute("INSERT INTO files(id,model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,preview_state,geometry_state)
+                SELECT 11,10,id,root_uri || '/Amber.stl','Amber.stl','Amber.stl','stl','cloud_placeholder',1,'not_applicable','not_applicable' FROM sources WHERE id=?1", [mixed])?;
+            c.execute("INSERT INTO files(id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,preview_state,geometry_state)
+                SELECT id+100,id,root_uri || '/Wall.png','Wall.png','Wall.png','png',
+                    CASE kind WHEN 'dropbox' THEN 'dropbox_remote' ELSE 'cloud_placeholder' END,1,'not_applicable','not_applicable'
+                FROM sources", [])?;
+            Ok(())
+        }).unwrap();
+        assert!(db.sources_with_pending_graphics().unwrap().is_empty());
+        let before = db.list_sources().unwrap();
+        let service = test_service(&db, &root); // No Dropbox connector or preview work.
+        let observing = db.clone();
+        let (tx, rx) = mpsc::channel();
+        service.resume_pending_at_startup(move |event| {
+            if let ScanEvent::BatchUpdated(batch) = &event {
+                observing.with_reader(|c| {
+                    let files: i64 = c.query_row("SELECT count(*) FROM files f JOIN files_fts i ON i.rowid=f.id
+                        WHERE f.source_id=?1 AND f.search_version=?2", (batch.source_id, TAXONOMY_RULES_VERSION), |r| r.get(0))?;
+                    if batch.source_id == mixed {
+                        assert_eq!(files, 2);
+                        assert_eq!(batch.updated_model_ids, [10]);
+                        assert_eq!(c.query_row("SELECT count(*) FROM models m JOIN models_fts i ON i.rowid=m.id WHERE taxonomy_version=?1", [TAXONOMY_RULES_VERSION], |r| r.get::<_, i64>(0))?, 1);
+                    } else {
+                        assert_eq!(batch.source_id, orphan_only);
+                        assert_eq!(files, 1);
+                        assert!(batch.updated_model_ids.is_empty());
+                    }
+                    Ok(())
+                }).unwrap();
+            }
+            tx.send(event).unwrap();
+        }).unwrap();
+        let mut progress = Vec::new();
+        let mut batches = Vec::new();
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ScanEvent::Progress(e) => {
+                    assert_eq!(e.phase_label, TAXONOMY_LABEL);
+                    progress.push((e.source_id, e.processed, e.total));
+                }
+                ScanEvent::BatchUpdated(e) => batches.push(e.source_id),
+                ScanEvent::Error(e) => panic!("{e:?}"),
+                ScanEvent::Completed(e) => {
+                    assert!(!e.cancelled);
+                    assert_eq!(
+                        (e.models_indexed, e.files_indexed, e.errors_count),
+                        (1, 2, 0)
+                    );
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            progress,
+            [
+                (mixed, 0, 2),
+                (mixed, 2, 2),
+                (orphan_only, 0, 1),
+                (orphan_only, 1, 1)
+            ]
+        );
+        assert_eq!(batches, [mixed, orphan_only]);
+        assert_eq!(
+            serde_json::to_value(db.list_sources().unwrap()).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
+        assert!(!source_root.exists());
+        assert!(db.sources_with_pending_taxonomy().unwrap().is_empty());
     }
 
     #[test]

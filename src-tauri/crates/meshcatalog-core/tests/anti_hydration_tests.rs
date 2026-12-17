@@ -11,8 +11,10 @@ use meshcatalog_core::{
     pipeline::{run_pass1, run_scan, PipelineSink},
     scanner::{
         attr_guard::{
-            EntryMetadata, EntryMetadataInspector, MockMetadataInspector, OsMetadataInspector,
-            RawWin32AttrFlags,
+            open_resident_checked, EntryMetadata, EntryMetadataInspector, MockMetadataInspector,
+            OsMetadataInspector, RawWin32AttrFlags, FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_REPARSE_POINT,
         },
         exclusions::supported_extension,
     },
@@ -70,6 +72,99 @@ fn recall_bits_independently_classify_placeholders_but_reparse_alone_does_not() 
             reparse_tag: None,
         };
         assert_eq!(flags.is_placeholder(), expected, "mask {bits:#x}");
+    }
+}
+
+#[test]
+fn guard_checks_root_ancestors_and_entry_before_enumeration_or_data_access() {
+    use std::{path::PathBuf, sync::Mutex};
+
+    struct Probe<'a> {
+        blocked: &'a Path,
+        flags: Option<RawWin32AttrFlags>,
+        calls: Mutex<Vec<PathBuf>>,
+    }
+    impl EntryMetadataInspector for Probe<'_> {
+        fn inspect(&self, path: &Path) -> io::Result<EntryMetadata> {
+            self.calls.lock().unwrap().push(path.into());
+            if path != self.blocked {
+                return OsMetadataInspector.inspect(path);
+            }
+            let flags = self.flags.ok_or(io::ErrorKind::PermissionDenied)?;
+            let mut entry = OsMetadataInspector.inspect(path)?;
+            entry.flags = flags;
+            Ok(entry)
+        }
+    }
+    let reparse = FILE_ATTRIBUTE_REPARSE_POINT;
+    for (attrs, symlink, tag, allowed) in [
+        (FILE_ATTRIBUTE_OFFLINE, false, None, false),
+        (FILE_ATTRIBUTE_RECALL_ON_OPEN, false, None, false),
+        (
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | reparse,
+            false,
+            Some(0x9000_101a),
+            false,
+        ),
+        (0, true, None, false),
+        (reparse, false, Some(0xa000_0003), false), // junction
+        (reparse, false, None, false),
+        (reparse, false, Some(0x8000_0042), false),
+        (reparse, false, Some(0x9000_101a), true),
+        (u32::MAX, false, None, false), // metadata lookup error
+    ] {
+        for depth in 0..4 {
+            let (_dir, db, root) = fixture();
+            let branch = root.join("Nested");
+            fs::create_dir(&branch).unwrap();
+            let mesh = branch.join("Part.stl");
+            fs::write(&mesh, b"mesh").unwrap();
+            let id = db.add_local_source(&root, None).unwrap();
+            let volume = root.ancestors().last().unwrap();
+            let paths = [volume, root.as_path(), branch.as_path(), mesh.as_path()];
+            let inspector = Probe {
+                blocked: paths[depth],
+                flags: (attrs != u32::MAX).then_some(RawWin32AttrFlags {
+                    file_attributes: attrs,
+                    is_symlink: symlink,
+                    reparse_tag: tag,
+                }),
+                calls: Mutex::default(),
+            };
+            assert_eq!(
+                open_resident_checked(&mesh, Some(4), None, &inspector).is_ok(),
+                allowed,
+                "{attrs:#x} {depth}"
+            );
+            let check = |calls: &[PathBuf]| {
+                assert!(calls.iter().any(|p| p == paths[depth]));
+                if !allowed {
+                    assert!(!calls
+                        .iter()
+                        .any(|p| paths[depth + 1..].contains(&p.as_path())));
+                }
+            };
+            check(&std::mem::take(&mut *inspector.calls.lock().unwrap()));
+            run_scan(
+                &db,
+                id,
+                &inspector,
+                &CancellationToken::new(),
+                &mut Events::default(),
+            )
+            .unwrap();
+            check(&inspector.calls.lock().unwrap());
+            db.with_reader(|c| {
+                let hashed: i64 = c.query_row(
+                    "SELECT count(*) FROM files WHERE content_hash IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(hashed, i64::from(allowed), "{attrs:#x} {depth}");
+                Ok(())
+            })
+            .unwrap();
+        }
     }
 }
 

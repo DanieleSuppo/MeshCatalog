@@ -45,6 +45,16 @@ export function catalogFixture(command, args) {
       files: [file(90, 'Astro_0.zip', args.modelId), { ...file(91, 'interno/disco.stl', args.modelId), storageState: 'zip_entry' }] };
     case 'search_catalog': {
       const { folderId, text, viewMode, limit, offset } = args.query;
+      if (text?.startsWith('drago')) {
+        const direct = { totalModels: 0, totalFiles: 0, subfolders: [], items: [], facetCounts: {}, queryTimeMs: 7.4, canRequestAffinity: true };
+        if (!args.requestAffinity) return direct;
+        if (text === 'drago-vuoto') return { ...direct, canRequestAffinity: undefined, affinity: { total: 0, items: [] } };
+        const total = 130;
+        const items = Array.from({ length: Math.min(limit, total - offset) }, (_, i) => viewMode === 'files'
+          ? file(1000 + offset + i, `Strumenti/Affinita_${offset + i}.png`, null)
+          : { ...model(offset + i), displayTitle: `Cavaliere affinita ${offset + i}` });
+        return { ...direct, canRequestAffinity: undefined, affinity: { total, items } };
+      }
       const rootBrowse = !text && folderId === null;
       const files = [file(99, 'Strumenti/Astrolabio.png', null), file(90, 'Strumenti/Astro_0.zip', 20)];
       return { totalModels: 50010, totalFiles: rootBrowse ? 50011 : files.length,

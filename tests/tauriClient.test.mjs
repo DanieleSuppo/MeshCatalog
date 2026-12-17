@@ -50,6 +50,8 @@ test('catalog commands use the Tauri names and camelCase parameters', async () =
   await client.get_scan_status();
   await client.get_folder_tree('local');
   await client.search_catalog(query);
+  await client.search_catalog(query, false);
+  await client.search_catalog(query, true);
   await client.get_model_detail(2);
 
   assert.deepEqual(calls.splice(0), [
@@ -57,7 +59,8 @@ test('catalog commands use the Tauri names and camelCase parameters', async () =
     ['add_local_source', { path: 'D:/Pack', name: 'Pack' }], ['remove_source', { sourceId: 1 }],
     ['pick_local_folder', {}], ['start_index_scan', {}], ['start_index_scan', { sourceId: 1 }],
     ['cancel_index_scan', {}], ['cancel_index_scan', { sourceId: 1 }], ['get_scan_status', {}],
-    ['get_folder_tree', { sourceFilter: 'local' }], ['search_catalog', { query }], ['get_model_detail', { modelId: 2 }],
+    ['get_folder_tree', { sourceFilter: 'local' }], ['search_catalog', { query }], ['search_catalog', { query }],
+    ['search_catalog', { query, requestAffinity: true }], ['get_model_detail', { modelId: 2 }],
   ]);
 });
 
