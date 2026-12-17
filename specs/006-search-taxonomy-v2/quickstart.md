@@ -1,6 +1,6 @@
-# Collaudo 006 — da eseguire in implementazione
+# Collaudo 006 — Procedura ed evidenze di chiusura
 
-Questa è una procedura, non un verbale di prove superate. Riferimenti: [criteri](spec.md), [stato e indici](data-model.md), [contratto](contracts/search-catalog.md).
+Procedura di collaudo ed evidenze consolidate di chiusura della milestone `006-search-taxonomy-v2`. Riferimenti: [criteri](spec.md), [stato e indici](data-model.md), [contratto](contracts/search-catalog.md).
 
 ## Preparazione e gate
 
@@ -63,3 +63,11 @@ Per riga registrare fase, build, macchina, vista, richiesta, primi 20 id ordinar
 
 - **SC-001**: sui casi con positivi, precisione = positivi distinti nei primi 20 / voci effettive nei primi 20 (zero se vuoto); recupero = positivi distinti ritrovati nei primi 20 / tutti i positivi noti. Medie per richiesta, separatamente per vista. B contro A e C contro A: precisione migliora o resta 100%, recupero non cala. Casi senza positivi fuori dalle medie: 100% zero diretti e nessuna affinità automatica. Mai includere suggerimenti.
 - **SC-005**: per ogni vista in B e C, almeno 95% delle richieste, inclusi esiti vuoti, in meno di 100 ms; obiettivo di scorrimento <16 ms/frame. Riportare anche gli scostamenti, senza compensare una vista con l’altra. Tutte le precedenze, attribuzioni, sequenze e verifiche di integrità delle altre prove devono passare.
+
+## Esito verifiche e chiusura (2026-12-17)
+
+- **Gate automatici WSL2 (`1ef7ee0`, `e3c3cdc`, `35ba431`)**: superati `npm ci`, `cargo fmt --all --check`, `cargo clippy --locked -p meshcatalog-core --all-targets -- -D warnings`, `cargo test --locked -p meshcatalog-core` (`246` superati, `2` ignorati), `npm test` (`90/90`), `npm run build` e `ponytail-review` (rilievo medio su stati di supporto opposti risolto e coperto da test bidirezionale). Confronto automatico `A/B/C` eseguito sul corpus sintetico di `10.466` modelli / `20.929` file (`60` richieste × `2` viste): `Precision@20` `80,27% → 100%` (Modelli) e `80,28% → 100%` (File); `Recall@20` `67,53% → 80,32%` e `68,67% → 80,60%`; parità funzionale `B == C` su `120/120` richieste e `60/60 < 100 ms` nel core.
+- **Gate nativo Windows 11 x64 (`35ba431`, NTFS locale fuori Dropbox `C:\Users\dsupp\MeshCatalog\git`, Node `26.13.0`, MSVC `14.44`, Tauri `2.13.1`)**:
+  - `cargo test --locked --manifest-path src-tauri/Cargo.toml --workspace --target x86_64-pc-windows-msvc` superato sull'intero workspace, inclusi i test nativi di avvio `T034` (`scanner_service.rs`) e il probe WebView2 `thumbnail_webview` (dopo rimozione del manifest di test duplicato in `src-tauri/build.rs`).
+  - `npm run tauri -- dev --target x86_64-pc-windows-msvc -- --locked` validato dall'utente sul catalogo personale reale (SSD + Dropbox *Online-Only*): migrazione schema `11 → 12`, backfill semantico v4 offline da solo SQLite senza blocchi UI, pertinenza ricerche bilingui/studi/supporti confermata, **0 byte** scaricati o idratati sui placeholder Dropbox e **0 mutazioni** alle cartelle sorgente.
+- **Revisione utente**: omessa per decisione esplicita dell'utente la ripetizione manuale in WebView2 della matrice sintetica `A/B/C` (`MeshCatalog-Fixture006` / worktree `MeshCatalog-A`), già verificata programmaticamente su `120/120` query in `T041`, privilegiando la validazione diretta sull'app e sul catalogo reale.

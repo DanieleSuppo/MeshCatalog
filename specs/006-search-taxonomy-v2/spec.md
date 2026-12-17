@@ -4,7 +4,7 @@
 
 **Created**: 2026-12-16
 
-**Status**: Draft
+**Status**: Implemented
 
 **Input**: [Mandato 006](spec_prompt.md) · MeshCatalog M5. Chi cerca «drago» vuole trovare prima i draghi; chi cerca uno studio vuole trovarne le opere senza confondere autore e soggetto.
 
