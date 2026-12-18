@@ -111,7 +111,7 @@ function MeshViewer({ file, preview, onDropboxAuthRequired, onTerminalFailure }:
   if (cancelled) return <><ThumbnailPreview thumb={preview} />
     <button type="button" onClick={() => setCancelled(false)}>Riprova vista 3D</button></>;
   if (!result) return <><ViewerLoading file={file} preview={preview} label="Caricamento geometria…" />
-    {remote && <button type="button" onClick={abort}>Annulla download</button>}</>;
+    <button type="button" onClick={abort}>{remote ? 'Annulla download' : 'Annulla caricamento'}</button></>;
   if ('error' in result) {
     const problem = result.error as MeshConfirmation | null;
     if (problem?.code === 'CONFIRMATION_REQUIRED') {
@@ -124,7 +124,7 @@ function MeshViewer({ file, preview, onDropboxAuthRequired, onTerminalFailure }:
             setResult(undefined);
             setConsent(problem);
           }}>Carica comunque</button>
-          {remote && <button type="button" onClick={abort}>Annulla</button>}
+          <button type="button" onClick={abort}>Annulla</button>
         </div>
       </section>;
     }
@@ -149,33 +149,33 @@ function imageUrl(bytes: ArrayBuffer) {
   // Rust validates the image as JPEG, WebP or PNG. A 3MF filename cannot tell us which.
   const type = data[0] === 0xff && data[1] === 0xd8 ? 'image/jpeg'
     : String.fromCharCode(...data.subarray(8, 12)) === 'WEBP' ? 'image/webp' : 'image/png';
-  const encoded: string[] = [];
-  const chunk = 3 * 8192; // All non-final chunks end on a base64 group boundary.
-  for (let i = 0; i < data.length; i += chunk) {
-    encoded.push(window.btoa(String.fromCharCode(...data.subarray(i, i + chunk))));
-  }
-  return `data:${type};base64,${encoded.join('')}`;
+  return URL.createObjectURL(new Blob([bytes], { type }));
 }
 
 function ImageViewer({ file, preview, caption, onDropboxAuthRequired, onTerminalFailure }: AssetProps & { caption?: string }) {
   const remote = isDropboxRemote(file);
   const [confirmed, setConfirmed] = useState(false);
+  const [cancelled, setCancelled] = useState(false);
   const [sizeBytes, setSizeBytes] = useState(file.sizeBytes);
   const [imageState, setImageState] = useState<'loading' | 'ready' | 'failed'>('loading');
   const [attempt, setAttempt] = useState(0);
   const [result, setResult] = useState<{ src: string } | { error: unknown }>();
   useEffect(() => {
-    if (remote && !confirmed) return;
+    if (cancelled || (remote && !confirmed)) return;
     let current = true;
     let fetching = false;
+    let src: string | undefined;
     const load = async () => {
       const pendingCancel = waitForViewerCancel(file.id);
       if (pendingCancel) await pendingCancel;
       if (!current) return;
-      fetching = remote;
+      fetching = true;
       try {
         const bytes = await load_image_for_viewer(file.id, remote, sizeBytes);
-        if (current) setResult({ src: imageUrl(bytes) });
+        if (current) {
+          src = imageUrl(bytes);
+          setResult({ src });
+        }
       } catch (error) {
         if (!current) return;
         const problem = error as Partial<IpcError> | null;
@@ -187,11 +187,15 @@ function ImageViewer({ file, preview, caption, onDropboxAuthRequired, onTerminal
         }
         setResult({ error });
       }
-      finally { fetching = false; clearViewerProgress(file.id); }
+      finally { fetching = false; if (current) clearViewerProgress(file.id); }
     };
     void load();
-    return () => { current = false; if (fetching) cancelViewerTransfer(file.id); };
-  }, [file.id, file.ext, remote, confirmed, sizeBytes, attempt]);
+    return () => {
+      current = false;
+      if (fetching) cancelViewerTransfer(file.id);
+      if (src) URL.revokeObjectURL(src);
+    };
+  }, [file.id, file.ext, remote, confirmed, cancelled, sizeBytes, attempt]);
   const reset = () => {
     clearViewerProgress(file.id);
     setConfirmed(false);
@@ -199,6 +203,10 @@ function ImageViewer({ file, preview, caption, onDropboxAuthRequired, onTerminal
     setImageState('loading');
     setAttempt(n => n + 1);
   };
+  if (cancelled) return <><ThumbnailPreview thumb={preview} />
+    {caption && <p className="muted">{caption}</p>}
+    <button type="button" onClick={() => setCancelled(false)}>Riprova alta risoluzione</button>
+  </>;
   if (remote && !confirmed) return <><ThumbnailPreview thumb={preview} />
     {caption && <p className="muted">{caption}</p>}
     <div className="remote-fetch-actions"><button type="button" onClick={() => setConfirmed(true)}>Carica alta risoluzione ({formatMegabytes(sizeBytes)})</button></div></>;
@@ -219,7 +227,10 @@ function ImageViewer({ file, preview, caption, onDropboxAuthRequired, onTerminal
     error={{ message: 'Anteprima non disponibile.' }} {...retryImage} />;
   return <>
     {imageState === 'loading' && <ViewerLoading file={file} preview={preview} label="Caricamento immagine…" />}
-    {remote && !result && <button type="button" onClick={reset}>Annulla download</button>}
+    {!result && <button type="button" onClick={() => {
+      reset();
+      if (!remote) setCancelled(true);
+    }}>{remote ? 'Annulla download' : 'Annulla caricamento'}</button>}
     {result && <img className="viewer-image" hidden={imageState !== 'ready'} src={result.src} alt={file.filename}
       onLoad={() => setImageState('ready')} onError={() => setImageState('failed')} />}
     {imageState === 'ready' && caption && <p className="muted">{caption}</p>}

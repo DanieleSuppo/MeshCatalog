@@ -15,7 +15,7 @@ export function userMessage(error: unknown): string {
       CLOUD_PLACEHOLDER_BLOCKED: 'File Online-Only: nessun download avviato.',
       UNSUPPORTED_VIEWER_FORMAT: 'Formato non supportato dal visualizzatore.',
       CONFIRMATION_REQUIRED: 'Conferma richiesta per caricare un file pesante.',
-      MESH_TOO_LARGE_BLOCKED: 'Il file supera il limite del visualizzatore.',
+      MESH_TOO_LARGE_BLOCKED: 'Risorse insufficienti o limite di sicurezza del formato superato.',
       CORRUPT_MESH_OR_ASSET: 'Il file è cambiato, è corrotto o non può essere letto.',
       DROPBOX_AUTH_REQUIRED: 'Riautorizza Dropbox per accedere ai file remoti.',
       DROPBOX_AUTH_FAILED: 'Autorizzazione Dropbox non riuscita. Controlla l’account e riprova.',

@@ -58,7 +58,7 @@ pub enum IpcError {
     UnsupportedViewerFormat,
     #[error("Conferma richiesta per caricare un file pesante.")]
     ConfirmationRequired(String),
-    #[error("Il file supera il limite del visualizzatore.")]
+    #[error("Risorse insufficienti o limite di sicurezza del formato superato.")]
     MeshTooLargeBlocked,
     #[error("Il file è cambiato, è corrotto o non può essere letto.")]
     CorruptMeshOrAsset,

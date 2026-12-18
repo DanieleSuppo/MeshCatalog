@@ -121,6 +121,20 @@ fn glb_nodes_apply_parent_transforms_and_scale_meters_to_mm() {
     assert_eq!(mesh.positions()[0], [-1000., -500., 0.]);
 }
 
+#[test]
+fn glb_rejects_an_empty_position_accessor_without_panicking() {
+    let mut bytes = glb_fixture();
+    let field = bytes
+        .windows(b"\"count\":3".len())
+        .position(|part| part == b"\"count\":3")
+        .unwrap();
+    bytes[field + b"\"count\":".len()] = b'0';
+    assert!(matches!(
+        parse_mesh("glb", &bytes, 10),
+        Err(MeshError::Corrupt)
+    ));
+}
+
 fn three_mf_fixture() -> Vec<u8> {
     let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
     let main = br#"<model unit="centimeter" xmlns:p="urn:model"><resources><object id="1"><components><component objectid="8" p:path="/3D/Objects/part.model" transform="2 0 0 0 1 0 0 0 1 1 0 0"/></components></object></resources><build><item objectid="1" transform="1 0 0 0 3 0 0 0 1 0 5 0"/></build></model>"#;

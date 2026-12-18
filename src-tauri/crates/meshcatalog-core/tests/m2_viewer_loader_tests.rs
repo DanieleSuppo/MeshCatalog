@@ -115,21 +115,18 @@ fn resident_and_zip_meshes_have_identical_framing_and_write_no_sidecars() {
 }
 
 #[test]
-fn viewer_blocks_nonresident_and_hard_limits_and_confirms_soft_limits_before_read() {
+fn viewer_blocks_nonresident_and_confirms_large_meshes_before_read() {
     let f = Fixture::new();
     let png = png();
     f.file("images/photo.png", &png);
     f.file("images/online.png", &png);
     f.file("online.obj", OBJ);
-    for (filename, size) in [
-        ("ask.obj", (1 << 30) + 1),
-        ("blocked.obj", (2 << 30) + 1),
-        ("images/big.png", 52_428_801),
-    ] {
-        fs::File::create(f.root.join(filename))
-            .unwrap()
-            .set_len(size)
-            .unwrap();
+    let large_meshes = [
+        ("ask.obj", (1_i64 << 30) + 1),
+        ("large.obj", (2_i64 << 30) + 1),
+    ];
+    for (filename, _) in large_meshes {
+        f.file(filename, OBJ);
     }
     let inspector = MockMetadataInspector::new(["images/online.png", "online.obj"].map(|rel| {
         (
@@ -172,23 +169,25 @@ fn viewer_blocks_nonresident_and_hard_limits_and_confirms_soft_limits_before_rea
         Err(IpcError::CloudPlaceholderBlocked)
     ));
     assert!(matches!(
-        image("big.png"),
-        Err(IpcError::MeshTooLargeBlocked)
-    ));
-    assert!(matches!(
         mesh("online.obj", true),
         Err(IpcError::CloudPlaceholderBlocked)
     ));
-    assert!(matches!(
-        mesh("blocked.obj", true),
-        Err(IpcError::MeshTooLargeBlocked)
-    ));
-    let IpcError::ConfirmationRequired(details) = mesh("ask.obj", false).unwrap_err() else {
-        panic!("missing size confirmation");
-    };
-    let details: serde_json::Value = serde_json::from_str(&details).unwrap();
-    assert_eq!(details["sizeBytes"], (1_u64 << 30) + 1);
-    assert_eq!(details["reason"], "large_size");
+    for (name, size) in large_meshes {
+        f.db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE files SET size_bytes=?2 WHERE filename=?1",
+                rusqlite::params![name, size],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let IpcError::ConfirmationRequired(details) = mesh(name, false).unwrap_err() else {
+            panic!("missing size confirmation");
+        };
+        let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+        assert_eq!(details["sizeBytes"], size);
+        assert_eq!(details["reason"], "large_size");
+    }
 }
 
 #[test]

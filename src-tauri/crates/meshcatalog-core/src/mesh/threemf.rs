@@ -1,6 +1,6 @@
 use std::{
     cell::OnceCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{self, BufRead, BufReader, Cursor, Read},
 };
 
@@ -13,8 +13,8 @@ use tokio_util::sync::CancellationToken;
 use zip::{CompressionMethod, ZipArchive};
 
 use super::{
-    multiply, transform, Matrix, MeshBuilder, MeshError, MeshResult, NormalizedMesh, Vertex,
-    IDENTITY,
+    check_cancel, msh1_layout, multiply, transform, Matrix, MeshBuilder, MeshError, MeshResult,
+    NormalizedMesh, Vertex, IDENTITY,
 };
 use crate::{
     archive::remote_zip::{CheckedEntry, RemoteZip, RemoteZipError},
@@ -49,14 +49,19 @@ struct Instance {
 }
 struct Part {
     scale: f32,
-    objects: BTreeMap<u32, Object>,
+    objects: HashMap<u32, Object>,
     build: Vec<Instance>,
 }
 
 pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
-    let mut zip = ZipArchive::new(Cursor::new(bytes)).map_err(|_| MeshError::Corrupt)?;
+    let cancel = mesh.cancel.clone();
+    check_cancel(cancel.as_ref())?;
+    let zip = ZipArchive::new(Cursor::new(bytes));
+    check_cancel(cancel.as_ref())?;
+    let mut zip = zip.map_err(|_| MeshError::Corrupt)?;
     let mut catalog = Package::default();
     for index in 0..zip.len() {
+        check_cancel(cancel.as_ref())?;
         if !zip
             .name_for_index(index)
             .transpose()
@@ -73,30 +78,36 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
             catalog.add(name.trim_start_matches('/'), index)?;
         }
     }
-    parse_package(catalog, mesh, None, |&index, remaining, parse| {
-        let raw = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
-        if raw.encrypted() {
-            return Err(MeshError::Corrupt);
-        }
-        if !matches!(
-            raw.compression(),
-            CompressionMethod::Stored | CompressionMethod::Deflated
-        ) {
-            return Err(MeshError::Unsupported);
-        }
-        let (size, crc) = (raw.size(), raw.crc32());
-        if size > remaining {
-            return Err(MeshError::TooLarge);
-        }
-        drop(raw);
-        let mut entry =
-            CheckedEntry::new(zip.by_index(index).map_err(|_| MeshError::Corrupt)?, size);
-        parse(&mut entry)?;
-        if !entry.matches(crc) {
-            return Err(MeshError::Corrupt);
-        }
-        Ok(size)
-    })
+    check_cancel(cancel.as_ref())?;
+    parse_package(
+        catalog,
+        mesh,
+        cancel.as_ref(),
+        |&index, remaining, parse| {
+            let raw = zip.by_index_raw(index).map_err(|_| MeshError::Corrupt)?;
+            if raw.encrypted() {
+                return Err(MeshError::Corrupt);
+            }
+            if !matches!(
+                raw.compression(),
+                CompressionMethod::Stored | CompressionMethod::Deflated
+            ) {
+                return Err(MeshError::Unsupported);
+            }
+            let (size, crc) = (raw.size(), raw.crc32());
+            if size > remaining {
+                return Err(MeshError::TooLarge);
+            }
+            drop(raw);
+            let mut entry =
+                CheckedEntry::new(zip.by_index(index).map_err(|_| MeshError::Corrupt)?, size);
+            parse(&mut entry)?;
+            if !entry.matches(crc) {
+                return Err(MeshError::Corrupt);
+            }
+            Ok(size)
+        },
+    )
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -131,9 +142,11 @@ pub(super) fn parse_remote_three_mf_with_builder(
     mut mesh: MeshBuilder,
     cancel: &CancellationToken,
 ) -> Result<NormalizedMesh, RemoteMeshError> {
-    let entries = zip.inspect()?;
+    let viewer_cancel = mesh.cancel.as_ref().map(|_| cancel);
+    let entries = zip.inspect_with_cancel(viewer_cancel)?;
     let mut catalog = Package::default();
     for entry in &entries {
+        check_cancel(viewer_cancel)?;
         if !entry.has_backslash && is_package_entry(&entry.path) {
             catalog.add(&entry.path, entry)?;
         }
@@ -173,9 +186,15 @@ fn is_package_entry(name: &str) -> bool {
 
 fn normalize_path(path: &str) -> MeshResult<String> {
     let mut normalized = String::new();
+    normalized
+        .try_reserve_exact(path.len())
+        .map_err(|_| MeshError::TooLarge)?;
     for segment in path.split('/') {
         let mut bytes = segment.bytes();
         let mut decoded = Vec::new();
+        decoded
+            .try_reserve_exact(segment.len())
+            .map_err(|_| MeshError::TooLarge)?;
         while let Some(byte) = bytes.next() {
             let byte = if byte == b'%' {
                 let mut digit = || {
@@ -329,6 +348,7 @@ fn traverse<'a, E: From<MeshError>>(
             continue;
         };
         spend(&mut remaining)?;
+        check_cancel(mesh.cancel.as_ref())?;
         let path = instance.part.as_deref().unwrap_or(frame.path);
         let mut local = instance.matrix;
         for coord in &mut local[3][..3] {
@@ -379,7 +399,7 @@ struct GeometryBudget {
 
 impl GeometryBudget {
     fn new(limit: u64) -> Self {
-        let linear = (limit * 3).max(1024);
+        let linear = limit.saturating_mul(3).clamp(1024, u64::from(u32::MAX));
         Self {
             triangles: 0,
             triangle_limit: limit,
@@ -415,7 +435,7 @@ fn parse_part(
 ) -> MeshResult<Part> {
     let mut part = Part {
         scale: 1.0,
-        objects: BTreeMap::new(),
+        objects: HashMap::new(),
         build: Vec::new(),
     };
     walk_xml(
@@ -448,6 +468,9 @@ fn parse_part(
                 (Some(Node::Resources), b"object") => {
                     spend(&mut budget.records)?;
                     let id = number(element, b"id")?;
+                    part.objects
+                        .try_reserve(1)
+                        .map_err(|_| MeshError::TooLarge)?;
                     if part.objects.insert(id, Object::default()).is_some() {
                         return Err(MeshError::Corrupt);
                     }
@@ -479,6 +502,7 @@ fn parse_part(
                     if budget.triangles > budget.triangle_limit {
                         return Err(MeshError::TriangleLimit(budget.triangles));
                     }
+                    msh1_layout(budget.triangles.checked_mul(3).ok_or(MeshError::TooLarge)?)?;
                     let indices = [
                         number(element, b"v1")?,
                         number(element, b"v2")?,
@@ -522,7 +546,7 @@ fn parse_part(
 }
 
 fn push<T>(vec: &mut Vec<T>, value: T) -> MeshResult<()> {
-    vec.try_reserve(1).map_err(|_| MeshError::Corrupt)?;
+    vec.try_reserve(1).map_err(|_| MeshError::TooLarge)?;
     vec.push(value);
     Ok(())
 }

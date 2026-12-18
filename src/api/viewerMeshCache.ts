@@ -104,7 +104,7 @@ async function fill(id: number, slot: Slot, remote: boolean) {
   try {
     // Explicit 3D requests pre-authorize the remote fetch (cancellable).
     // Only the large-file confirmation still gates the transfer.
-    slot.fetching = remote;
+    slot.fetching = true;
     const expectedSize = slot.confirmation && confirmationDetails(slot.confirmation, 0).sizeBytes;
     const bytes = await load_mesh_bytes_for_viewer(id, remote, !!slot.confirmation, expectedSize || undefined);
     slot.fetching = false;

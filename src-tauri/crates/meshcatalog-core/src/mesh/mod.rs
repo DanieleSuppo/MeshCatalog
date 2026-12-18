@@ -8,10 +8,10 @@ pub(crate) mod threemf;
 pub mod viewer_loader;
 
 use thiserror::Error;
+use tokio_util::sync::CancellationToken;
 
 pub const AUTOMATIC_TRIANGLE_LIMIT: u64 = 3_000_000;
 const DIRECT_VIEWER_TRIANGLES: u64 = 15_000_000;
-pub const MAX_VIEWER_TRIANGLES: u64 = 25_000_000;
 
 #[derive(Debug, Error)]
 pub enum MeshError {
@@ -60,16 +60,14 @@ impl NormalizedMesh {
     }
 
     pub fn msh1_bytes(&self) -> MeshResult<Vec<u8>> {
-        let count = u32::try_from(self.positions.len()).map_err(|_| MeshError::Corrupt)?;
-        let bytes = self
-            .positions
-            .len()
-            .checked_mul(24)
-            .and_then(|n| n.checked_add(28))
-            .ok_or(MeshError::Corrupt)?;
+        self.encode_msh1(None)
+    }
+
+    fn encode_msh1(&self, cancel: Option<&CancellationToken>) -> MeshResult<Vec<u8>> {
+        let (count, bytes) = msh1_layout(self.positions.len() as u64)?;
         let mut out = Vec::new();
         out.try_reserve_exact(bytes)
-            .map_err(|_| MeshError::Corrupt)?;
+            .map_err(|_| MeshError::TooLarge)?;
         out.extend(b"MSH1");
         out.extend(1_u32.to_le_bytes());
         out.extend(self.triangle_count().to_le_bytes());
@@ -77,11 +75,33 @@ impl NormalizedMesh {
             out.extend(value.to_le_bytes());
         }
         out.extend(count.to_le_bytes());
-        for value in self.positions.iter().chain(&self.normals).flatten() {
-            out.extend(value.to_le_bytes());
+        for (index, vertex) in self.positions.iter().chain(&self.normals).enumerate() {
+            if index & 0xFFFF == 0 {
+                check_cancel(cancel)?;
+            }
+            for value in vertex {
+                out.extend(value.to_le_bytes());
+            }
         }
         Ok(out)
     }
+}
+
+fn msh1_layout(vertices: u64) -> MeshResult<(u32, usize)> {
+    let count = u32::try_from(vertices).map_err(|_| MeshError::TooLarge)?;
+    let size = usize::try_from(count)
+        .ok()
+        .and_then(|n| n.checked_mul(24)?.checked_add(28))
+        .filter(|&n| n <= isize::MAX as usize)
+        .ok_or(MeshError::TooLarge)?;
+    Ok((count, size))
+}
+
+fn check_cancel(cancel: Option<&CancellationToken>) -> MeshResult<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(MeshError::Cancelled);
+    }
+    Ok(())
 }
 
 pub fn is_mesh_ext(ext: &str) -> bool {
@@ -136,7 +156,7 @@ impl MeshBuilder {
         Self {
             positions: Vec::new(),
             normals: Vec::new(),
-            limit: limit.min(MAX_VIEWER_TRIANGLES),
+            limit,
             confirmation_limit: None,
             confirmation_count: None,
             triangles: 0,
@@ -149,7 +169,7 @@ impl MeshBuilder {
     fn for_viewer(confirmed: bool) -> Self {
         Self {
             confirmation_limit: (!confirmed).then_some(DIRECT_VIEWER_TRIANGLES),
-            ..Self::new(MAX_VIEWER_TRIANGLES)
+            ..Self::new(u64::MAX)
         }
     }
 
@@ -182,8 +202,9 @@ impl MeshBuilder {
         if total > self.limit {
             return Err(MeshError::TriangleLimit(total));
         }
+        msh1_layout(total.checked_mul(3).ok_or(MeshError::TooLarge)?)?;
         if self.confirmation_limit.is_some_and(|limit| total > limit) {
-            // Continue checking the hard limit, but don't keep geometry without consent.
+            // Count the remaining faces without retaining geometry before consent.
             if self.confirmation_count.is_none() {
                 self.positions = Vec::new();
                 self.normals = Vec::new();
@@ -197,13 +218,7 @@ impl MeshBuilder {
         self.budget(1)?;
         self.triangles += 1;
         if self.triangles & 0xFFFF == 0 {
-            if self
-                .cancel
-                .as_ref()
-                .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
-            {
-                return Err(MeshError::Cancelled);
-            }
+            check_cancel(self.cancel.as_ref())?;
             if self.confirmation_count.is_none() {
                 if let Some(progress) = &self.progress {
                     progress(self.triangles, self.expected_triangles);
@@ -234,10 +249,10 @@ impl MeshBuilder {
         }
         self.positions
             .try_reserve(3)
-            .map_err(|_| MeshError::Corrupt)?;
+            .map_err(|_| MeshError::TooLarge)?;
         self.normals
             .try_reserve(3)
-            .map_err(|_| MeshError::Corrupt)?;
+            .map_err(|_| MeshError::TooLarge)?;
         self.positions.extend(positions);
         self.normals.extend([cross.map(|n| (n / len) as f32); 3]);
         Ok(())
@@ -252,7 +267,10 @@ impl MeshBuilder {
         }
         let mut lo = *self.positions.first().ok_or(MeshError::Corrupt)?;
         let mut hi = lo;
-        for vertex in &self.positions {
+        for (index, vertex) in self.positions.iter().enumerate() {
+            if index & 0xFFFF == 0 {
+                check_cancel(self.cancel.as_ref())?;
+            }
             for i in 0..3 {
                 lo[i] = lo[i].min(vertex[i]);
                 hi[i] = hi[i].max(vertex[i]);
@@ -263,7 +281,10 @@ impl MeshBuilder {
             return Err(MeshError::Corrupt);
         }
         let center: Vertex = std::array::from_fn(|i| lo[i].midpoint(hi[i]));
-        for vertex in &mut self.positions {
+        for (index, vertex) in self.positions.iter_mut().enumerate() {
+            if index & 0xFFFF == 0 {
+                check_cancel(self.cancel.as_ref())?;
+            }
             for i in 0..3 {
                 vertex[i] -= center[i];
             }
@@ -305,25 +326,28 @@ mod viewer_budget_tests {
     use super::*;
 
     #[test]
-    fn bounds_are_inclusive_and_confirmation_never_bypasses_the_hard_cap() {
+    fn viewer_confirms_above_the_direct_limit_without_the_old_cap() {
         let mut direct = MeshBuilder::for_viewer(false);
         assert!(direct.budget(15_000_000).is_ok());
         assert_eq!(direct.confirmation_count, None);
         assert!(direct.budget(15_000_001).is_ok());
         assert_eq!(direct.confirmation_count, Some(15_000_001));
-        assert!(direct.budget(25_000_000).is_ok());
-        assert_eq!(direct.confirmation_count, Some(25_000_000));
-        assert!(matches!(
-            direct.budget(25_000_001),
-            Err(MeshError::TriangleLimit(25_000_001))
-        ));
+        assert!(direct.budget(25_000_001).is_ok());
+        assert_eq!(direct.confirmation_count, Some(25_000_001));
 
         let mut confirmed = MeshBuilder::for_viewer(true);
-        assert!(confirmed.budget(25_000_000).is_ok());
+        assert!(confirmed.budget(25_000_001).is_ok());
         assert_eq!(confirmed.confirmation_count, None);
+    }
+
+    #[test]
+    fn viewer_rejects_an_unrepresentable_vertex_count_without_allocating() {
+        let mut confirmed = MeshBuilder::for_viewer(true);
+        let fits = u64::from(u32::MAX).min(((isize::MAX as usize - 28) / 24) as u64) / 3;
+        assert!(confirmed.budget(fits).is_ok());
         assert!(matches!(
-            confirmed.budget(25_000_001),
-            Err(MeshError::TriangleLimit(25_000_001))
+            confirmed.budget(fits + 1),
+            Err(MeshError::TooLarge)
         ));
     }
 

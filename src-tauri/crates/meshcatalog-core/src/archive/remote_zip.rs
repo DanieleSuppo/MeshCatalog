@@ -6,9 +6,12 @@ use std::{
 };
 
 use flate2::bufread::DeflateDecoder;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    db::assets::read_bounded, dropbox::RemoteRangeReader, error::IpcError,
+    db::assets::{read_bounded, read_bounded_with_progress},
+    dropbox::RemoteRangeReader,
+    error::IpcError,
     scanner::exclusions::is_excluded,
 };
 
@@ -131,7 +134,10 @@ impl<'a> RemoteZip<'a> {
         if transfer == end - start {
             return self.fetch(start..end).map(Cow::Owned);
         }
-        let mut output = Vec::with_capacity((end - start) as usize);
+        let mut output = Vec::new();
+        output
+            .try_reserve_exact(usize::try_from(end - start).map_err(|_| CORRUPT)?)
+            .map_err(|_| CORRUPT)?;
         let mut position = start;
         for gap in gaps {
             self.copy_cached(&mut output, position, gap.start);
@@ -191,32 +197,30 @@ impl<'a> RemoteZip<'a> {
             self.remember(Window {
                 offset: start,
                 bytes,
-            });
+            })?;
         }
         Ok(())
     }
 
-    fn remember(&mut self, mut window: Window) {
+    fn remember(&mut self, mut window: Window) -> Result<()> {
         let index = self.windows.partition_point(|w| w.end() <= window.offset);
         if let Some(previous) = self.windows.get(index).filter(|w| w.offset < window.offset) {
             if previous.end() >= window.end() {
-                return;
+                return Ok(());
             }
             let overlap = (previous.end() - window.offset) as usize;
-            self.windows[index]
-                .bytes
-                .extend_from_slice(&window.bytes[overlap..]);
+            append(&mut self.windows[index].bytes, &window.bytes[overlap..])?;
         } else {
             while let Some(next) = self.windows.get(index).filter(|w| w.offset < window.end()) {
                 if next.end() > window.end() {
-                    window
-                        .bytes
-                        .extend_from_slice(&next.bytes[(window.end() - next.offset) as usize..]);
+                    let overlap = (window.end() - next.offset) as usize;
+                    append(&mut window.bytes, &next.bytes[overlap..])?;
                 }
                 self.windows.remove(index);
             }
+            self.windows.try_reserve(1).map_err(|_| CORRUPT)?;
             self.windows.insert(index, window);
-            return;
+            return Ok(());
         }
         while index + 1 < self.windows.len()
             && self.windows[index + 1].offset < self.windows[index].end()
@@ -224,16 +228,27 @@ impl<'a> RemoteZip<'a> {
             let next = self.windows.remove(index + 1);
             let current = &mut self.windows[index];
             let overlap = (current.end() - next.offset) as usize;
-            current
-                .bytes
-                .extend_from_slice(next.bytes.get(overlap..).unwrap_or_default());
+            append(
+                &mut current.bytes,
+                next.bytes.get(overlap..).unwrap_or_default(),
+            )?;
         }
+        Ok(())
     }
 
     pub fn inspect(&mut self) -> Result<Vec<RemoteZipEntry>> {
+        self.inspect_with_cancel(None)
+    }
+
+    pub(crate) fn inspect_with_cancel(
+        &mut self,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<Vec<RemoteZipEntry>> {
+        check_directory_cancel(cancel)?;
         let len = self.reader.content_len();
         let tail_offset = len.saturating_sub(TAIL);
         self.cache(tail_offset, len)?;
+        check_directory_cancel(cancel)?;
         let tail = self.read(tail_offset, len)?;
         let (eocd, locator) = (0..=tail.len().checked_sub(22).ok_or(CORRUPT)?)
             .rev()
@@ -323,9 +338,10 @@ impl<'a> RemoteZip<'a> {
                 RemoteZipError::DirectoryTooLarge
             });
         }
+        check_directory_cancel(cancel)?;
         self.cache(offset, end)?;
         let cd = self.read(offset, end)?;
-        parse_directory(&cd, count, offset)
+        parse_directory(&cd, count, offset, cancel)
     }
 
     pub fn extract(&mut self, entry: &RemoteZipEntry, max_bytes: u64) -> Result<Vec<u8>> {
@@ -366,32 +382,18 @@ impl<'a> RemoteZip<'a> {
         // Automatic Pass 3 shares this reader and must not prefetch against its Range budget.
         // For the viewer, include the header and filename in the first payload request.
         let first_len = if self.stream_window == VIEWER_WINDOW {
-            30 + u64::from(entry.name_len) + entry.compressed_size
+            (30 + u64::from(entry.name_len)).saturating_add(entry.compressed_size)
         } else {
             30
         };
-        let first_end = entry
-            .offset
-            .checked_add(first_len)
-            .ok_or(CORRUPT)?
-            .min(entry.directory_offset);
-        let first_end = self.stream_end(entry.offset, first_end, 30);
-        let mut window = self.read(entry.offset, first_end)?.into_owned();
-        let header_len = local_header_len(&window, entry.method)?;
-        let start = entry.offset.checked_add(header_len as u64).ok_or(CORRUPT)?;
-        let end = start
-            .checked_add(entry.compressed_size)
-            .filter(|&end| end <= entry.directory_offset)
-            .ok_or(CORRUPT)?;
-        window.truncate((end - entry.offset) as usize);
-        let mut input = EntryRange {
-            zip: self,
-            offset: first_end.max(start),
-            end,
-            consumed: header_len.min(window.len()),
-            window,
-            error: None,
-        };
+        let (mut input, _) = self.member_input(
+            entry.offset,
+            first_len,
+            entry.directory_offset,
+            entry.compressed_size,
+            entry.method,
+            false,
+        )?;
         let result = if entry.method == 0 {
             parse_verified(&mut input, entry, parse)
         } else {
@@ -402,6 +404,128 @@ impl<'a> RemoteZip<'a> {
             Some(error) => Err(error.into()),
             None => result,
         }
+    }
+
+    pub(crate) fn extract_viewer(
+        &mut self,
+        entry: &RemoteZipEntry,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        self.stream_entry(entry, u64::MAX, |source| {
+            Ok(read_bounded_with_progress(
+                source,
+                entry.size,
+                u64::MAX,
+                Some(cancel),
+                |_| {},
+            )?)
+        })
+    }
+
+    pub(crate) fn extract_viewer_at(
+        &mut self,
+        offset: u64,
+        compressed: u64,
+        method: u16,
+        size: u64,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<u8>> {
+        check_member(method, compressed, Some(size), u64::MAX)?;
+        let limit = self.reader.content_len();
+        let (mut input, header) = self.member_input(
+            offset,
+            compressed.saturating_add(542),
+            limit,
+            compressed,
+            method,
+            true,
+        )?;
+        if header.is_some_and(|(declared, _)| declared != size) {
+            return Err(CORRUPT);
+        }
+        let end = input.end;
+        let read = |source: &mut dyn Read| -> Result<_> {
+            let mut checked = CheckedEntry::new(source, size);
+            let bytes =
+                read_bounded_with_progress(&mut checked, size, u64::MAX, Some(cancel), |_| {})?;
+            Ok((bytes, checked.crc.finalize()))
+        };
+        let bytes = if method == 0 {
+            read(&mut input)
+        } else {
+            read(&mut DeflateDecoder::new(&mut input))
+        };
+        if let Some(error) = input.error {
+            return Err(error);
+        }
+        let (bytes, crc) = bytes?;
+        if let Some((_, expected)) = header {
+            if expected != crc {
+                return Err(CORRUPT);
+            }
+        } else {
+            let descriptor = self.read(end, end.saturating_add(24).min(limit))?;
+            verify_descriptor(&descriptor, compressed, size, crc)?;
+        }
+        Ok(bytes)
+    }
+
+    fn member_input(
+        &mut self,
+        offset: u64,
+        first_len: u64,
+        limit: u64,
+        compressed: u64,
+        method: u16,
+        read_header: bool,
+    ) -> Result<(EntryRange<'_, 'a>, Option<(u64, u32)>)> {
+        if offset
+            .checked_add(30)
+            .and_then(|n| n.checked_add(compressed))
+            .is_none_or(|n| n > limit)
+        {
+            return Err(CORRUPT);
+        }
+        let first_end = self.stream_end(offset, offset.saturating_add(first_len).min(limit), 30);
+        let mut window = owned(self.read(offset, first_end)?)?;
+        let header_len = local_header_len(&window, method)?;
+        let start = offset.checked_add(header_len as u64).ok_or(CORRUPT)?;
+        let end = start
+            .checked_add(compressed)
+            .filter(|&n| n <= limit)
+            .ok_or(CORRUPT)?;
+        let header = if read_header && u16_at(&window, 6) & 8 == 0 {
+            if header_len > window.len() {
+                append(&mut window, &self.read(first_end, start)?)?;
+            }
+            let (size, declared, crc) = header_sizes_crc(&window[..header_len])?;
+            if declared != compressed {
+                return Err(CORRUPT);
+            }
+            Some((size, crc))
+        } else {
+            None
+        };
+        let payload_end = usize::try_from(end - offset).unwrap_or(usize::MAX);
+        // Small lookahead preserves the descriptor without downloading the same bytes twice.
+        if read_header && header.is_none() && payload_end < window.len() {
+            let mut bytes = Vec::new();
+            append(&mut bytes, &window[payload_end..])?;
+            self.remember(Window { offset: end, bytes })?;
+        }
+        window.truncate(payload_end);
+        let consumed = header_len.min(window.len());
+        Ok((
+            EntryRange {
+                zip: self,
+                offset: first_end.max(start),
+                end,
+                consumed,
+                window,
+                error: None,
+            },
+            header,
+        ))
     }
 
     pub(crate) fn extract_at(
@@ -433,51 +557,77 @@ impl<'a> RemoteZip<'a> {
             .filter(|&end| end <= limit)
             .ok_or(CORRUPT)?;
         if end > first_end {
-            let mut owned = window.into_owned();
-            owned.extend_from_slice(&self.read(first_end, end)?);
-            window = Cow::Owned(owned);
+            let mut bytes = owned(window)?;
+            append(&mut bytes, &self.read(first_end, end)?)?;
+            window = Cow::Owned(bytes);
         }
-        let payload_end = header + compressed_size as usize;
-        let payload = &window[header..payload_end];
+        let payload_end = usize::try_from(end - offset).map_err(|_| CORRUPT)?;
+        let payload = window.get(header..payload_end).ok_or(CORRUPT)?;
         let expected = if expected.is_some() || u16_at(&window, 6) & 8 != 0 {
             expected // Data descriptors can leave zeroes in the local header.
         } else {
-            let len = u32_at(&window, 22);
-            let len = if len == u32::MAX {
-                let extra_start = 30 + usize::from(u16_at(&window, 26));
-                zip64_value(&mut zip64_extra(&window[extra_start..header])?, len)?
-            } else {
-                u64::from(len)
-            };
-            Some((len, u32_at(&window, 14)))
+            let (size, _, crc) = header_sizes_crc(&window[..header])?;
+            Some((size, crc))
         };
-        let mut verify_padding = false;
         let bytes = if method == 0 {
             decode(payload, expected, max_bytes)?
         } else {
-            let mut decoder = DeflateDecoder::new(payload);
-            let bytes = decode(&mut decoder, expected, max_bytes)?;
-            verify_padding = expected.is_none() && decoder.total_in() < compressed_size;
-            bytes
+            decode(DeflateDecoder::new(payload), expected, max_bytes)?
         };
         // Reuse padding that may be the beginning of another member; retain no raw payload.
         if payload_end < window.len() && matches!(window, Cow::Owned(_)) {
-            let bytes = window[payload_end..].to_vec();
-            self.remember(Window { offset: end, bytes });
+            let bytes = owned(Cow::Borrowed(&window[payload_end..]))?;
+            self.remember(Window { offset: end, bytes })?;
         }
-        if verify_padding {
+        if expected.is_none() {
             // Stored member coordinates lack the directory CRC. Verify the
             // descriptor after the payload before accepting alignment bytes.
             let descriptor = self.read(end, end.saturating_add(24).min(limit))?;
-            verify_descriptor(&descriptor, compressed_size, &bytes)?;
+            verify_descriptor(
+                &descriptor,
+                compressed_size,
+                bytes.len() as u64,
+                crc32fast::hash(&bytes),
+            )?;
         }
         Ok(bytes)
     }
 }
 
-fn verify_descriptor(data: &[u8], compressed: u64, bytes: &[u8]) -> Result<()> {
-    let crc = crc32fast::hash(bytes);
-    let size = bytes.len() as u64;
+fn append(out: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    out.try_reserve(bytes.len()).map_err(|_| CORRUPT)?;
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn owned(bytes: Cow<'_, [u8]>) -> Result<Vec<u8>> {
+    match bytes {
+        Cow::Owned(bytes) => Ok(bytes),
+        Cow::Borrowed(bytes) => {
+            let mut out = Vec::new();
+            append(&mut out, bytes)?;
+            Ok(out)
+        }
+    }
+}
+
+fn header_sizes_crc(header: &[u8]) -> Result<(u64, u64, u32)> {
+    let size = u32_at(header, 22);
+    let compressed = u32_at(header, 18);
+    let mut extra = if size == u32::MAX || compressed == u32::MAX {
+        let extra_start = 30 + usize::from(u16_at(header, 26));
+        zip64_extra(&header[extra_start..])?
+    } else {
+        &[]
+    };
+    Ok((
+        zip64_value(&mut extra, size)?,
+        zip64_value(&mut extra, compressed)?,
+        u32_at(header, 14),
+    ))
+}
+
+fn verify_descriptor(data: &[u8], compressed: u64, size: u64, crc: u32) -> Result<()> {
     let matches = |d: &[u8]| {
         d.len() >= 12
             && u32_at(d, 0) == crc
@@ -541,7 +691,10 @@ impl BufRead for EntryRange<'_, '_> {
             self.window = Vec::new();
             let next = self.zip.stream_end(self.offset, self.end, 0);
             self.window = match self.zip.read(self.offset, next) {
-                Ok(bytes) => bytes.into_owned(),
+                Ok(bytes) => owned(bytes).map_err(|error| {
+                    self.error = Some(error);
+                    io::Error::other("ZIP range allocation failed")
+                })?,
                 Err(error) => {
                     self.error = Some(error);
                     return Err(io::Error::other("ZIP range read failed"));
@@ -640,15 +793,20 @@ fn decode(mut reader: impl Read, expected: Option<(u64, u32)>, max: u64) -> Resu
         return Ok(bytes);
     }
     let mut bytes = Vec::new();
-    reader
-        .by_ref()
-        .take(max.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|_| CORRUPT)?;
-    if bytes.len() as u64 > max {
-        return Err(RemoteZipError::EntryTooLarge);
+    let mut chunk = [0; 128 * 1024];
+    loop {
+        let want = (max - bytes.len() as u64)
+            .saturating_add(1)
+            .min(chunk.len() as u64) as usize;
+        let n = reader.read(&mut chunk[..want]).map_err(|_| CORRUPT)?;
+        if n == 0 {
+            return Ok(bytes);
+        }
+        if n as u64 > max - bytes.len() as u64 {
+            return Err(RemoteZipError::EntryTooLarge);
+        }
+        append(&mut bytes, &chunk[..n])?;
     }
-    Ok(bytes)
 }
 
 fn u16_at(b: &[u8], at: usize) -> u16 {
@@ -701,13 +859,22 @@ fn entry_name(name: &[u8], utf8: bool) -> Result<String> {
         .collect())
 }
 
+fn check_directory_cancel(cancel: Option<&CancellationToken>) -> Result<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(IpcError::InternalError.into());
+    }
+    Ok(())
+}
+
 fn parse_directory(
     mut cd: &[u8],
     count: u64,
     directory_offset: u64,
+    cancel: Option<&CancellationToken>,
 ) -> Result<Vec<RemoteZipEntry>> {
     let mut entries = Vec::new();
     for _ in 0..count {
+        check_directory_cancel(cancel)?;
         let (header, rest) = cd.split_at_checked(46).ok_or(CORRUPT)?;
         if !header.starts_with(b"PK\x01\x02")
             || u16_at(header, 8) & 1 != 0
@@ -762,6 +929,7 @@ fn parse_directory(
         {
             continue;
         }
+        entries.try_reserve(1).map_err(|_| CORRUPT)?;
         entries.push(RemoteZipEntry {
             path,
             size,
@@ -783,5 +951,6 @@ fn parse_directory(
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     entries.dedup_by(|a, b| a.path == b.path);
+    check_directory_cancel(cancel)?;
     Ok(entries)
 }

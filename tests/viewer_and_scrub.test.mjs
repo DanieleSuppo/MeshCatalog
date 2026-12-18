@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { resolveObjectURL } from 'node:buffer';
 import { after, before, test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { createSsrTestServer } from './fixtures/viteSsr.mjs';
@@ -16,6 +17,7 @@ let packOnlineOnly = false;
 let zipEntryOnlineOnly = false;
 let unsupportedMeshIds = new Set();
 let imageErrors = new Map();
+let pendingImageBytes;
 let meshOverrides = {};
 let contexts = 0;
 let peakContexts = 0;
@@ -63,7 +65,7 @@ before(async () => {
       if (meshBlocked) throw { code: 'CLOUD_PLACEHOLDER_BLOCKED', message: 'Online-Only' };
       if (meshTooLarge) throw { code: 'MESH_TOO_LARGE_BLOCKED', message: 'Il file supera il limite del visualizzatore.' };
       if (unsupportedMeshIds.has(args.fileId)) throw { code: 'UNSUPPORTED_VIEWER_FORMAT', message: 'Formato non supportato dal visualizzatore.' };
-      if (needsConfirmation && !args.confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', message: 'File pesante', details: '{"sizeBytes":1610612736,"triangleCount":20000000,"reason":"large_size"}' };
+      if (needsConfirmation && !args.confirmLarge) throw { code: 'CONFIRMATION_REQUIRED', message: 'File pesante', details: '{"sizeBytes":3221225472,"triangleCount":26000000,"reason":"large_size"}' };
       const buffer = new ArrayBuffer(100);
       const view = new DataView(buffer);
       view.setUint32(0, 0x4d534831);
@@ -78,7 +80,7 @@ before(async () => {
     if (command === 'load_image_for_viewer') {
       if (imageErrors.has(args.fileId)) throw imageErrors.get(args.fileId);
       if (args.fileId === 97) return new Uint8Array([0xff, 0xd8, 0xff, 0xe0]).buffer;
-      return new Uint8Array([137, 80, 78, 71]).buffer;
+      return pendingImageBytes ? pendingImageBytes.promise : new Uint8Array([137, 80, 78, 71]).buffer;
     }
     const result = catalogFixture(command, args);
     if (command === 'get_model_detail') {
@@ -205,11 +207,12 @@ test('Inspector starts in 2D, confirms a heavy mesh and yields the only viewport
   button('Carica vista 3D', $('#inspector')).click();
   pendingBytes = Promise.withResolvers();
   const confirm = await until(() => button('Carica comunque', $('#inspector')), 'Ask for explicit confirmation');
-  assert.match(confirm.closest('section')?.textContent ?? '', /1,5 GiB|1\.5 GiB|GiB/);
-  assert.match(confirm.closest('section')?.textContent ?? '', /20.*triangoli/i);
+  assert.match(confirm.closest('section')?.textContent ?? '', /3 GiB/);
+  assert.match(confirm.closest('section')?.textContent ?? '', /26.*triangoli/i);
   confirm.click();
   const loading = await until(() => $('#inspector .viewer-loading[role=status]'), 'Geometry loading panel');
   assert.match(loading.textContent, /Caricamento geometria…1 KiB/);
+  assert.ok(button('Annulla caricamento', $('#inspector')), 'Resident mesh stays cancellable after consent');
   assert.equal(loading.querySelector('.viewer-spinner').getAttribute('aria-hidden'), 'true');
   assert.match(loading.querySelector('.thumbnail').style.backgroundImage, /mcthumb\.localhost\/42/);
   pendingBytes.resolve(); pendingBytes = undefined;
@@ -379,7 +382,7 @@ test('QuickLook keeps the thumbnail with a locally dismissible 3D error', async 
     await until(() => $('#inspector .mesh-metrics'), 'Load pack detail');
     spaceOnSelectedCard();
     const alert = await until(() => $('dialog [role=alert]'), 'QuickLook shows the block inline');
-    assert.match(alert.textContent, /supera il limite/i);
+    assert.match(alert.textContent, /limite di sicurezza/i);
     assert.match($('dialog .thumbnail')?.style.backgroundImage ?? '', /mcthumb\.localhost\/42/);
     (await until(() => button('Chiudi avviso', $('dialog')), 'Dismiss locally')).click();
     await until(() => button('Riprova vista 3D', $('dialog')), 'Retry stays in the dialog');
@@ -399,7 +402,7 @@ test('Inspector routes 3D terminal failures to the notice center and restores 2D
     (await until(() => button('Astrolabio 0', $('main')), 'Select pack')).click();
     (await until(() => button('Carica vista 3D', $('#inspector')), 'Open 3D')).click();
     const center = await until(() => $('.scan-notice-center'), 'Failure reaches the notice center');
-    assert.match(center.textContent, /supera il limite/i);
+    assert.match(center.textContent, /limite di sicurezza/i);
     assert.ok(center.textContent.includes('02 - Resina/disco.stl'), 'Notice identifies the containing directory');
     assert.ok(center.textContent.includes('Atelier'), 'Notice carries the source name');
     assert.ok(button('Carica vista 3D', $('#inspector')), 'Inspector restores the 2D toggle');
@@ -428,7 +431,8 @@ test('Space opens standalone 2D with no model detail IPC and never loads Online-
   await until(() => $('#inspector[data-selected="true"]'), 'Select standalone file');
   assert.equal(key(document.body, ' ').defaultPrevented, true);
   const image = await until(() => $('dialog img'), 'Loads the original 2D image');
-  assert.match(image.getAttribute('src'), /^data:image\/png;base64,/);
+  const src = image.getAttribute('src');
+  assert.equal(resolveObjectURL(src)?.type, 'image/png');
   assert.equal(image.hidden, true);
   assert.match($('dialog .viewer-loading[role=status]').textContent, /Caricamento immagine…1 KiB/);
   image.dispatchEvent(new window.Event('load'));
@@ -437,6 +441,7 @@ test('Space opens standalone 2D with no model detail IPC and never loads Online-
   assert.equal(calls.filter(([name]) => name === 'get_model_detail').length, detailsBefore);
   key($('dialog'), ' ');
   await until(() => !$('dialog'), 'Space closes QuickLook');
+  assert.equal(resolveObjectURL(src), undefined, 'Closing releases the original bytes');
   const loadsBefore = calls.filter(([name]) => name.startsWith('load_')).length;
   imageOnlineOnly = true;
   await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
@@ -449,6 +454,40 @@ test('Space opens standalone 2D with no model detail IPC and never loads Online-
   assert.equal(contexts, 0);
   key($('dialog'), 'Escape');
   await until(() => !$('dialog'), 'Close QuickLook');
+});
+
+test('resident image cancellation stops until explicit retry, and closing cancels the retry', async () => {
+  imageOnlineOnly = false;
+  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
+  const card = await until(() => $('main article:not(:has(.cloud-badge))'), 'Resident image card');
+  card.click();
+  await until(() => $('#inspector[data-selected="true"]'), 'Select resident image');
+  const before = calls.length;
+  const first = pendingImageBytes = Promise.withResolvers();
+  const reads = () => calls.slice(before).filter(([name]) => name === 'load_image_for_viewer');
+  const cancels = () => calls.slice(before).filter(([name, args]) => name === 'cancel_viewer_fetch' && args.fileId === reads()[0]?.[1].fileId);
+  try {
+    key(document.body, ' ');
+    await until(() => reads().length === 1, 'Open resident image');
+    const cancel = await until(() => button('Annulla caricamento', $('dialog')), 'Resident image cancel button');
+    cancel.click();
+    await until(() => cancels().length === 1, 'Cancel resident image IPC');
+    first.resolve(new Uint8Array([137, 80, 78, 71]).buffer);
+    const retry = await until(() => button('Riprova alta risoluzione', $('dialog')), 'Explicit retry');
+    assert.equal(reads().length, 1, 'Cancellation does not restart the local read');
+    assert.equal($('dialog img'), null, 'Late bytes are ignored');
+    pendingImageBytes = Promise.withResolvers();
+    retry.click();
+    await until(() => reads().length === 2, 'Retry resident image');
+    key($('dialog'), 'Escape');
+    await until(() => !$('dialog'), 'Close during retry');
+    await until(() => cancels().length === 2, 'Closing cancels the pending resident image IPC');
+  } finally {
+    first.resolve(new ArrayBuffer(0));
+    pendingImageBytes?.resolve(new ArrayBuffer(0));
+    pendingImageBytes = undefined;
+    if ($('dialog')) key($('dialog'), 'Escape');
+  }
 });
 
 test('Space on unselected image card selects without QuickLook or double toggle', async () => {
@@ -547,7 +586,7 @@ test('sliced .gcode.3mf hides 3D controls and opens 2D plate preview in QuickLoo
   await until(() => button('Apri QuickLook', $('#inspector')) && !button('Carica vista 3D', $('#inspector')), 'Inspector hides 3D button for sliced .gcode.3mf');
   button('Apri QuickLook', $('#inspector')).click();
   const image = await until(() => $('dialog img.viewer-image'), 'QuickLook loads 2D plate preview');
-  assert.match(image.getAttribute('src'), /^data:image\/jpeg;base64,/);
+  assert.equal(resolveObjectURL(image.getAttribute('src'))?.type, 'image/jpeg');
   image.dispatchEvent(new window.Event('load'));
   await until(() => !image.hidden && $('dialog p.muted')?.textContent.includes('Piastra G-code affettata'), 'Shows neutral 2D plate caption');
   assert.equal($('dialog [role="alert"]'), null);

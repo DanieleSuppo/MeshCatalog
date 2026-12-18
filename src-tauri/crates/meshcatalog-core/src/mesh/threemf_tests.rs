@@ -41,11 +41,14 @@ fn remote(bytes: Vec<u8>) -> Result<NormalizedMesh, RemoteMeshError> {
 }
 
 #[test]
-fn unwelded_vertices_use_the_hard_limit_before_viewer_confirmation() {
+fn unwelded_vertices_keep_the_automatic_budget_but_drop_the_old_viewer_cap() {
     let mut mesh = MeshBuilder::for_viewer(false);
     let budget = GeometryBudget::new(mesh.limit);
-    assert_eq!(budget.vertices, 75_000_000);
-    assert_eq!(budget.triangle_limit, 25_000_000);
+    assert_eq!(budget.vertices, u64::from(u32::MAX));
+    assert!(budget.triangle_limit > 25_000_000);
+    let automatic = GeometryBudget::new(super::super::AUTOMATIC_TRIANGLE_LIMIT);
+    assert_eq!(automatic.vertices, 9_000_000);
+    assert_eq!(automatic.triangle_limit, 3_000_000);
     mesh.budget(15_000_001).unwrap();
     assert!(matches!(
         mesh.finish(),
@@ -91,28 +94,50 @@ fn aligned_deflate_with_a_data_descriptor_checks_the_trailing_crc() {
     use flate2::{write::DeflateEncoder, Compression};
     let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
     encoder.write_all(b"image").unwrap();
-    let mut payload = encoder.finish().unwrap();
-    payload.extend([0; 8]);
-    let size = payload.len() as u64;
-    for signed in [false, true] {
-        let mut bytes = vec![0; 30];
-        bytes[..4].copy_from_slice(b"PK\x03\x04");
-        bytes[6] = 8;
-        bytes[8] = 8;
-        bytes.extend(&payload);
-        if signed {
-            bytes.extend(b"PK\x07\x08");
+    let payload = encoder.finish().unwrap();
+    for padding in [0, 8] {
+        let mut payload = payload.clone();
+        payload.resize(payload.len() + padding, 0);
+        let size = payload.len() as u64;
+        for signed in [false, true] {
+            let mut bytes = vec![0; 30];
+            bytes[..4].copy_from_slice(b"PK\x03\x04");
+            bytes[6] = 8;
+            bytes[8] = 8;
+            bytes.extend(&payload);
+            if signed {
+                bytes.extend(b"PK\x07\x08");
+            }
+            let crc = bytes.len();
+            bytes.extend(crc32fast::hash(b"image").to_le_bytes());
+            bytes.extend((size as u32).to_le_bytes());
+            bytes.extend(5u32.to_le_bytes());
+            let extract =
+                |bytes| RemoteZip::for_indexing(&Ranges(bytes)).extract_at(0, size, 8, 5, None);
+            assert_eq!(extract(bytes.clone()).unwrap(), b"image");
+            bytes[crc] ^= 1;
+            assert!(extract(bytes).is_err());
         }
-        let crc = bytes.len();
-        bytes.extend(crc32fast::hash(b"image").to_le_bytes());
-        bytes.extend((size as u32).to_le_bytes());
-        bytes.extend(5u32.to_le_bytes());
-        let extract =
-            |bytes| RemoteZip::for_indexing(&Ranges(bytes)).extract_at(0, size, 8, 5, None);
-        assert_eq!(extract(bytes.clone()).unwrap(), b"image");
-        bytes[crc] ^= 1;
-        assert!(extract(bytes).is_err());
     }
+}
+
+#[test]
+fn viewer_rejects_deflate_missing_its_final_block_even_if_size_and_crc_match() {
+    // A non-final stored DEFLATE block with a complete payload and no following block.
+    let payload = b"\x00\x05\x00\xfa\xffimage";
+    let mut bytes = vec![0; 30];
+    bytes[..4].copy_from_slice(b"PK\x03\x04");
+    bytes[8] = 8;
+    bytes[14..18].copy_from_slice(&crc32fast::hash(b"image").to_le_bytes());
+    bytes[18..22].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    bytes[22..26].copy_from_slice(&5_u32.to_le_bytes());
+    bytes.extend(payload);
+    let ranges = Ranges(bytes);
+    let mut zip = RemoteZip::for_viewer(&ranges, u64::MAX);
+    assert!(matches!(
+        zip.extract_viewer_at(0, payload.len() as u64, 8, 5, &CancellationToken::new()),
+        Err(RemoteZipError::Asset(IpcError::CorruptMeshOrAsset))
+    ));
 }
 
 #[test]

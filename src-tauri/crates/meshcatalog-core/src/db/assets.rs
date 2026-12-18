@@ -6,6 +6,7 @@ use std::{
 };
 
 use rusqlite::{OptionalExtension, Row};
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
@@ -290,6 +291,15 @@ impl CatalogAsset {
         &self,
         zip: &mut RemoteZip<'_>,
     ) -> Result<Vec<u8>, RemoteZipError> {
+        let (offset, csize, method) = self.remote_member_coordinates()?;
+        let bytes = zip.extract_at(offset, csize, method, self.size, None)?;
+        if bytes.len() as u64 != self.size {
+            return Err(IpcError::CorruptMeshOrAsset.into());
+        }
+        Ok(bytes)
+    }
+
+    fn remote_member_coordinates(&self) -> Result<(u64, u64, u16), IpcError> {
         let offset = self.archive_offset.ok_or(IpcError::CorruptMeshOrAsset)?;
         let csize = self
             .archive_csize
@@ -299,11 +309,7 @@ impl CatalogAsset {
             .archive_method
             .and_then(|n| u16::try_from(n).ok())
             .ok_or(IpcError::CorruptMeshOrAsset)?;
-        let bytes = zip.extract_at(offset, csize, method, self.size, None)?;
-        if bytes.len() as u64 != self.size {
-            return Err(IpcError::CorruptMeshOrAsset.into());
-        }
-        Ok(bytes)
+        Ok((offset, csize, method))
     }
 
     pub(crate) fn is_archive_entry(&self) -> bool {
@@ -322,13 +328,13 @@ impl CatalogAsset {
         db: &Database,
         connector: &DropboxConnector,
         cancel: &CancellationToken,
-        limit: u64,
         on_progress: &(dyn Fn(u64, u64) + Send + Sync),
     ) -> Result<Vec<u8>, IpcError> {
-        if self.size > limit {
+        if self.size > isize::MAX as u64 {
             return Err(IpcError::MeshTooLargeBlocked);
         }
         if self.is_archive_entry() {
+            let (offset, csize, method) = self.remote_member_coordinates()?;
             let reader = self.remote_reader(db, connector, cancel)?;
             let progress_reader = ProgressRangeReader {
                 inner: reader,
@@ -336,8 +342,8 @@ impl CatalogAsset {
                 total: self.remote_transfer_bytes().max(1),
                 on_progress,
             };
-            return self
-                .extract_remote(&mut RemoteZip::for_viewer(&progress_reader, u64::MAX))
+            return RemoteZip::for_viewer(&progress_reader, u64::MAX)
+                .extract_viewer_at(offset, csize, method, self.size, cancel)
                 .map_err(remote_zip_error);
         }
         let (_, account, _) = db.dropbox_scan_state(self.source_id)?;
@@ -357,6 +363,23 @@ impl CatalogAsset {
             })?;
         if bytes.len() as u64 != self.size {
             return Err(IpcError::CorruptMeshOrAsset);
+        }
+        // Older rows can lack a Dropbox content hash. The revision still pins those reads.
+        if let Some(expected) = self
+            .remote_hash
+            .as_deref()
+            .filter(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            let mut digest = Sha256::new();
+            for block in bytes.chunks(4 * 1024 * 1024) {
+                if cancel.is_cancelled() {
+                    return Err(IpcError::InternalError);
+                }
+                digest.update(Sha256::digest(block));
+            }
+            if !expected.eq_ignore_ascii_case(&format!("{:x}", digest.finalize())) {
+                return Err(IpcError::CorruptMeshOrAsset);
+            }
         }
         Ok(bytes)
     }
@@ -563,33 +586,36 @@ pub(crate) fn read_bounded(
 }
 
 pub(crate) fn read_bounded_with_progress(
-    reader: impl Read,
+    mut reader: impl Read,
     expected: u64,
     limit: u64,
     cancel: Option<&CancellationToken>,
     mut on_progress: impl FnMut(u64),
 ) -> Result<Vec<u8>, IpcError> {
-    if expected > limit {
+    if expected > limit || expected > isize::MAX as u64 {
         return Err(IpcError::MeshTooLargeBlocked);
     }
     let mut bytes = Vec::new();
-    let _ = bytes.try_reserve_exact(expected.min(limit) as usize);
-    let mut limited = reader.take(expected.saturating_add(1));
     let mut chunk = [0u8; 128 * 1024];
     loop {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(IpcError::InternalError);
         }
-        let n = limited
-            .read(&mut chunk)
+        let remaining = expected - bytes.len() as u64;
+        let want = (remaining + 1).min(chunk.len() as u64) as usize;
+        let n = reader
+            .read(&mut chunk[..want])
             .map_err(|_| IpcError::CorruptMeshOrAsset)?;
         if n == 0 {
             break;
         }
-        bytes.extend_from_slice(&chunk[..n]);
-        if bytes.len() as u64 > expected {
+        if n as u64 > remaining {
             return Err(IpcError::CorruptMeshOrAsset);
         }
+        bytes
+            .try_reserve(n)
+            .map_err(|_| IpcError::MeshTooLargeBlocked)?;
+        bytes.extend_from_slice(&chunk[..n]);
         on_progress(bytes.len() as u64);
     }
     if bytes.len() as u64 != expected {

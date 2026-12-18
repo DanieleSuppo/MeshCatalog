@@ -1,16 +1,91 @@
-use gltf::{buffer::Source, mesh::Mode};
+use gltf::{
+    accessor::{DataType, Dimensions},
+    buffer::{Source, View},
+    mesh::{Mode, Semantic},
+};
 
-use super::{multiply, transform, Matrix, MeshBuilder, MeshError, MeshResult, IDENTITY};
+use super::{
+    check_cancel, multiply, transform, Matrix, MeshBuilder, MeshError, MeshResult, IDENTITY,
+};
 
 pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
-    let glb = gltf::Gltf::from_slice(bytes).map_err(|_| MeshError::Corrupt)?;
-    let binary = glb.blob.as_deref().ok_or(MeshError::Corrupt)?;
-    let scene = glb
+    let declared = bytes
+        .get(8..12)
+        .and_then(|length| length.try_into().ok())
+        .map(u32::from_le_bytes)
+        .ok_or(MeshError::Corrupt)?;
+    if declared < 12 || declared as usize != bytes.len() {
+        return Err(MeshError::Corrupt);
+    }
+    let glb = gltf::binary::Glb::from_slice(bytes).map_err(|_| MeshError::Corrupt)?;
+    let binary = glb.bin.as_deref().ok_or(MeshError::Corrupt)?;
+    let json = gltf::json::deserialize::from_slice(&glb.json).map_err(|_| MeshError::Corrupt)?;
+    let doc = gltf::Document::from_json(json).map_err(|_| MeshError::Corrupt)?;
+    let scene = doc
         .default_scene()
-        .or_else(|| glb.scenes().next())
+        .or_else(|| doc.scenes().next())
         .ok_or(MeshError::Corrupt)?;
     for node in scene.nodes() {
         append(node, binary, IDENTITY, 0, mesh)?;
+    }
+    Ok(())
+}
+
+// gltf's iterators assume valid strides, nonzero counts, and non-overflowing ranges.
+fn check_accessor(accessor: &gltf::Accessor<'_>, bin_len: usize) -> MeshResult<()> {
+    let count = accessor.count();
+    if !(1..=u32::MAX as usize).contains(&count) {
+        return Err(MeshError::Corrupt);
+    }
+    let size = accessor.size();
+    if let Some(view) = accessor.view() {
+        check_view(view, accessor.offset(), count, size, bin_len)?;
+    }
+    if let Some(sparse) = accessor.sparse() {
+        if sparse.count() > count {
+            return Err(MeshError::Corrupt);
+        }
+        let indices = sparse.indices();
+        let values = sparse.values();
+        check_view(
+            indices.view(),
+            indices.offset(),
+            sparse.count(),
+            indices.index_type().size(),
+            bin_len,
+        )?;
+        check_view(
+            values.view(),
+            values.offset(),
+            sparse.count(),
+            size,
+            bin_len,
+        )?;
+    }
+    Ok(())
+}
+
+fn check_view(
+    view: View<'_>,
+    offset: usize,
+    count: usize,
+    size: usize,
+    bin_len: usize,
+) -> MeshResult<()> {
+    let stride = view.stride().unwrap_or(size);
+    let end = count
+        .checked_sub(1)
+        .and_then(|n| n.checked_mul(stride))
+        .and_then(|n| offset.checked_add(n)?.checked_add(size));
+    if stride < size
+        || end.is_none_or(|n| n > view.length())
+        || !matches!(view.buffer().source(), Source::Bin)
+        || view
+            .offset()
+            .checked_add(view.length())
+            .is_none_or(|n| n > bin_len)
+    {
+        return Err(MeshError::Corrupt);
     }
     Ok(())
 }
@@ -22,6 +97,7 @@ fn append(
     depth: usize,
     mesh: &mut MeshBuilder,
 ) -> MeshResult<()> {
+    check_cancel(mesh.cancel.as_ref())?;
     if depth >= 64 {
         return Err(MeshError::Corrupt);
     }
@@ -34,6 +110,24 @@ fn append(
                 Mode::Triangles | Mode::TriangleStrip | Mode::TriangleFan
             ) {
                 continue;
+            }
+            let position_accessor = piece.get(&Semantic::Positions).ok_or(MeshError::Corrupt)?;
+            if position_accessor.data_type() != DataType::F32
+                || position_accessor.dimensions() != Dimensions::Vec3
+            {
+                return Err(MeshError::Corrupt);
+            }
+            check_accessor(&position_accessor, bytes.len())?;
+            if let Some(indices) = piece.indices() {
+                if indices.dimensions() != Dimensions::Scalar
+                    || !matches!(
+                        indices.data_type(),
+                        DataType::U8 | DataType::U16 | DataType::U32
+                    )
+                {
+                    return Err(MeshError::Corrupt);
+                }
+                check_accessor(&indices, bytes.len())?;
             }
             let reader = piece.reader(|buffer| {
                 if matches!(buffer.source(), Source::Bin) {
@@ -57,25 +151,28 @@ fn append(
                 _ => return Err(MeshError::Corrupt),
             };
             mesh.budget(count as u64)?;
-            if length > 20_000_000 {
-                return Err(MeshError::Corrupt);
+            let mut points = Vec::new();
+            // Non-indexed primitives can read positions directly, without copying the buffer.
+            let mut sequential = positions;
+            if indices.is_some() {
+                for (i, point) in sequential.by_ref().enumerate() {
+                    if i & 0xFFFF == 0 {
+                        check_cancel(mesh.cancel.as_ref())?;
+                    }
+                    points.try_reserve(1).map_err(|_| MeshError::TooLarge)?;
+                    points.push(point);
+                }
             }
-            let positions: Vec<_> = positions.collect();
-            let index_at = |index| -> MeshResult<_> {
-                let point = *positions.get(index).ok_or(MeshError::Corrupt)?;
-                Ok(transform(matrix, point).map(|coord| coord * 1000.0))
-            };
-            let mut cursor = 0;
             let mut indices = indices;
             let mut vertex = || {
-                let index = if let Some(indices) = indices.as_mut() {
-                    indices.next().ok_or(MeshError::Corrupt)? as usize
-                } else {
-                    let index = cursor;
-                    cursor += 1;
-                    index
-                };
-                index_at(index)
+                let point = match indices.as_mut() {
+                    Some(indices) => points
+                        .get(indices.next().ok_or(MeshError::Corrupt)? as usize)
+                        .copied(),
+                    None => sequential.next(),
+                }
+                .ok_or(MeshError::Corrupt)?;
+                Ok(transform(matrix, point).map(|coord| coord * 1000.0))
             };
             match mode {
                 Mode::Triangles => {

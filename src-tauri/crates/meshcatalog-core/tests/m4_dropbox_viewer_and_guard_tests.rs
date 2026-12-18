@@ -150,10 +150,7 @@ fn mesh_load_is_independent_of_background_setting_and_respects_size_bounds() {
         2 * GIB,
         "large_size",
     );
-    assert!(matches!(
-        load(huge, true, true),
-        Err(IpcError::MeshTooLargeBlocked)
-    ));
+    assert_prompt(load(huge, false, false), 2 * GIB + 1, "large_size");
     assert!(matches!(
         load(sliced, false, false),
         Err(IpcError::UnsupportedViewerFormat)
@@ -162,17 +159,17 @@ fn mesh_load_is_independent_of_background_setting_and_respects_size_bounds() {
         load(entry, true, true),
         Err(IpcError::CloudPlaceholderBlocked)
     ));
-    assert!(matches!(
+    let image = |consent: bool| {
         load_image_bytes(
             &f.db,
             oversized_png,
-            false.into(),
+            consent.into(),
             &NoFilesystem,
             Some(&connector),
-            &cancel
-        ),
-        Err(IpcError::MeshTooLargeBlocked)
-    ));
+            &cancel,
+        )
+    };
+    assert_prompt(image(false), 52_428_801, "remote_fetch");
     assert!(matches!(
         validate_viewer_cache(&f.db, entry, &NoFilesystem),
         Err(IpcError::CloudPlaceholderBlocked)
@@ -180,17 +177,67 @@ fn mesh_load_is_independent_of_background_setting_and_respects_size_bounds() {
     assert_eq!(client.calls.lock().unwrap().len(), 2);
     client.calls.lock().unwrap().clear();
     // The tiny mock body fails the revision's size check after download starts.
-    for (id, confirm) in [(direct, false), (big, true), (max, true)] {
+    for (id, confirm) in [(direct, false), (big, true), (max, true), (huge, true)] {
         assert!(matches!(
             load(id, false, confirm),
             Err(IpcError::CorruptMeshOrAsset)
         ));
     }
-    assert_eq!(client.calls.lock().unwrap().len(), 3);
+    assert!(matches!(image(true), Err(IpcError::CorruptMeshOrAsset)));
+    assert_eq!(client.calls.lock().unwrap().len(), 5);
     cancel.cancel();
     assert!(load(mesh, false, false).is_err());
-    assert_eq!(client.calls.lock().unwrap().len(), 3);
+    assert_eq!(client.calls.lock().unwrap().len(), 5);
     assert_eq!(std::fs::read_dir(&f.root).unwrap().count(), 0);
+}
+
+#[test]
+fn exact_remote_length_does_not_replace_a_catalogued_content_hash() {
+    use sha2::{Digest, Sha256};
+    let f = Fixture::new();
+    let (connector, client, source) = connect(&f);
+    let id = asset(
+        &f,
+        source,
+        "hashed.obj",
+        OBJ.len() as u64,
+        "dropbox_remote",
+        None,
+    );
+    let hash = format!("{:x}", Sha256::digest(Sha256::digest(OBJ)));
+    f.db.with_writer(|conn| {
+        conn.execute(
+            "UPDATE files SET content_hash=?2 WHERE id=?1",
+            rusqlite::params![id, hash],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let load = || {
+        load_mesh_msh1(
+            &f.db,
+            id,
+            ViewerConsent::default(),
+            false,
+            &NoFilesystem,
+            Some(&connector),
+            &CancellationToken::new(),
+        )
+    };
+    let mut changed = OBJ.to_vec();
+    changed[2] = b'1';
+    client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), changed);
+    assert!(matches!(load(), Err(IpcError::CorruptMeshOrAsset)));
+    client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), OBJ.to_vec());
+    assert!(load().is_ok());
 }
 
 struct NoFilesystem;
@@ -600,53 +647,64 @@ fn check_loose_three_mf(path: &str, format: image::ImageFormat) {
 }
 
 #[test]
-fn remote_triangle_excess_prompts_once_or_blocks_even_without_consent() {
+fn known_remote_triangles_gate_the_transfer_once_without_the_old_cap() {
     let f = Fixture::new();
     let (connector, client, source) = connect(&f);
-    for (count, hard) in [(15_000_001, false), (25_000_001, true)] {
-        let mut ply = format!("ply\nformat binary_little_endian 1.0\nelement vertex 3\nproperty uchar x\nproperty uchar y\nproperty uchar z\nelement face {count}\nproperty list uchar uchar vertex_indices\nend_header\n").into_bytes();
-        ply.extend([0, 0, 0, 2, 0, 0, 0, 4, 0]);
-        // Hard rejection uses the declared count, without a full body.
-        if hard {
-            ply.resize(count, 0);
-        } else {
-            ply.extend([3, 0, 1, 2]);
-            ply.extend((1..count).flat_map(|_| [3, 0, 0, 0]));
-        }
-        let size = ply.len() as u64;
+    let size = OBJ.len() as u64;
+    client
+        .downloads
+        .lock()
+        .unwrap()
+        .insert("rev:r1".into(), OBJ.to_vec());
+    for count in [15_000_000, 15_000_001, 25_000_001] {
         let id = asset(
             &f,
             source,
-            &format!("{count}.ply"),
+            &format!("{count}.obj"),
             size,
             "dropbox_remote",
             None,
         );
-        client
-            .downloads
-            .lock()
-            .unwrap()
-            .insert("rev:r1".into(), ply);
-        let result = load_mesh_msh1(
-            &f.db,
-            id,
-            ViewerConsent::default(),
-            false,
-            &NoFilesystem,
-            Some(&connector),
-            &CancellationToken::new(),
-        );
-        if hard {
-            assert!(matches!(result, Err(IpcError::MeshTooLargeBlocked)));
+        f.db.with_writer(|conn| {
+            conn.execute(
+                "UPDATE files SET triangle_count=?2 WHERE id=?1",
+                rusqlite::params![id, count],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let load = |confirm| {
+            load_mesh_msh1(
+                &f.db,
+                id,
+                ViewerConsent::default(),
+                confirm,
+                &NoFilesystem,
+                Some(&connector),
+                &CancellationToken::new(),
+            )
+        };
+        let before = client.calls.lock().unwrap().len();
+        let bytes = if count == 15_000_000 {
+            load(false).unwrap()
         } else {
-            assert_prompt(result, size, "large_size");
-        }
+            let IpcError::ConfirmationRequired(details) = load(false).unwrap_err() else {
+                panic!("expected triangle consent");
+            };
+            let details: serde_json::Value = serde_json::from_str(&details).unwrap();
+            assert_eq!(details["sizeBytes"], size);
+            assert_eq!(details["triangleCount"], count);
+            assert_eq!(details["reason"], "large_size");
+            assert_eq!(client.calls.lock().unwrap().len(), before);
+            load(true).unwrap()
+        };
+        assert_eq!(&bytes[..4], b"MSH1");
+        assert_eq!(client.calls.lock().unwrap().len(), before + 1);
     }
-    assert_eq!(client.calls.lock().unwrap().len(), 2);
 }
 
 #[test]
-fn loose_remote_image_is_bounded_by_pixels_after_consent() {
+fn loose_remote_image_accepts_width_above_old_cap_after_consent() {
     let f = Fixture::new();
     let (connector, client, source) = connect(&f);
     let too_wide = png(8193);
@@ -662,8 +720,8 @@ fn loose_remote_image_is_bounded_by_pixels_after_consent() {
         .downloads
         .lock()
         .unwrap()
-        .insert("rev:r1".into(), too_wide);
-    assert!(matches!(
+        .insert("rev:r1".into(), too_wide.clone());
+    assert_eq!(
         load_image_bytes(
             &f.db,
             id,
@@ -671,9 +729,10 @@ fn loose_remote_image_is_bounded_by_pixels_after_consent() {
             &NoFilesystem,
             Some(&connector),
             &CancellationToken::new()
-        ),
-        Err(IpcError::CorruptMeshOrAsset)
-    ));
+        )
+        .unwrap(),
+        too_wide
+    );
 }
 
 fn connect(f: &Fixture) -> (DropboxConnector, Arc<MockDropboxClient>, i64) {

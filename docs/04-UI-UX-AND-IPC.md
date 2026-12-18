@@ -60,7 +60,8 @@ Ogni cartella nella griglia espone immediatamente il proprio contenuto visivo:
 
 ### 3.4 Inspector Laterale & QuickLook 3D (`Spazio`)
 - **Viewport 3D On-Demand (`Three.js`):**
-  - Selezione 2D: **0 byte**. *Carica vista 3D* o `Spazio` avviano direttamente il viewer per mesh locali residenti e Dropbox fino a 1 GiB e 15 milioni di triangoli. Una sola conferma oltre una delle due soglie, mostrando peso e triangoli se noti. Blocco oltre 2 GiB o 25 milioni di triangoli. Durante il trasferimento remoto mostrare sempre peso, avanzamento e *Annulla download*.
+  - Navigazione e selezione 2D: **0 byte**. *Carica vista 3D* o `Spazio` avviano il viewer per mesh locali residenti e Dropbox, indipendentemente da `render_cloud_stl_in_ram`. Accesso diretto fino a 1 GiB e 15 milioni di triangoli inclusi. Se si supera una o entrambe le soglie, chiedere una sola conferma con peso e triangoli se noti, anche quando il conteggio emerge durante il parsing. Dopo la conferma non applicare tetti di policy.
+  - Gli originali non-mesh remoti richiedono un’azione distinta con peso in MB. Le immagini non hanno tetti di policy su byte o risoluzione. Consentire l’annullamento e mostrare sempre peso, avanzamento e *Annulla download* durante i trasferimenti remoti.
   - Shader Studio Clay / Matcap neutra per esaltare i dettagli fini delle miniature + controllo rapido assi, dimensioni reali in `mm`, conteggio triangoli e toggle wireframe.
 - **Immagini non associate:** In M1 compaiono solo in `Singoli File`, con `FileCardDto.modelId: number | null`. Se il valore è `null`, la UI non chiama `get_model_detail`.
 - **Elenco File nel Pack:** Se il modello è una cartella o uno `.zip`, mostra tutti i file contenuti (`.stl`, `.3mf`, `.lys`, `.jpg`) permettendo di ispezionare un singolo pezzo in 3D.
@@ -100,13 +101,22 @@ export interface MeshCatalogCommands {
   get_folder_tree(sourceFilter: SourceFilter): Promise<FolderTreeNode[]>;
   get_model_detail(modelId: number): Promise<ModelDetailDto>;
   override_model_tag(modelId: number, facet: string, slug: string, action: 'add' | 'exclude'): Promise<void>;
-  load_mesh_bytes_for_viewer(fileId: number, allowRemoteFetch: boolean): Promise<Uint8Array>;
+  load_mesh_bytes_for_viewer(fileId: number, allowRemoteFetch?: boolean, confirmLarge?: boolean, expectedSizeBytes?: number): Promise<ArrayBuffer>;
+  load_image_for_viewer(fileId: number, allowRemoteFetch?: boolean, expectedSizeBytes?: number): Promise<ArrayBuffer>;
+  cancel_viewer_fetch(fileId: number): Promise<void>;
   start_index_scan(sourceId?: number): Promise<void>;
   set_cloud_ram_render_enabled(enabled: boolean): Promise<void>;
   connect_dropbox_oauth(): Promise<{ accountEmail: string }>;
   add_local_source(path: string, name?: string): Promise<number>;
 }
 ```
+
+**Contratti viewer (§3.4):**
+
+- `allowRemoteFetch` e `confirmLarge` sono distinti e predefiniti a `false`. Per richieste remote inviare `expectedSizeBytes` con il peso autorizzato. Non riutilizzare il consenso se cambia la dimensione.
+- `load_mesh_bytes_for_viewer` restituisce geometria binaria `MSH1`. Dopo l’unica conferma inviare `confirmLarge: true` (`confirm_large` in Rust), valido anche se si supera successivamente l’altra soglia.
+- `load_image_for_viewer` restituisce i byte dell’immagine, senza applicare i budget delle miniature. `cancel_viewer_fetch` annulla il trasferimento per file.
+- Verificare che lo stream corrisponda alla dimensione attesa del file o della voce. Conservare controlli di integrità e protezioni contro espansioni ZIP/XML. Usare allocazioni fallibili e aritmetica verificata; restituire un errore per memoria insufficiente, overflow di `usize` o più di `u32::MAX` vertici `MSH1`.
 
 ### 4.2 Eventi Asincroni Backend $\rightarrow$ Frontend (`listen`)
 

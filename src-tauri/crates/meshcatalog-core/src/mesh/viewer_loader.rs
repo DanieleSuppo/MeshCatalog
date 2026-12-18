@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use super::{
     is_mesh_ext, is_sliced_3mf_name, parse_with_builder,
     threemf::{parse_remote_three_mf_with_builder, RemoteMeshError as ViewerMeshError},
-    MeshBuilder, MeshError, MAX_VIEWER_TRIANGLES,
+    MeshBuilder, MeshError, DIRECT_VIEWER_TRIANGLES,
 };
 use crate::{
     archive::remote_zip::RemoteZip,
@@ -26,12 +26,12 @@ use crate::{
     dropbox::{account::DropboxConnector, RemoteRangeReader},
     error::IpcError,
     scanner::attr_guard::EntryMetadataInspector,
-    thumbs::extractors::{extract_viewer_png, lychee_preview, plate, preview_format, preview_rank},
+    thumbs::extractors::{
+        extract_viewer_png, preview_format, preview_rank, viewer_lychee_preview, viewer_plate,
+    },
 };
 
 const DIRECT_MESH_BYTES: u64 = 1 << 30;
-const MAX_MESH_BYTES: u64 = 2 << 30;
-const MAX_IMAGE_BYTES: u64 = 52_428_800;
 
 #[derive(Default)]
 pub struct ViewerConsent {
@@ -150,17 +150,19 @@ pub fn load_mesh_msh1_with_progress(
         }
         return Err(IpcError::UnsupportedViewerFormat);
     }
-    if file.size > MAX_MESH_BYTES {
-        return Err(IpcError::MeshTooLargeBlocked);
-    }
+    check_cancel(cancel)?;
     let confirmed = confirm_large
         && consent
             .expected_size_bytes
             .is_none_or(|size| size == file.size);
-    if file.size > DIRECT_MESH_BYTES && !confirmed {
-        return Err(large_confirmation(file.size, None));
+    if !confirmed
+        && (file.size > DIRECT_MESH_BYTES
+            || file
+                .triangle_count
+                .is_some_and(|count| count > DIRECT_VIEWER_TRIANGLES))
+    {
+        return Err(large_confirmation(file.size, file.triangle_count));
     }
-    check_cancel(cancel)?;
     let total_bytes = if remote {
         file.remote_transfer_bytes().max(1)
     } else {
@@ -210,16 +212,12 @@ pub fn load_mesh_msh1_with_progress(
                     );
                 }),
             };
-            let mut zip = RemoteZip::for_viewer(&adapter, MAX_MESH_BYTES);
+            let mut zip = RemoteZip::for_viewer(&adapter, u64::MAX);
             parse_remote_three_mf_with_builder(&mut zip, builder, cancel)
         } else {
             let dl_reporter = Arc::clone(&reporter);
-            let bytes = file.read_remote_with_progress(
-                db,
-                connector,
-                cancel,
-                MAX_MESH_BYTES,
-                &|loaded, total| {
+            let bytes =
+                file.read_remote_with_progress(db, connector, cancel, &|loaded, total| {
                     dl_reporter.emit_bytes(
                         ViewerLoadStage::Download,
                         loaded,
@@ -228,8 +226,7 @@ pub fn load_mesh_msh1_with_progress(
                         acquire_cap,
                         loaded >= total,
                     );
-                },
-            )?;
+                })?;
             reporter.emit_bytes(
                 ViewerLoadStage::Download,
                 total_bytes,
@@ -247,7 +244,7 @@ pub fn load_mesh_msh1_with_progress(
         let bytes = file.read_with_progress(
             &db.local_source_root(file.source_id)?,
             inspector,
-            MAX_MESH_BYTES,
+            u64::MAX,
             cancel,
             |loaded| {
                 read_reporter.emit_bytes(
@@ -276,9 +273,7 @@ pub fn load_mesh_msh1_with_progress(
         ViewerMeshError::Ipc(error) => error,
         ViewerMeshError::Archive(error) => remote_zip_error(error),
         ViewerMeshError::Mesh(MeshError::Cancelled) => IpcError::InternalError,
-        ViewerMeshError::Mesh(MeshError::TriangleLimit(count))
-            if !confirmed && count <= MAX_VIEWER_TRIANGLES =>
-        {
+        ViewerMeshError::Mesh(MeshError::TriangleLimit(count)) if !confirmed => {
             large_confirmation(file.size, Some(count))
         }
         ViewerMeshError::Mesh(MeshError::TriangleLimit(_) | MeshError::TooLarge) => {
@@ -290,8 +285,12 @@ pub fn load_mesh_msh1_with_progress(
     check_cancel(cancel)?;
     reporter.emit_prepare(total_bytes, Some(u64::from(mesh.triangle_count())), 96);
     let bytes = mesh
-        .msh1_bytes()
-        .map_err(|_| IpcError::CorruptMeshOrAsset)?;
+        .encode_msh1(Some(cancel))
+        .map_err(|error| match error {
+            MeshError::Cancelled => IpcError::InternalError,
+            MeshError::TooLarge => IpcError::MeshTooLargeBlocked,
+            _ => IpcError::CorruptMeshOrAsset,
+        })?;
     check_cancel(cancel)?;
     Ok(bytes)
 }
@@ -366,9 +365,7 @@ pub fn load_image_bytes_with_progress(
                 .ok_or(IpcError::UnsupportedViewerFormat)?,
         )
     };
-    if (remote || !embedded) && file.size > MAX_IMAGE_BYTES {
-        return Err(IpcError::MeshTooLargeBlocked);
-    }
+    check_cancel(cancel)?;
     let total_bytes = if remote {
         file.remote_transfer_bytes().max(1)
     } else {
@@ -405,27 +402,27 @@ pub fn load_image_bytes_with_progress(
                     );
                 }),
             };
-            let mut zip = RemoteZip::for_viewer(&adapter, file.size);
-            let entries = zip.inspect().map_err(remote_zip_error)?;
-            let entry = entries
-                .iter()
-                .filter_map(|entry| preview_rank(&entry.path).map(|rank| (rank, entry)))
-                .min_by_key(|(rank, _)| *rank)
-                .map(|(_, entry)| entry)
-                .ok_or(IpcError::UnsupportedViewerFormat)?;
-            if entry.size > MAX_IMAGE_BYTES {
-                return Err(IpcError::MeshTooLargeBlocked);
+            let mut zip = RemoteZip::for_viewer(&adapter, u64::MAX);
+            let entries = zip
+                .inspect_with_cancel(Some(cancel))
+                .map_err(remote_zip_error)?;
+            let mut best = None;
+            for entry in &entries {
+                check_cancel(cancel)?;
+                if let Some(rank) = preview_rank(&entry.path) {
+                    if best.as_ref().is_none_or(|(current, _)| rank < *current) {
+                        best = Some((rank, entry));
+                    }
+                }
             }
-            zip.extract(entry, MAX_IMAGE_BYTES)
+            check_cancel(cancel)?;
+            let (_, entry) = best.ok_or(IpcError::UnsupportedViewerFormat)?;
+            zip.extract_viewer(entry, cancel)
                 .map_err(remote_zip_error)?
         } else {
             let dl_reporter = Arc::clone(&reporter);
-            let bytes = file.read_remote_with_progress(
-                db,
-                connector,
-                cancel,
-                MAX_IMAGE_BYTES,
-                &|loaded, total| {
+            let bytes =
+                file.read_remote_with_progress(db, connector, cancel, &|loaded, total| {
                     dl_reporter.emit_bytes(
                         ViewerLoadStage::Download,
                         loaded,
@@ -434,8 +431,7 @@ pub fn load_image_bytes_with_progress(
                         90,
                         loaded >= total,
                     );
-                },
-            )?;
+                })?;
             reporter.emit_bytes(
                 ViewerLoadStage::Download,
                 total_bytes,
@@ -445,10 +441,10 @@ pub fn load_image_bytes_with_progress(
                 true,
             );
             match file.ext.as_str() {
-                "3mf" => plate(Cursor::new(bytes))?
-                    .map(|(png, _)| png)
+                "3mf" => viewer_plate(Cursor::new(bytes), cancel)?
                     .ok_or(IpcError::UnsupportedViewerFormat)?,
-                "lys" => lychee_preview(&bytes)?.ok_or(IpcError::UnsupportedViewerFormat)?,
+                "lys" => viewer_lychee_preview(&bytes, cancel)?
+                    .ok_or(IpcError::UnsupportedViewerFormat)?,
                 _ => bytes,
             }
         }
@@ -456,10 +452,11 @@ pub fn load_image_bytes_with_progress(
         reporter.emit_bytes(acquire_stage, 0, total_bytes, 0, 90, true);
         let root = db.local_source_root(file.source_id)?;
         if embedded {
-            extract_viewer_png(&root, &file, inspector)?.ok_or(IpcError::UnsupportedViewerFormat)?
+            extract_viewer_png(&root, &file, inspector, cancel)?
+                .ok_or(IpcError::UnsupportedViewerFormat)?
         } else {
             let read_reporter = Arc::clone(&reporter);
-            file.read_with_progress(&root, inspector, MAX_IMAGE_BYTES, cancel, |loaded| {
+            file.read_with_progress(&root, inspector, u64::MAX, cancel, |loaded| {
                 read_reporter.emit_bytes(
                     acquire_stage,
                     loaded,
@@ -472,9 +469,6 @@ pub fn load_image_bytes_with_progress(
         }
     };
     check_cancel(cancel)?;
-    if bytes.len() as u64 > MAX_IMAGE_BYTES {
-        return Err(IpcError::MeshTooLargeBlocked);
-    }
     reporter.emit_prepare(total_bytes, None, 95);
     let format = match format {
         Some(format) => format,
@@ -483,7 +477,7 @@ pub fn load_image_bytes_with_progress(
     let (w, h) = ImageReader::with_format(Cursor::new(&bytes), format)
         .into_dimensions()
         .map_err(|_| IpcError::CorruptMeshOrAsset)?;
-    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
+    if w == 0 || h == 0 {
         return Err(IpcError::CorruptMeshOrAsset);
     }
     Ok(bytes)

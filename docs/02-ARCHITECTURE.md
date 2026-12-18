@@ -40,6 +40,7 @@ L'app integra un flusso OAuth 2.0 PKCE nativo desktop (nessun server intermedio;
 3. **Interruttore Utente per Soli-STL su Cloud:**
    - Impostazione esplicita: **`render_cloud_stl_in_ram: bool`** (default: `false` o attivabile durante l'indicizzazione notturna).
    - Quando attiva, per i modelli su Dropbox che non hanno nessuna immagine di copertina né `.3mf`/`.lys` con preview, l'app scarica in **RAM volatile** *un solo* `.stl` rappresentativo (es. il più grande non-supporto/non-basetta), renderizza la thumbnail `.webp` multi-angolo con `wgpu` nella cache locale e scarta immediatamente il buffer RAM senza scrivere mai il file `.stl` su SSD.
+   - Il limite automatico di 100 MiB e 3 milioni di triangoli riguarda la Passata 3. Il toggle non autorizza né limita il viewer. Navigazione e selezione 2D non scaricano dati. Per l’apertura esplicita, valgono le [regole del viewer](04-UI-UX-AND-IPC.md#34-inspector-laterale--quicklook-3d-spazio): una sola conferma oltre 1 GiB o 15 milioni di triangoli, nessun tetto di policy dopo la conferma.
 
 ---
 
@@ -52,12 +53,14 @@ Per privilegiare la reattività della UI anche quando l'indicizzazione completa 
    - Raggruppa provvisoriamente i modelli/cartelle e popola subito `folders`, `models`, `files` e `models_fts`.
    - **L'utente può già navigare e cercare per nome/path.**
 2. **Passata 2 — Archivi, Hash, Preview Nativa & Tassonomia:**
+   - Budget di estrazione automatica: `IMAGE_LIMIT = 50 MiB` per immagini e `LYCHEE_LIMIT = 32 MiB` per `.lys`/`.lyt`. Non si applicano agli originali aperti nel viewer.
    - Legge la Central Directory degli `.zip` (locali e remoti via `Range`).
    - Calcola `BLAKE3` per i file locali residenti (saltando i file con dimensione e `mtime` invariati rispetto al DB).
    - Riconosce eventuali file/modelli spostati confrontando `blake3_hash` / `dropbox_content_hash` e riaggancia i `user_override`.
    - Estrae miniature già pronte: immagini creator nei folder/zip, `Metadata/plate_*.png` dai `.3mf`, `preview.png` dai `.lys` (e `get_thumbnail_batch` Dropbox per immagini sfuse).
    - Esegue il **Motore Tassonomico Automatico** assegnando facce e confidenze.
 3. **Passata 3 — Macinazione Geometria & Render Headless (`wgpu`):**
+   - Budget automatici per mesh locali, voci di archivio e mesh cloud abilitate: `AUTOMATIC_BYTE_LIMIT = 100 MiB` e `AUTOMATIC_TRIANGLE_LIMIT = 3_000_000`. Saltare il render fuori budget non preclude l’apertura esplicita.
    - Analizza mesh `.stl`/`.obj`/`.3mf` locali (e quelli remoti in RAM solo se l'interruttore utente è attivo) per calcolare `triangle_count` e `bbox_x/y/z_mm`.
    - Renderizza una striscia/atlante `.webp` a 4 angolazioni (es. `0°`, `90°`, `180°`, `270°` oppure prospettica + viste ortogonali) per consentire l'*Hover Scrub* istantaneo nella UI senza WebGL.
 

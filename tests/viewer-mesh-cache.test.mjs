@@ -125,6 +125,19 @@ test('Dropbox remote starts directly up to limits; single large confirmation, th
   assert.ok(calls.some(([cmd, args]) => cmd === 'cancel_viewer_fetch' && args.fileId === 1), 'abort cancels the remote fetch');
 });
 
+test('aborting a resident mesh cancels its backend read and ignores the result', async () => {
+  const started = Promise.withResolvers();
+  const response = Promise.withResolvers();
+  read = () => { started.resolve(); return response.promise; };
+  const controller = new AbortController();
+  const pending = load(file(1), undefined, controller.signal);
+  await started.promise;
+  controller.abort();
+  response.resolve(msh1());
+  await assert.rejects(pending);
+  assert.ok(calls.some(([command, args]) => command === 'cancel_viewer_fetch' && args.fileId === 1));
+});
+
 test('missing live stamp evicts warm data and only allows fresh guarded reads', async () => {
   const f = file(1, { mtimeUnix: null });
   const warm = await load(f);

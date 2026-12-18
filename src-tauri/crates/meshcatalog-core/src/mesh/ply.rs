@@ -130,7 +130,8 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
                     .parse::<usize>()
                     .map_err(|_| MeshError::Corrupt)?;
                 if count > bytes.len()
-                    || (count > 20_000_000 && (name != "face" || mesh.limit <= 20_000_000))
+                    || (mesh.cancel.is_none() && count > 20_000_000)
+                    || (name == "vertex" && count > u32::MAX as usize)
                     || elements.iter().any(|el| el.name == name)
                 {
                     return Err(MeshError::Corrupt);
@@ -138,6 +139,7 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
                 if name == "face" {
                     mesh.budget(count as u64)?;
                 }
+                elements.try_reserve(1).map_err(|_| MeshError::TooLarge)?;
                 elements.push(Element {
                     name,
                     count,
@@ -155,11 +157,9 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
                     Property::Scalar(Scalar::parse(first)?)
                 };
                 let name = parts.next().ok_or(MeshError::Corrupt)?;
-                elements
-                    .last_mut()
-                    .ok_or(MeshError::Corrupt)?
-                    .props
-                    .push((name, property));
+                let props = &mut elements.last_mut().ok_or(MeshError::Corrupt)?.props;
+                props.try_reserve(1).map_err(|_| MeshError::TooLarge)?;
+                props.push((name, property));
             }
             _ => return Err(MeshError::Corrupt),
         }
@@ -178,7 +178,10 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
         if element.props.is_empty() && element.count > 0 {
             return Err(MeshError::Corrupt);
         }
-        for _ in 0..element.count {
+        for record in 0..element.count {
+            if record & 0xFFFF == 0 {
+                super::check_cancel(mesh.cancel.as_ref())?;
+            }
             let mut point = [None; 3];
             for &(name, ref prop) in &element.props {
                 match *prop {
@@ -219,7 +222,10 @@ pub(super) fn parse(bytes: &[u8], mesh: &mut MeshBuilder) -> MeshResult<()> {
                                 last = next;
                             }
                         } else {
-                            for _ in 0..count {
+                            for index in 0..count {
+                                if index & 0xFFFF == 0 {
+                                    super::check_cancel(mesh.cancel.as_ref())?;
+                                }
                                 data.number(kind)?;
                             }
                         }

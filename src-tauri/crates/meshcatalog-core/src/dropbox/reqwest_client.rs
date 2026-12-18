@@ -307,7 +307,9 @@ impl ReqwestDropboxClient {
             .await?;
             let status = response.status();
             match status.as_u16() {
-                200..=299 => read_content(response, max_bytes, false, on_progress).await,
+                200..=299 => {
+                    read_content(response, max_bytes, on_progress.is_some(), on_progress).await
+                }
                 429 | 500..=599 => Err(status_error(status, response.headers())),
                 _ => {
                     let body = zeroize::Zeroizing::new(
@@ -395,15 +397,12 @@ impl RemoteRangeReader for HttpRangeReader {
             let bytes = read_content(response, length, true, None)
                 .await
                 .map_err(|error| {
-                    if matches!(error, DropboxError::Ipc(IpcError::MeshTooLargeBlocked)) {
+                    if matches!(error, DropboxError::Ipc(IpcError::CorruptMeshOrAsset)) {
                         IpcError::RemoteRangeUnsupported.into()
                     } else {
                         error
                     }
                 })?;
-            if bytes.len() as u64 != length {
-                return Err(IpcError::RemoteRangeUnsupported.into());
-            }
             Ok(bytes)
         })
         .map_err(Into::into)
@@ -480,30 +479,40 @@ async fn content_step<T>(step: impl Future<Output = reqwest::Result<T>>) -> Drop
 async fn read_content(
     mut response: reqwest::Response,
     max: u64,
-    is_range: bool,
+    exact: bool,
     on_progress: Option<&(dyn Fn(u64) + Send + Sync)>,
 ) -> DropboxResult<Vec<u8>> {
-    if response.content_length().is_some_and(|length| length > max) {
+    let invalid_length = if exact {
+        IpcError::CorruptMeshOrAsset
+    } else {
+        IpcError::MeshTooLargeBlocked
+    };
+    let advertised = response.content_length();
+    if advertised.is_some_and(|length| length > max || (exact && length != max)) {
+        return Err(invalid_length.into());
+    }
+    if exact && max > isize::MAX as u64 {
         return Err(IpcError::MeshTooLargeBlocked.into());
     }
-    // Exact ranges have a validated length. Avoid geometric growth beyond the stream window.
-    let mut bytes = if is_range {
-        Vec::with_capacity(max.min(16 * 1024 * 1024) as usize)
-    } else {
-        Vec::new()
-    };
+    let mut bytes = Vec::new();
     while let Some(chunk) = content_step(response.chunk()).await? {
         if chunk.len() as u64 > max - bytes.len() as u64 {
-            return Err(IpcError::MeshTooLargeBlocked.into());
+            return Err(invalid_length.into());
         }
+        bytes
+            .try_reserve(chunk.len())
+            .map_err(|_| IpcError::MeshTooLargeBlocked)?;
         bytes.extend_from_slice(&chunk);
         if let Some(cb) = on_progress {
             cb(bytes.len() as u64);
         }
-        // Never poll for additional bytes once the reserved Range window is filled.
-        if is_range && bytes.len() as u64 == max {
+        // A Content-Length delimits the HTTP body. Chunked bodies must reach their terminator.
+        if exact && advertised == Some(bytes.len() as u64) {
             break;
         }
+    }
+    if exact && bytes.len() as u64 != max {
+        return Err(invalid_length.into());
     }
     Ok(bytes)
 }
@@ -746,6 +755,9 @@ mod tests {
         for (response, expected) in [
             ("HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n", None),
             ("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\ncdef", Some(&b"cdef"[..])),
+            ("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ncdef\r\n0\r\n\r\n", Some(&b"cdef"[..])),
+            ("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nTransfer-Encoding: chunked\r\n\r\n3\r\ncde\r\n0\r\n\r\n", None),
+            ("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ncdef\r\n1\r\nx\r\n0\r\n\r\n", None),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let link = Url::parse(&format!("http://{}/content", listener.local_addr().unwrap())).unwrap();
@@ -759,7 +771,7 @@ mod tests {
                     peer.write_all(response.as_bytes()).unwrap();
                     let mut byte = [0];
                     // For a full response keep the socket open without a body: the client must drop it.
-                    if expected.is_none() {
+                    if response.starts_with("HTTP/1.1 200") {
                         assert_eq!(peer.read(&mut byte).unwrap(), 0);
                     }
                 });
