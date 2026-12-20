@@ -5,8 +5,10 @@ use std::{
     str::FromStr,
 };
 
+pub mod analysis;
 pub(crate) mod extractors;
 pub mod renderer;
+pub(crate) mod selection;
 
 use image::{
     codecs::webp::{WebPDecoder, WebPEncoder},
@@ -15,10 +17,12 @@ use image::{
 use rusqlite::OptionalExtension;
 
 use crate::{
-    db::Database,
+    contracts::IndexerBatchUpdatedEvent,
+    db::{writer::ThumbnailChanges, Database},
     error::IpcError,
     scanner::attr_guard::{
-        check_directory, open_resident_checked, EntryMetadataInspector, OsMetadataInspector,
+        check_directory, check_resident_metadata, open_resident_checked, EntryMetadataInspector,
+        OsMetadataInspector,
     },
 };
 
@@ -26,8 +30,14 @@ use crate::{
 const MAX_WEBP_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_THUMBNAIL_ID: i64 = 9_007_199_254_740_991;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ThumbnailId(i64);
+
+impl ThumbnailId {
+    pub(crate) fn get(self) -> i64 {
+        self.0
+    }
+}
 
 impl FromStr for ThumbnailId {
     type Err = IpcError;
@@ -87,32 +97,76 @@ pub fn read_cached_thumbnail(
     id: ThumbnailId,
     inspector: &impl EntryMetadataInspector,
 ) -> Result<Vec<u8>, IpcError> {
-    let relative: String = db.with_reader(|conn| {
-        conn.prepare_cached("SELECT rel_webp_path FROM thumbnails WHERE id=?1")?
-            .query_row([id.0], |row| row.get(0))
+    let record = db.with_reader(|conn| {
+        conn.prepare_cached("SELECT id,cache_key,rel_webp_path,frame_count,width,height FROM ready_thumbnails WHERE id=?1")?
+            .query_row([id.0], ThumbnailRecord::from_row)
             .optional()?
             .ok_or(IpcError::FileNotFound)
     })?;
-    let hash = record_hash(&relative).ok_or(IpcError::CorruptMeshOrAsset)?;
-    let path = cache_root.join(relative);
-    let file = open_resident_checked(&path, None, None, inspector)?;
-    let length = file
-        .metadata()
-        .map_err(|_| IpcError::CorruptMeshOrAsset)?
-        .len();
+    read_thumbnail_record(cache_root, &record, inspector)
+}
+
+#[derive(Debug)]
+pub(crate) struct ThumbnailRecord {
+    pub id: i64,
+    pub key: String,
+    pub relative: String,
+    pub frames: u8,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ThumbnailRecord {
+    pub(crate) fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        use rusqlite::types::ValueRef;
+        let integer = |column| match row.get_ref(column)? {
+            ValueRef::Integer(value) => Ok::<_, rusqlite::Error>(value),
+            _ => Ok(0),
+        };
+        Ok(Self {
+            id: row.get(0)?,
+            key: row.get(1)?,
+            relative: row.get(2)?,
+            frames: u8::try_from(integer(3)?).unwrap_or_default(),
+            width: u32::try_from(integer(4)?).unwrap_or_default(),
+            height: u32::try_from(integer(5)?).unwrap_or_default(),
+        })
+    }
+}
+
+pub(crate) fn read_thumbnail_record(
+    cache_root: &Path,
+    record: &ThumbnailRecord,
+    inspector: &impl EntryMetadataInspector,
+) -> Result<Vec<u8>, IpcError> {
+    if !(matches!(record.frames, 1 | 4)
+        && record.width == u32::from(record.frames) * 256
+        && record.height == 256)
+        || record.key.starts_with("wgpu_v1:")
+    {
+        return Err(IpcError::CorruptMeshOrAsset);
+    }
+    let hash = record_hash(&record.relative).ok_or(IpcError::CorruptMeshOrAsset)?;
+    let path = cache_root.join(&record.relative);
+    check_resident_metadata(&path, None, None, inspector).map_err(IpcError::from)?;
+    let file = fs::File::open(&path).map_err(cache_io_error)?;
+    let length = file.metadata().map_err(cache_io_error)?.len();
     if length > MAX_WEBP_BYTES {
         return Err(IpcError::CorruptMeshOrAsset);
     }
     let mut bytes = Vec::with_capacity(length as usize);
     file.take(MAX_WEBP_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| IpcError::CorruptMeshOrAsset)?;
-    if bytes.len() as u64 > MAX_WEBP_BYTES || blake3::hash(&bytes) != hash {
+        .map_err(cache_io_error)?;
+    if bytes.len() as u64 != length
+        || blake3::hash(&bytes) != hash
+        || bytes.get(8..16) != Some(b"WEBPVP8L")
+    {
         return Err(IpcError::CorruptMeshOrAsset);
     }
     let decoder =
         WebPDecoder::new(Cursor::new(&bytes)).map_err(|_| IpcError::CorruptMeshOrAsset)?;
-    if !matches!(decoder.dimensions(), (256 | 1024, 256)) {
+    if decoder.has_animation() || decoder.dimensions() != (record.width, record.height) {
         return Err(IpcError::CorruptMeshOrAsset);
     }
     Ok(bytes)
@@ -122,32 +176,89 @@ pub(crate) struct CachedImage {
     pub cache_key: String,
     pub relative: String,
     pub frame_count: u8,
+    pub analysis: Option<analysis::Analysis>,
 }
 
-pub(crate) fn lookup_cached_image(
-    db: &Database,
-    root: &Path,
-    key: &str,
-) -> Result<Option<CachedImage>, IpcError> {
-    let record: Option<(i64, String, u8)> = db.with_reader(|conn| {
+pub(crate) struct ThumbnailLookup<'a> {
+    pub db: &'a Database,
+    pub root: &'a Path,
+    pub events: Vec<IndexerBatchUpdatedEvent>,
+}
+
+impl<'a> ThumbnailLookup<'a> {
+    pub(crate) fn new(db: &'a Database, root: &'a Path) -> Self {
+        Self {
+            db,
+            root,
+            events: Vec::new(),
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &str) -> Result<Option<CachedImage>, IpcError> {
+        let Self { db, root, events } = self;
+        let record: Option<(ThumbnailRecord, bool)> = db.with_reader(|conn| {
         Ok(conn
             .prepare_cached(
-                "SELECT id,rel_webp_path,frame_count FROM thumbnails WHERE cache_key=?1",
+                "SELECT t.id,t.cache_key,t.rel_webp_path,t.frame_count,t.width,t.height,coalesce(a.status='valid' AND a.analysis_version=?2,0)
+                   FROM thumbnails t LEFT JOIN thumbnail_analysis a ON a.thumbnail_id=t.id WHERE t.cache_key=?1",
             )?
-            .query_row([key], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_row(rusqlite::params![key,analysis::VERSION], |row| Ok((ThumbnailRecord::from_row(row)?,row.get(6)?)))
             .optional()?)
     })?;
-    let Some((id, relative, frame_count)) = record else {
-        return Ok(None);
-    };
-    match read_cached_thumbnail(db, root, ThumbnailId(id), &OsMetadataInspector) {
-        Ok(_) => Ok(Some(CachedImage {
-            cache_key: key.to_owned(),
-            relative,
-            frame_count,
-        })),
-        Err(IpcError::FileNotFound) => Ok(None),
-        Err(error) => Err(error),
+        let Some((record, analyzed)) = record else {
+            return Ok(None);
+        };
+        let result = read_thumbnail_record(root, &record, &OsMetadataInspector).and_then(|bytes| {
+            if analyzed {
+                Ok(None)
+            } else {
+                analysis::analyze_webp(&bytes, record.frames).map(Some)
+            }
+        });
+        match result {
+            Ok(analysis) => Ok(Some(CachedImage {
+                cache_key: record.key,
+                relative: record.relative,
+                frame_count: record.frames,
+                analysis,
+            })),
+            Err(error) => {
+                events.extend(db.with_writer(|conn| {
+                    let tx = conn.transaction()?;
+                    let mut changes = ThumbnailChanges::default();
+                    if crate::db::assets::store_thumbnail_analysis(
+                        &tx,
+                        record.id,
+                        cache_failure_status(&error),
+                        None,
+                    )? {
+                        changes.record(&tx, record.id)?;
+                        changes.refresh(&tx, false)?;
+                    }
+                    tx.commit()?;
+                    Ok(changes.into_events())
+                })?);
+                match error {
+                    IpcError::FileNotFound | IpcError::CorruptMeshOrAsset => Ok(None),
+                    error => Err(error),
+                }
+            }
+        }
+    }
+}
+
+fn cache_io_error(error: io::Error) -> IpcError {
+    if error.kind() == io::ErrorKind::NotFound {
+        IpcError::FileNotFound
+    } else {
+        IpcError::SourceUnavailable
+    }
+}
+
+pub(crate) fn cache_failure_status(error: &IpcError) -> &'static str {
+    match error {
+        IpcError::FileNotFound | IpcError::CorruptMeshOrAsset => "invalid",
+        _ => "unavailable",
     }
 }
 
@@ -193,17 +304,26 @@ pub(crate) fn store_rgba(
     };
     match check_existing() {
         Ok(()) => {}
-        Err(IpcError::FileNotFound) => {
+        Err(error @ (IpcError::FileNotFound | IpcError::CorruptMeshOrAsset)) => {
             let mut staged =
                 tempfile::NamedTempFile::new_in(shard).map_err(|_| IpcError::CorruptMeshOrAsset)?;
             staged
                 .write_all(&webp)
                 .map_err(|_| IpcError::CorruptMeshOrAsset)?;
             check_directory(shard, guard).map_err(|_| IpcError::CloudPlaceholderBlocked)?;
-            match staged.persist_noclobber(&file) {
-                Ok(_) => {}
-                Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => check_existing()?,
-                Err(_) => return Err(IpcError::CorruptMeshOrAsset),
+            if matches!(error, IpcError::CorruptMeshOrAsset) {
+                // Restore only the bytes named by this content hash. A guarded
+                // regular-file check must succeed before replacing a bad blob.
+                check_resident_metadata(&file, None, None, guard).map_err(IpcError::from)?;
+                staged.persist(&file).map_err(|e| cache_io_error(e.error))?;
+            } else {
+                match staged.persist_noclobber(&file) {
+                    Ok(_) => {}
+                    Err(err) if err.error.kind() == io::ErrorKind::AlreadyExists => {
+                        check_existing()?
+                    }
+                    Err(_) => return Err(IpcError::CorruptMeshOrAsset),
+                }
             }
         }
         Err(err) => return Err(err),
@@ -212,6 +332,7 @@ pub(crate) fn store_rgba(
         cache_key,
         relative,
         frame_count,
+        analysis: Some(analysis::analyze_rgba(pixels, frame_count)?),
     })
 }
 
@@ -232,7 +353,7 @@ fn prune_orphan_cache_with(
     let _gate = db.lock_thumbnail_writes()?;
     let paths = db.with_writer(|conn| {
         let tx = conn.transaction()?;
-        let paths = {
+        let mut paths = {
             let mut stmt = tx.prepare(
                 "WITH refs(id) AS (
                     SELECT thumb_id FROM files
@@ -248,6 +369,10 @@ fn prune_orphan_cache_with(
             let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<Result<std::collections::BTreeSet<_>, _>>()?
         };
+        {
+            let mut retired = tx.prepare("DELETE FROM thumbnail_retired_blobs RETURNING rel_webp_path")?;
+            for path in retired.query_map([], |row| row.get::<_, String>(0))? { paths.insert(path?); }
+        }
         let orphaned = if paths.is_empty() {
             Vec::new()
         } else {

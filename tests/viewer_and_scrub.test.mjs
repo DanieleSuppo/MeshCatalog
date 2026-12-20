@@ -4,6 +4,7 @@ import { after, before, test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { createSsrTestServer } from './fixtures/viteSsr.mjs';
 import { Children, createElement, useLayoutEffect } from 'react';
+import { createRoot } from 'react-dom/client';
 import { mockConvertFileSrc, mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { catalogFixture } from './fixtures/catalog.mjs';
@@ -11,6 +12,8 @@ import { catalogFixture } from './fixtures/catalog.mjs';
 let dom, server, scanStatus;
 let needsConfirmation = false;
 let imageOnlineOnly = false;
+let orphanThumbnailId = 43;
+let reorderOrphan = false;
 let meshBlocked = false;
 let meshTooLarge = false;
 let packOnlineOnly = false;
@@ -31,7 +34,7 @@ function TestCanvas({ children, gl }) {
     'data-ground': object('gridHelper')?.props.position[1] });
 }
 const calls = [];
-const thumb = { id: 42, origin: 'wgpu_render', frameCount: 4, width: 1024, height: 256 };
+const thumb = { id: 42, origin: 'wgpu_render', frameCount: 4, width: 1024, height: 256, preferredFrame: 2 };
 const $ = (selector) => document.querySelector(selector);
 const button = (text, parent = document) => [...(parent?.querySelectorAll('button') ?? [])].find((el) => el.textContent.includes(text));
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -100,7 +103,11 @@ before(async () => {
       else if (zipEntryOnlineOnly) {
         const filename = zipEntryOnlineOnly === 'dropbox_remote' ? 'remoto.stl' : 'pezzo.stl';
         Object.assign(result.items[0], { id: 91, modelId: 20, parentArchiveId: 89, filename, relPath: filename, ext: 'stl', storageState: zipEntryOnlineOnly === 'dropbox_remote' ? 'dropbox_remote' : 'cloud_placeholder', thumbnail: thumb });
-      } else Object.assign(result.items[0], { storageState: imageOnlineOnly ? 'cloud_placeholder' : 'local_resident', thumbnail: { ...thumb, id: 43, frameCount: 1, width: 256 } });
+      } else {
+        const orphan = result.items.find(item => item.id === 99);
+        if (orphan) Object.assign(orphan, { storageState: imageOnlineOnly ? 'cloud_placeholder' : 'local_resident', thumbnail: { ...thumb, id: orphanThumbnailId, frameCount: 1, width: 256 } });
+        if (reorderOrphan) result.items.reverse();
+      }
     }
     return result;
   }, { shouldMockEvents: true });
@@ -128,18 +135,95 @@ test('virtualized cards load ID-only images and scrub four views without viewer 
   (await until(() => button('Atelier', $('main')), 'Open source folder')).click();
   const preview = await until(() => $('main .thumbnail[data-frames="4"]'), 'Render cached atlas');
   assert.match(preview.style.backgroundImage, /http:\/\/mcthumb\.localhost\/42/);
+  assert.equal(preview.style.getPropertyValue('--preferred-frame'), '2');
   preview.getBoundingClientRect = () => ({ left: 100, width: 100 });
   for (const [x, frame] of [[105, '0'], [130, '1'], [155, '2'], [195, '3']]) {
     preview.dispatchEvent(new window.MouseEvent('pointermove', { clientX: x, bubbles: true }));
     assert.equal(preview.style.getPropertyValue('--scrub-frame'), frame);
   }
   preview.dispatchEvent(new window.MouseEvent('pointerout', { bubbles: true }));
-  assert.equal(preview.style.getPropertyValue('--scrub-frame'), '0');
+  assert.equal(preview.style.getPropertyValue('--scrub-frame'), '');
+  assert.equal(preview.style.getPropertyValue('--preferred-frame'), '2');
   assert.equal($('main canvas'), null);
   button('Singoli File').click();
   const standalone = await until(() => $('main article .thumbnail'), 'Render standalone thumbnail');
   assert.match(standalone.style.backgroundImage, /http:\/\/mcthumb\.localhost\/43/);
   assert.ok(!calls.some(([command]) => /thumb|load_.*_viewer/.test(command)));
+});
+
+test('2D cards ignore incoherent frames and reset an old scrub on DTO or item changes', async () => {
+  const { ModelOrFileCard } = await server.ssrLoadModule('/src/components/ModelOrFileCard.tsx');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const canvas = window.HTMLCanvasElement.prototype.getContext;
+  window.HTMLCanvasElement.prototype.getContext = () => assert.fail('2D card accessed pixels or WebGL');
+  const preview = () => host.querySelector('.thumbnail');
+  const render = (id, thumbnail) => root.render(createElement(ModelOrFileCard, { item: { id, modelId: 20,
+    filename: 'Fixture.stl', relPath: 'Fixture.stl', ext: 'stl', sizeBytes: 15, storageState: 'local_resident', thumbnail,
+    heroThumbnail: thumb }, selected: false, onInspect() {} }));
+  const move = (node, type = 'mouse') => {
+    node.getBoundingClientRect = () => ({ left: 0, width: 100 });
+    const event = new window.MouseEvent('pointermove', { clientX: 80, bubbles: true });
+    Object.defineProperty(event, 'pointerType', { value: type });
+    node.dispatchEvent(event);
+  };
+  try {
+    render(1, thumb);
+    let node = await until(preview, 'Sprite rendered');
+    move(node, 'touch');
+    assert.equal(node.style.getPropertyValue('--scrub-frame'), '');
+    move(node);
+    assert.equal(node.style.getPropertyValue('--scrub-frame'), '3');
+    render(1, { ...thumb, preferredFrame: 1 });
+    node = await until(() => preview()?.style.getPropertyValue('--preferred-frame') === '1' && preview(), 'New DTO preference');
+    assert.equal(node.style.getPropertyValue('--scrub-frame'), '');
+    move(node);
+    render(2, { ...thumb, preferredFrame: 1 });
+    await until(() => preview() && !preview().style.getPropertyValue('--scrub-frame'), 'Virtual card reset');
+    for (const [i, bad] of [undefined, null, 1.5, 4, -1, 2, 2].entries()) {
+      const shape = i === 5 ? { frameCount: 1, width: 256 } : i === 6 ? { width: 256 } : {};
+      const id = 100+i;
+      render(2, { ...thumb, id, ...shape, preferredFrame: bad });
+      const next = await until(() => preview()?.style.backgroundImage.includes(`/${id}`) && preview(), 'Fallback thumbnail');
+      assert.equal(next.style.getPropertyValue('--preferred-frame'), '0');
+    }
+    render(2, null);
+    await until(() => !preview(), 'File never uses the model thumbnail');
+  } finally {
+    root.unmount();
+    host.remove();
+    window.HTMLCanvasElement.prototype.getContext = canvas;
+  }
+});
+
+test('folder hero, mosaic and keyboard sample start on the same saved view', async () => {
+  const { FolderCard } = await server.ssrLoadModule('/src/components/FolderCard.tsx');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const root = createRoot(host);
+  const second = { ...thumb, id: 45, preferredFrame: 1 };
+  const folder = { id: 7, name: 'Pack', recursiveModelCount: 2, recursiveFileCount: 3, nestedFolderCount: 0,
+    sampleTitles: [], heroThumbnail: thumb, mosaicThumbnails: [thumb], scrubItems: [
+      { modelId: 1, displayTitle: 'Prima', thumbnail: thumb }, { modelId: 2, displayTitle: 'Seconda', thumbnail: second },
+    ], originKind: 'mixed', hasCloudPlaceholder: true, resinModelCount: 1, fdmModelCount: 0 };
+  const frame = selector => host.querySelector(selector)?.style.getPropertyValue('--preferred-frame');
+  try {
+    root.render(createElement(FolderCard, { folder, onOpen() {} }));
+    const card = await until(() => host.querySelector('button'), 'Folder card');
+    assert.equal(frame('.folder-hero .thumbnail'), '2');
+    assert.equal(frame('.folder-mosaic .thumbnail'), '2');
+    assert.ok(card.textContent.includes('Online-Only'));
+    assert.ok(key(card, 'ArrowRight').defaultPrevented);
+    await until(() => frame('.folder-scrub-preview .thumbnail') === '2', 'First sample retains its angle');
+    const bento = host.querySelector('.folder-bento');
+    bento.getBoundingClientRect = () => ({ left: 0, width: 100 });
+    bento.dispatchEvent(new window.MouseEvent('pointermove', { clientX: 80, bubbles: true }));
+    await until(() => frame('.folder-scrub-preview .thumbnail') === '1', 'Pointer chooses the other model, not an angle');
+    assert.ok(key(card, 'Escape').defaultPrevented);
+    await until(() => !host.querySelector('.folder-scrub-preview'), 'Escape restores hero');
+    assert.equal(frame('.folder-hero .thumbnail'), '2');
+  } finally { root.unmount(); host.remove(); }
 });
 
 test('phase three can pause, resume and stop', async () => {
@@ -429,6 +513,19 @@ test('Space opens standalone 2D with no model detail IPC and never loads Online-
   const detailsBefore = calls.filter(([name]) => name === 'get_model_detail').length;
   standalone.click();
   await until(() => $('#inspector[data-selected="true"]'), 'Select standalone file');
+  const refreshStart = calls.length;
+  reorderOrphan = true;
+  orphanThumbnailId = 431;
+  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [] });
+  await until(() => $('#inspector .thumbnail')?.style.backgroundImage.includes('/431'), 'Ordinary batch updates the orphan after it moves to another slot');
+  reorderOrphan = false;
+  orphanThumbnailId = 432;
+  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [], previewOnly: true });
+  await until(() => $('#inspector .thumbnail')?.style.backgroundImage.includes('/432'), 'Preview-only batch updates the same selected orphan');
+  orphanThumbnailId = 433;
+  await emit('indexer://completed', { sourceId: 1 });
+  await until(() => $('#inspector .thumbnail')?.style.backgroundImage.includes('/433'), 'Completion alone updates the orphan');
+  assert.ok(calls.slice(refreshStart).filter(([name]) => name === 'search_catalog').every(([, { query }]) => query.limit === 96 && query.offset === 0));
   assert.equal(key(document.body, ' ').defaultPrevented, true);
   const image = await until(() => $('dialog img'), 'Loads the original 2D image');
   const src = image.getAttribute('src');
@@ -560,7 +657,11 @@ test('indexer events and confirmed source removal revoke warm viewer entries', a
   const { loadViewerMesh } = await server.ssrLoadModule('/src/api/viewerMeshCache.ts');
   const file = catalogFixture('get_model_detail', { modelId: 20 }).files[1];
   const warm = await loadViewerMesh(file);
-  const batch = updatedModelIds => emit('indexer://batch_updated', { sourceId: file.sourceId, updatedFolderIds: [], updatedModelIds });
+  const batch = (updatedModelIds, previewOnly = undefined) => emit('indexer://batch_updated', { sourceId: file.sourceId, updatedFolderIds: [], updatedModelIds, previewOnly });
+  await batch([file.modelId], true);
+  assert.equal(await loadViewerMesh(file), warm, 'Changing an atlas never invalidates parsed geometry');
+  await batch([], true);
+  assert.equal(await loadViewerMesh(file), warm, 'An orphan-only update does not invalidate the source mesh cache');
   await batch([999]);
   assert.equal(await loadViewerMesh(file), warm);
   await batch([file.modelId]);

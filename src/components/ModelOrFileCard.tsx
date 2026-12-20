@@ -22,7 +22,7 @@ export function ModelOrFileCard({ item, selected, onInspect }: {
   const cloud = placeholder || (model ? item.sourceKind === 'dropbox' : item.storageState === 'dropbox_remote');
   const thumbnail = model ? item.heroThumbnail : item.thumbnail;
   const content = <>
-    {thumbnail && <span className="item-preview"><ThumbnailPreview thumb={thumbnail} scrub /></span>}
+    {thumbnail && <span className="item-preview"><ThumbnailPreview thumb={thumbnail} context={`${model ? 'model' : 'file'}:${item.id}`} scrub /></span>}
     <span className="card-line"><span className="format-badge">{ext?.toUpperCase() || 'PACK'}</span><span className="kind-label">{model ? containers[item.containerKind] : placeholder ? 'File' : storage[item.storageState]}</span></span>
     <strong className="card-title clamp-2" title={title}>{title}</strong>
     <span className="card-path clamp-2" title={path}>{path || 'Radice sorgente'}</span>

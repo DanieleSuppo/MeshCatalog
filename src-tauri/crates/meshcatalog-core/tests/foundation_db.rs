@@ -71,7 +71,7 @@ fn database_reopens_without_losing_data_and_readers_cannot_write() {
     let db = Database::open(&path).unwrap();
     db.with_writer(|writer| {
         assert_eq!(writer.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
-        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 12)] {
+        for (pragma, value) in [("foreign_keys", 1), ("synchronous", 1), ("busy_timeout", 5000), ("temp_store", 2), ("user_version", 13)] {
             assert_eq!(writer.pragma_query_value(None, pragma, |r| r.get::<_, i64>(0))?, value);
         }
         assert_no_unresolved_table(writer)?;
@@ -341,7 +341,9 @@ fn upgrades_real_v4_and_resumes_geometry_without_replacing_embedded_thumbnails()
     db.with_reader(|c| {
         assert_eq!(c.query_row("SELECT count(*) FROM files f JOIN thumbnails t ON t.id=f.thumb_id
             WHERE ext='obj' AND index_pass=3 AND geometry_state='done' AND t.cache_key GLOB 'wgpu_v2:*' AND t.id>44", [], |r|r.get::<_, i64>(0))?, 3);
-        assert_eq!(c.query_row("SELECT count(*) FROM models WHERE (id=11 AND hero_thumb_id>44) OR (id=12 AND hero_thumb_id=43) OR (id=13 AND hero_thumb_id=42) OR (id=14 AND hero_thumb_id=44)", [], |r|r.get::<_, i64>(0))?, 4);
+        assert_eq!(c.query_row("SELECT count(*) FROM models m WHERE id BETWEEN 11 AND 14
+            AND EXISTS(SELECT 1 FROM files f WHERE f.model_id=m.id AND f.thumb_id=m.hero_thumb_id)", [], |r|r.get::<_, i64>(0))?, 4);
+        assert_eq!(c.query_row("SELECT count(*) FROM files WHERE (id=24 AND thumb_id=42) OR (id=26 AND thumb_id=44)", [], |r|r.get::<_, i64>(0))?, 2);
         assert_eq!(c.query_row("SELECT count(*) FROM files WHERE id=23 AND index_pass=3 AND geometry_state='not_applicable' AND pass3_error IS NULL AND thumb_id=43", [], |r|r.get::<_, i64>(0))?, 1);
         assert_eq!(c.query_row("SELECT count(*) FROM files f JOIN models m ON m.id=f.model_id
             JOIN thumbnails t ON t.id=f.thumb_id WHERE f.id=27 AND f.preview_state='extracted'
@@ -380,7 +382,7 @@ fn upgrades_v6_without_rewriting_live_or_fingerprint_overrides() {
     drop(v6);
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 13);
         assert_no_unresolved_table(c)?;
         for (sql, expected) in [
             ("SELECT count(*) FROM model_tags WHERE model_id=11 AND tag_id=42 AND origin='user_override' AND is_excluded=1 AND evidence_json='{}'", 1),
@@ -456,7 +458,7 @@ fn upgrades_v7_additively_and_preserves_catalog_and_constraints() {
     for _ in 0..2 {
         let db = Database::open(&path).unwrap();
         db.with_reader(|c| {
-            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
+            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 13);
             assert_no_unresolved_table(c)?;
             for sql in [
                 "SELECT count(*) FROM sources WHERE id=3 AND account_id IS NULL",
@@ -550,7 +552,7 @@ fn upgrades_v8_with_a_persistent_archive_revision_ledger() {
     db.with_writer(|conn| {
         assert_eq!(
             conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?,
-            12
+            13
         );
         assert_eq!(
             conn.query_row("SELECT cursor_token FROM sources WHERE id=1", [], |r| {
@@ -608,7 +610,7 @@ fn upgrades_v5_without_changing_catalog_ids_or_fts() {
 
     let db = Database::open(&path).unwrap();
     db.with_reader(|c| {
-        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
+        assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 13);
         assert_no_unresolved_table(c)?;
         for sql in [
             "SELECT count(*) FROM sources WHERE id=3 AND root_uri='local://test'",
@@ -850,15 +852,15 @@ fn database_rejects_future_schema_without_changing_its_version() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.db");
     let conn = Connection::open(&path).unwrap();
-    conn.pragma_update(None, "user_version", 13).unwrap();
+    conn.pragma_update(None, "user_version", 14).unwrap();
     assert!(matches!(
         Database::open(&path),
-        Err(meshcatalog_core::error::IpcError::UnsupportedSchema(13))
+        Err(meshcatalog_core::error::IpcError::UnsupportedSchema(14))
     ));
     assert_eq!(
         conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
             .unwrap(),
-        13
+        14
     );
 }
 
@@ -898,6 +900,79 @@ fn seed_legacy_files(conn: &Connection) {
 }
 
 #[test]
+fn upgrades_v12_without_reading_or_replacing_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("v12.db");
+    let cache_path = tmp.path().join("old.webp");
+    let backup_db = tmp.path().join("backup.db");
+    let backup_cache = tmp.path().join("backup.webp");
+    let original = b"not decodable; migration must leave it alone";
+    std::fs::write(&cache_path, original).unwrap();
+    let v12 = Connection::open(&db_path).unwrap();
+    install_legacy_schema(&v12, 11);
+    seed_legacy_files(&v12);
+    v12.execute_batch(include_str!("../migrations/012_file_search_version.sql"))
+        .unwrap();
+    v12.execute_batch("PRAGMA user_version=12;
+        INSERT INTO thumbnails VALUES (42,'wgpu_v2:test','old.webp','wgpu_render',4,1024,256,0);
+        UPDATE files SET thumb_id=42 WHERE id=10;
+        UPDATE models SET hero_thumb_id=42 WHERE id=7;
+        INSERT INTO tags VALUES (1,'category','tag','Tag','Tag');
+        INSERT INTO model_tags(model_id,tag_id,origin) VALUES(7,1,'user_override');
+        INSERT INTO fingerprint_overrides(fingerprint,tag_id,updated_at) VALUES('fingerprint',1,0);").unwrap();
+    drop(v12);
+    std::fs::copy(&db_path, &backup_db).unwrap();
+    std::fs::copy(&cache_path, &backup_cache).unwrap();
+
+    let db = Database::open(&db_path).unwrap();
+    db.with_writer(|c| {
+        assert_eq!(c.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))?, "wal");
+        for (sql, expected) in [
+            ("PRAGMA user_version", 13),
+            ("SELECT count(*) FROM thumbnail_analysis", 0),
+            ("SELECT count(*) FROM thumbnails WHERE id=42 AND rel_webp_path='old.webp'", 1),
+            ("SELECT count(*) FROM files WHERE id=10 AND model_id=7 AND thumb_id=42 AND geometry_state='failed'", 1),
+            ("SELECT count(*) FROM models WHERE id=7 AND taxonomy_version=3 AND hero_thumb_id=42 AND cover_rank_version=0", 1),
+            ("SELECT count(*) FROM sources WHERE id=1 AND folder_preview_version=0", 1),
+            ("SELECT count(*) FROM files_fts WHERE files_fts MATCH 'legacy'", 2),
+            ("SELECT count(*) FROM model_tags WHERE model_id=7 AND origin='user_override'", 1),
+            ("SELECT count(*) FROM fingerprint_overrides WHERE fingerprint='fingerprint'", 1),
+        ] {
+            assert_eq!(c.query_row(sql, [], |r| r.get::<_, i64>(0))?, expected, "{sql}");
+        }
+        for values in ["42,0,'valid',2,1", "42,1,'valid',1.5,1", "42,1,'valid',4,1",
+                       "42,1,'invalid',0,1", "42,1,'unavailable',3,1", "42,1,'unknown',NULL,NULL",
+                       "42,1,'valid',NULL,0.5", "999,1,'valid',NULL,NULL"] {
+            assert_eq!(c.execute(&format!("INSERT INTO thumbnail_analysis VALUES ({values})"), []).unwrap_err().sqlite_error_code(), Some(ErrorCode::ConstraintViolation));
+        }
+        c.execute("INSERT INTO thumbnail_analysis VALUES (42,1,'valid',2,30)", [])?;
+        assert!(c.execute("UPDATE thumbnails SET rel_webp_path='other.webp' WHERE id=42", []).is_err());
+        c.execute("DELETE FROM thumbnails WHERE id=42", [])?;
+        assert_eq!(c.query_row("SELECT count(*) FROM thumbnail_analysis", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }).unwrap();
+    drop(db);
+    assert_eq!(std::fs::read(&cache_path).unwrap(), original);
+    let restored = tmp.path().join("restored.db");
+    let restored_cache = tmp.path().join("restored.webp");
+    std::fs::copy(backup_db, &restored).unwrap();
+    std::fs::copy(backup_cache, &restored_cache).unwrap();
+    let conn = Connection::open(restored).unwrap();
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        12
+    );
+    assert_eq!(
+        conn.query_row("SELECT thumb_id FROM files WHERE id=10", [], |r| r
+            .get::<_, i64>(0))
+            .unwrap(),
+        42
+    );
+    assert_eq!(std::fs::read(restored_cache).unwrap(), original);
+}
+
+#[test]
 fn upgrades_real_v11_additively_and_does_not_repeat_on_reopen() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v11.db");
@@ -907,7 +982,7 @@ fn upgrades_real_v11_additively_and_does_not_repeat_on_reopen() {
     drop(conn);
     for (associated, loose) in [(0, 0), (4, 0)] {
         Database::open(&path).unwrap().with_writer(|c| {
-            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 12);
+            assert_eq!(c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))?, 13);
             let files = c.prepare("SELECT id,model_id,search_version FROM files ORDER BY id")?
                 .query_map([], |r| Ok((r.get::<_,i64>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,i64>(2)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -968,6 +1043,33 @@ fn v11_existing_catalog_recovers_both_fts_without_reimport() {
         assert_eq!(c.query_row("SELECT count(*) FROM files WHERE search_version=?1", [TAXONOMY_RULES_VERSION], |r| r.get::<_, i64>(0))?, 2);
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn conflicting_v13_column_rolls_back_new_tables_and_markers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("blocked-v13.db");
+    let conn = Connection::open(&path).unwrap();
+    install_legacy_schema(&conn, 11);
+    conn.execute_batch(include_str!("../migrations/012_file_search_version.sql"))
+        .unwrap();
+    conn.execute_batch("PRAGMA user_version=12; ALTER TABLE sources ADD COLUMN folder_preview_version INTEGER DEFAULT 6;").unwrap();
+    assert!(Database::open(&path).is_err());
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        12
+    );
+    assert_eq!(conn.query_row("SELECT count(*) FROM sqlite_schema WHERE name IN ('thumbnail_analysis','thumbnail_retired_blobs','ready_thumbnails')",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    assert_eq!(
+        conn.query_row(
+            "SELECT count(*) FROM pragma_table_info('models') WHERE name='cover_rank_version'",
+            [],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
 }
 
 #[test]

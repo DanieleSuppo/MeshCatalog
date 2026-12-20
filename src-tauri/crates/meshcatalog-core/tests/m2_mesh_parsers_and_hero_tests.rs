@@ -181,7 +181,7 @@ fn three_mf_ignores_parts_outside_the_build() {
 }
 
 #[test]
-fn heterogeneous_resident_corpus_gets_thumbnails_and_rich_mesh_wins_pack_hero() {
+fn heterogeneous_resident_corpus_gets_thumbnails_and_whole_mesh_wins_pack_hero() {
     use meshcatalog_core::{
         mesh::NormalizedMesh,
         pipeline::{run_graphics_scan, GraphicsPasses, PauseGate},
@@ -223,9 +223,9 @@ fn heterogeneous_resident_corpus_gets_thumbnails_and_rich_mesh_wins_pack_hero() 
         f.file(name, bytes);
     }
     let rich = ["v 0 0 0\nv 1 0 0\nv 0 1 0\n", &"f 1 2 3\n".repeat(2_000)].concat();
-    f.file("pack/rich.obj", rich.as_bytes());
+    f.file("pack/Complete.obj", rich.as_bytes());
     f.file(
-        "pack/minor.obj",
+        "pack/Body.obj",
         b"v 0 0 0\nv 10000 0 0\nv 0 10000 0\nf 1 2 3\n",
     );
     run_graphics_scan(
@@ -254,10 +254,173 @@ fn heterogeneous_resident_corpus_gets_thumbnails_and_rich_mesh_wins_pack_hero() 
         let (covered,total): (i64,i64) = db.query_row("SELECT count(thumb_id), count(*) FROM files", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
         assert_eq!(total, 7);
         assert!(covered * 100 >= total * 95);
-        let hero: String = db.query_row("SELECT f.filename FROM files f JOIN models m ON m.hero_thumb_id=f.thumb_id AND m.id=f.model_id WHERE f.filename IN ('rich.obj','minor.obj')", [], |r| r.get(0))?;
-        assert_eq!(hero, "rich.obj");
+        let hero: String = db.query_row("SELECT f.filename FROM files f JOIN models m ON m.hero_thumb_id=f.thumb_id AND m.id=f.model_id WHERE f.filename IN ('Complete.obj','Body.obj')", [], |r| r.get(0))?;
+        assert_eq!(hero, "Complete.obj");
         Ok(())
     }).unwrap();
+}
+
+#[test]
+fn representative_cover_uses_context_not_origin_or_size() {
+    use meshcatalog_core::{
+        pipeline::{run_pending_passes, GraphicsPasses, PauseGate},
+        scanner::attr_guard::OsMetadataInspector,
+        thumbs::{initialize_cache, renderer::MockThumbnailRenderer},
+    };
+    use rusqlite::params;
+    use tokio_util::sync::CancellationToken;
+    type Candidate = (&'static str, &'static str, i64, i64);
+    let cases: [(&str, &[Candidate], Option<&str>); 12] = [
+        (
+            "BlueDragon",
+            &[
+                ("BlueDragon Complete.stl", "wgpu_render", 62_600_000, 1000),
+                ("BlueDragon Base.stl", "wgpu_render", 82_700_000, 5000),
+            ],
+            Some("BlueDragon Complete.stl"),
+        ),
+        (
+            "Diplodocus",
+            &[
+                ("Diplodocus Whole.stl", "wgpu_render", 15_000_000, 1000),
+                ("Diplodocus Body.stl", "wgpu_render", 20_000_000, 6000),
+            ],
+            Some("Diplodocus Whole.stl"),
+        ),
+        (
+            "Basette",
+            &[
+                ("round_base.stl", "wgpu_render", 1, 1000),
+                ("kit_screw.stl", "wgpu_render", 2, 6000),
+            ],
+            Some("round_base.stl"),
+        ),
+        (
+            "Kit",
+            &[
+                ("Kit Assembled.jpg", "creator_image", 1, 0),
+                ("screw.stl", "wgpu_render", 2, 6000),
+            ],
+            Some("Kit Assembled.jpg"),
+        ),
+        (
+            "Knight",
+            &[
+                ("Knight Complete.stl", "wgpu_render", 1, 1000),
+                ("Knight PFV supports.png", "creator_image", 2, 0),
+            ],
+            Some("Knight Complete.stl"),
+        ),
+        (
+            "Dragon Set",
+            &[
+                ("Dragon Set comparison.png", "creator_image", 1, 0),
+                ("Dragon Part 1.stl", "wgpu_render", 2, 6000),
+            ],
+            Some("Dragon Set comparison.png"),
+        ),
+        (
+            "Knight",
+            &[
+                ("Knight Whole.3mf", "3mf_plate", 1, 0),
+                ("Other Piece.jpg", "creator_image", 2, 0),
+            ],
+            Some("Knight Whole.3mf"),
+        ),
+        (
+            "Knight",
+            &[
+                ("Knight Whole clean.stl", "wgpu_render", 10_000_000, 1000),
+                (
+                    "Knight Whole supported.stl",
+                    "wgpu_render",
+                    20_000_000,
+                    6000,
+                ),
+            ],
+            Some("Knight Whole clean.stl"),
+        ),
+        (
+            "Knight",
+            &[
+                ("Knight Assembled.stl", "wgpu_render", 1, 1000),
+                ("Knight Whole Body.stl", "wgpu_render", 2, 6000),
+            ],
+            Some("Knight Assembled.stl"),
+        ),
+        (
+            "Knight",
+            &[
+                ("Knight A.stl", "wgpu_render", 1, 1000),
+                ("Knight B.stl", "wgpu_render", 1, 1000),
+            ],
+            Some("Knight A.stl"),
+        ),
+        (
+            "Knight",
+            &[
+                ("Knight Whole.stl", "wgpu_render", 104_857_601, 1000),
+                ("Knight Guide.png", "creator_image", 1, 0),
+            ],
+            Some("Knight Whole.stl"),
+        ),
+        (
+            "Knight",
+            &[("Knight Guide.png", "creator_image", 1, 0)],
+            None,
+        ),
+    ];
+    for reversed in [false, true] {
+        let f = common::Fixture::new();
+        f.db.with_writer(|c| {
+            for (index, (title, candidates, _)) in cases.iter().enumerate() {
+                let m = index as i64 + 1;
+                let pack = format!("fixture://{m}");
+                c.execute("INSERT INTO models(id,source_id,container_kind,canonical_uri,display_title,raw_name,updated_at) VALUES(?1,?2,?3,?4,?5,?5,0)", params![m,f.source,if index % 2 == 0 {"folder_pack"} else {"zip_archive"},pack,title])?;
+                c.execute("INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,preview_state,geometry_state) VALUES(?1,?2,?3,'probe.stl','probe.stl','stl','local_resident',1,'pending','not_applicable')", params![m,f.source,format!("{pack}/probe.stl")])?;
+                let mut ordered = candidates.to_vec();
+                if reversed { ordered.reverse(); }
+                for (i,(name,origin,size,triangles)) in ordered.into_iter().enumerate() {
+                    let t = m*10+i as i64;
+                    let frames = if origin == "wgpu_render" {4} else {1};
+                    c.execute("INSERT INTO thumbnails VALUES(?1,?2,?2,?3,?4,?4*256,256,0)",params![t, format!("cache:{m}:{name}"),origin,frames])?;
+                    c.execute("INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id,triangle_count,bbox_x_mm,bbox_y_mm,bbox_z_mm,preview_state,geometry_state) VALUES(?1,?2,?3,?4,?4,?5,'local_resident',?6,?7,?8,1,1,1,'extracted','done')",params![m,f.source,format!("{pack}/{name}"),name,name.rsplit('.').next(),size,t,triangles])?;
+                }
+            }
+            Ok(())
+        }).unwrap();
+        run_pending_passes(
+            &f.db,
+            f.source,
+            &OsMetadataInspector,
+            &CancellationToken::new(),
+            &mut common::Events::default(),
+            GraphicsPasses {
+                cache: &initialize_cache(&f.root.with_file_name("cache")).unwrap(),
+                renderer: &MockThumbnailRenderer,
+                gate: &PauseGate::default(),
+            },
+        )
+        .unwrap();
+        for (index, (_, candidates, expected)) in cases.iter().enumerate() {
+            let detail = f.db.get_model_detail(index as i64 + 1).unwrap();
+            assert!(candidates
+                .iter()
+                .all(|(name, _, _, _)| detail.files.iter().any(|f| f.filename == *name)));
+            let actual = detail.hero_thumbnail.and_then(|hero| {
+                detail
+                    .files
+                    .iter()
+                    .find(|f| f.thumbnail.as_ref().is_some_and(|t| t.id == hero.id))
+            });
+            assert_eq!(
+                actual.map(|f| f.filename.as_str()),
+                *expected,
+                "archetipo {}",
+                index + 1
+            );
+        }
+    }
 }
 
 mod common;

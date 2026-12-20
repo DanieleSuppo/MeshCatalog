@@ -35,11 +35,11 @@ const SUBTREE: &str = "WITH RECURSIVE subtree(id,source_id) AS (
 ) ";
 const MODEL_COLUMNS: &str = "i.id,i.source_id,i.folder_id,i.container_kind,i.canonical_uri,i.display_title,
     i.raw_name,i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,s.root_uri,
-    t.id,t.origin,t.frame_count,t.width,t.height,s.kind";
+    t.id,t.origin,t.frame_count,t.width,t.height,t.preferred_frame,t.analysis_version,s.kind";
 const FILE_COLUMNS: &str =
     "i.id,i.model_id,i.source_id,i.folder_id,i.parent_archive_id,p.filename,i.uri,
     i.rel_path,i.filename,i.ext,i.storage_state,i.size_bytes,i.mtime_unix,s.root_uri,p.uri,
-    t.id,t.origin,t.frame_count,t.width,t.height,i.triangle_count,i.bbox_x_mm,i.bbox_y_mm,i.bbox_z_mm,p.storage_state";
+    t.id,t.origin,t.frame_count,t.width,t.height,t.preferred_frame,t.analysis_version,i.triangle_count,i.bbox_x_mm,i.bbox_y_mm,i.bbox_z_mm,p.storage_state";
 
 impl Database {
     pub fn get_folder_tree(&self, filter: SourceFilter) -> Result<Vec<FolderTreeNode>, IpcError> {
@@ -182,10 +182,10 @@ impl Database {
             let tx = conn.unchecked_transaction()?;
             let mut detail = tx.query_row(
                 "SELECT i.id,i.source_id,s.name,i.container_kind,i.canonical_uri,i.display_title,i.raw_name,
-                  i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,t.id,t.origin,t.frame_count,t.width,t.height,s.kind
-                 FROM models i JOIN sources s ON s.id=i.source_id LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id WHERE i.id=?1", [model_id], |row| Ok(ModelDetailDto {
+                  i.primary_ext,i.has_cloud_placeholder,i.file_count,i.total_bytes,i.updated_at,t.id,t.origin,t.frame_count,t.width,t.height,t.preferred_frame,t.analysis_version,s.kind
+                 FROM models i JOIN sources s ON s.id=i.source_id LEFT JOIN ready_thumbnails t ON t.id=i.hero_thumb_id WHERE i.id=?1", [model_id], |row| Ok(ModelDetailDto {
                     id: row.get(0)?, source_id: row.get(1)?, source_name: row.get(2)?, container_kind: container(row, 3)?,
-                    source_kind: source_kind_from_row(row, 17)?,
+                    source_kind: source_kind_from_row(row, 19)?,
                     canonical_uri: row.get(4)?, display_title: row.get(5)?, raw_name: row.get(6)?,
                     primary_ext: row.get(7)?, has_cloud_placeholder: row.get(8)?, file_count: row.get(9)?,
                     total_bytes: row.get(10)?, updated_at: row.get(11)?, hero_thumbnail: thumbnail(row, 12)?, files: Vec::new(), tags: Vec::new(),
@@ -193,7 +193,7 @@ impl Database {
             ).optional()?.ok_or(IpcError::ModelNotFound)?;
             detail.files = tx.prepare_cached(&format!("SELECT {FILE_COLUMNS} FROM files i
                     JOIN sources s ON s.id=i.source_id LEFT JOIN files p ON p.id=i.parent_archive_id AND p.source_id=i.source_id
-                    LEFT JOIN thumbnails t ON t.id=i.thumb_id
+                    LEFT JOIN ready_thumbnails t ON t.id=i.thumb_id
                     WHERE i.model_id=?1 ORDER BY i.rel_path COLLATE NOCASE,i.id"))?
                 .query_map([model_id], |row| file_card(row, false))?.collect::<Result<_, _>>()?;
             let mut refs = BTreeMap::<i64, Vec<String>>::new();
@@ -354,10 +354,10 @@ fn subfolders(conn: &Connection, query: &SearchQuery) -> rusqlite::Result<Vec<Fo
                 resin_model_count: r.get(10)?, fdm_model_count: r.get(11)? };
             let hero = r.get::<_, Option<i64>>(13)?;
             let mut seen: BTreeSet<_> = hero.into_iter().collect();
-            let mosaic: Vec<_> = json_array(r,14)?.into_iter().filter(|&id| seen.insert(id)).take(FOLDER_MOSAIC_LIMIT).collect();
+            let mosaic: Vec<_> = json_array(r,14)?.into_iter().filter(|&id| seen.insert(id)).collect();
             let mut seen = BTreeSet::new();
             let scrub: Vec<_> = json_array::<StoredScrubItem>(r,15)?.into_iter()
-                .filter(|item| seen.insert(item.model_id)).take(FOLDER_SCRUB_LIMIT).collect();
+                .filter(|item| seen.insert(item.model_id)).collect();
             Ok((card,hero,mosaic,scrub))
         })?.collect::<Result<Vec<_>, _>>()?;
     let ids: BTreeSet<_> = rows
@@ -373,8 +373,8 @@ fn subfolders(conn: &Connection, query: &SearchQuery) -> rusqlite::Result<Vec<Fo
     if !ids.is_empty() {
         // One batch lookup, even when the number of IDs exceeds SQLite's variable limit.
         let mut stmt = conn.prepare_cached(
-            "SELECT t.id,t.origin,t.frame_count,t.width,t.height
-            FROM json_each(?1) j JOIN thumbnails t ON t.id=j.value",
+            "SELECT t.id,t.origin,t.frame_count,t.width,t.height,t.preferred_frame,t.analysis_version
+            FROM json_each(?1) j JOIN ready_thumbnails t ON t.id=j.value",
         )?;
         let mut rows = stmt.query([serde_json::json!(ids).to_string()])?;
         while let Some(row) = rows.next()? {
@@ -390,6 +390,7 @@ fn subfolders(conn: &Connection, query: &SearchQuery) -> rusqlite::Result<Vec<Fo
             card.mosaic_thumbnails = mosaic
                 .into_iter()
                 .filter_map(|id| thumbs.get(&id).cloned())
+                .take(FOLDER_MOSAIC_LIMIT)
                 .collect();
             card.scrub_items = scrub
                 .into_iter()
@@ -400,6 +401,7 @@ fn subfolders(conn: &Connection, query: &SearchQuery) -> rusqlite::Result<Vec<Fo
                         thumbnail: thumbs.get(&item.thumb_id)?.clone(),
                     })
                 })
+                .take(FOLDER_SCRUB_LIMIT)
                 .collect();
             card
         })
@@ -438,7 +440,7 @@ fn model_card(row: &Row<'_>) -> rusqlite::Result<ModelCardDto> {
         id: row.get(0)?,
         source_id: row.get(1)?,
         folder_id: row.get(2)?,
-        source_kind: source_kind_from_row(row, 18)?,
+        source_kind: source_kind_from_row(row, 20)?,
         container_kind: container(row, 3)?,
         canonical_uri: uri,
         display_title: row.get(5)?,
@@ -466,7 +468,7 @@ fn file_card(row: &Row<'_>, contextual: bool) -> rusqlite::Result<FileCardDto> {
     } else {
         internal_path
     };
-    let parent_storage: Option<&str> = row.get_ref(24)?.as_str_or_null()?;
+    let parent_storage: Option<&str> = row.get_ref(26)?.as_str_or_null()?;
     let storage_state =
         match super::assets::effective_storage(row.get_ref(10)?.as_str()?, parent_storage) {
             "local_resident" => StorageState::LocalResident,
@@ -490,12 +492,12 @@ fn file_card(row: &Row<'_>, contextual: bool) -> rusqlite::Result<FileCardDto> {
         size_bytes: row.get(11)?,
         mtime_unix: row.get(12)?,
         thumbnail: thumbnail(row, 15)?,
-        geometry: match row.get::<_, Option<u32>>(20)? {
+        geometry: match row.get::<_, Option<u32>>(22)? {
             Some(triangle_count) => Some(GeometryMetricsDto {
                 triangle_count,
-                bbox_x_mm: row.get(21)?,
-                bbox_y_mm: row.get(22)?,
-                bbox_z_mm: row.get(23)?,
+                bbox_x_mm: row.get(23)?,
+                bbox_y_mm: row.get(24)?,
+                bbox_z_mm: row.get(25)?,
             }),
             None => None,
         },
@@ -525,6 +527,13 @@ fn thumbnail(row: &Row<'_>, start: usize) -> rusqlite::Result<Option<ThumbnailDt
         frame_count,
         width: row.get(start + 3)?,
         height: row.get(start + 4)?,
+        preferred_frame: if row.get::<_, Option<i64>>(start + 6)?
+            == Some(crate::thumbs::analysis::VERSION)
+        {
+            row.get(start + 5)?
+        } else {
+            None
+        },
     }))
 }
 

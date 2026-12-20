@@ -10,6 +10,93 @@ use meshcatalog_core::{
 use tokio_util::sync::CancellationToken;
 
 #[test]
+fn pass3_byte_boundary_is_inclusive_for_loose_and_indexed_members() {
+    use meshcatalog_core::scanner::attr_guard::{EntryMetadata, EntryMetadataInspector};
+    use std::{cell::RefCell, collections::BTreeSet, path::Path};
+    #[derive(Default)]
+    struct Seen(RefCell<BTreeSet<String>>);
+    impl EntryMetadataInspector for Seen {
+        fn inspect(&self, path: &Path) -> std::io::Result<EntryMetadata> {
+            if let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.starts_with("edge-"))
+            {
+                self.0.borrow_mut().insert(name.to_owned());
+            }
+            OsMetadataInspector.inspect(path)
+        }
+    }
+    let f = Fixture::new();
+    let limit = 100i64 << 20;
+    f.db.with_writer(|c| {
+        c.execute("INSERT INTO models(id,source_id,container_kind,canonical_uri,display_title,raw_name,updated_at) VALUES(90,?1,'folder_pack','fixture://test','Pack','Pack',0)",[f.source])?;
+        for (i,size) in [limit-1,limit,limit+1].into_iter().enumerate() {
+            let loose=format!("edge-{i}.obj"); let zip=format!("edge-{i}.zip");
+            f.file(&loose,b"obj"); f.file(&zip,b"zip");
+            for (file,ext,length,state) in [(&loose,"obj",size,"pending"),(&zip,"zip",3,"not_applicable")] {
+                c.execute("INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,preview_state,geometry_state)
+                    SELECT 90,id,root_uri || '/' || ?2,?2,?2,?3,'local_resident',?4,'not_applicable',?5 FROM sources WHERE id=?1",rusqlite::params![f.source,file,ext,length,state])?;
+            }
+            let parent=c.last_insert_rowid(); let uri=format!("fixture://{zip}/obj");
+            c.execute("INSERT INTO files(model_id,source_id,parent_archive_id,uri,rel_path,filename,ext,storage_state,size_bytes,zip_entry_csize,zip_entry_offset,zip_entry_method,preview_state,geometry_state)
+                VALUES(90,?1,?2,?3,'mesh.obj','mesh.obj','obj','zip_entry',?4,3,0,0,'not_applicable','pending')",rusqlite::params![f.source,parent,uri,size])?;
+        }
+        Ok(())
+    }).unwrap();
+    let guard = Seen::default();
+    let cache = initialize_cache(&f.root.with_file_name("app")).unwrap();
+    run_pending_passes(
+        &f.db,
+        f.source,
+        &guard,
+        &CancellationToken::new(),
+        &mut Events::default(),
+        GraphicsPasses {
+            cache: &cache,
+            gate: &PauseGate::default(),
+            renderer: &MockThumbnailRenderer,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        guard.0.into_inner().into_iter().collect::<Vec<_>>(),
+        ["edge-0.obj", "edge-0.zip", "edge-1.obj", "edge-1.zip"]
+    );
+    f.db.with_reader(|c| {
+        assert_eq!(
+            c.query_row(
+                "SELECT count(*) FROM files WHERE geometry_state='skipped_size'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )?,
+            2
+        );
+        Ok(())
+    })
+    .unwrap();
+}
+
+#[test]
+fn automatic_triangle_budget_accepts_the_declared_boundary_before_integrity_checks() {
+    use meshcatalog_core::mesh::{parse_mesh, MeshError, AUTOMATIC_TRIANGLE_LIMIT};
+    let limit = 3_000_000;
+    assert_eq!(AUTOMATIC_TRIANGLE_LIMIT, limit);
+    for count in [limit - 1, limit, limit + 1] {
+        let mut ply=format!("ply\nformat ascii 1.0\nelement vertex 3\nproperty float x\nproperty float y\nproperty float z\nelement face {count}\nproperty list uchar int vertex_indices\nend_header\n").into_bytes();
+        // Satisfy the declaration sanity check, but fail immediately when the
+        // parser reads the first vertex. No full-size geometry is allocated.
+        ply.resize(count as usize, 0);
+        let result = parse_mesh("ply", &ply, AUTOMATIC_TRIANGLE_LIMIT);
+        if count > limit {
+            assert!(matches!(result,Err(MeshError::TriangleLimit(n)) if n==count));
+        } else {
+            assert!(matches!(result, Err(MeshError::Corrupt)));
+        }
+    }
+}
+
+#[test]
 fn paused_work_wakes_on_resume_and_cancel() {
     use std::{sync::mpsc, time::Duration};
     let gate = PauseGate::default();

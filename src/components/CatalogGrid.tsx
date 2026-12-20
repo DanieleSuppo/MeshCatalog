@@ -14,6 +14,8 @@ interface GridProps {
   onOpen: (folder: FolderCardDto) => void;
   onInspect: (modelId: number | null, itemId: number, item: FileCardDto | ModelCardDto) => void;
   selectedItemId: number | null;
+  orphanId?: number;
+  onOrphanRead?: (file: FileCardDto) => void;
   // Affinity reuses this virtualized grid with its own total, heading, and page loader (same viewMode).
   loadPage?: (offset: number) => Promise<SearchResultPage['items']>;
   headingText?: string;
@@ -23,7 +25,7 @@ interface GridProps {
 }
 
 // Only unfiltered root browsing uses recursive totals without displaying items.
-export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, selectedItemId, loadPage, headingText, totalOverride, viewportLabel, sectionKey }: GridProps) {
+export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, selectedItemId, orphanId, onOrphanRead, loadPage, headingText, totalOverride, viewportLabel, sectionKey }: GridProps) {
   const viewport = useRef<HTMLDivElement>(null);
   const [columns, setColumns] = useState(1);
   useEffect(() => {
@@ -80,6 +82,18 @@ export function CatalogGrid({ query, firstPage, revision, onOpen, onInspect, sel
   }, [query, startPage, endPage, cache, loadPage]);
   const window = useCatalogRead(loadWindow, 0);
   const pageAt = (i: number) => i < query.limit ? firstPage.items[i] : cache.get(Math.floor(i / query.limit))?.items?.[i % query.limit];
+  // Reuse the first page and the loaded window (including affinity). A missing
+  // slot is not evidence that the file or its thumbnail was removed.
+  let orphan: FileCardDto | undefined;
+  if (orphanId !== undefined) {
+    const matches = (item: Items[number]): item is FileCardDto => 'modelId' in item && item.id === orphanId;
+    orphan = firstPage.items.find(matches);
+    for (const { items } of cache.values()) {
+      if (orphan) break;
+      orphan = items?.find(matches);
+    }
+  }
+  useEffect(() => { if (orphan) onOrphanRead?.(orphan); }, [orphan, onOrphanRead]);
 
   return <>
     {window.error && <div role="alert" className="notice">{window.error} <button onClick={window.retry}>Riprova</button></div>}

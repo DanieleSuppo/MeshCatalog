@@ -104,6 +104,29 @@ fn serves_only_matching_immutable_webp_bytes() {
 }
 
 #[test]
+fn rejects_dimensions_that_disagree_with_the_immutable_record() {
+    let cache = CacheFixture::new();
+    let path = meshcatalog_core::thumbs::thumbnail_relative_path(&cache.bytes);
+    cache
+        .db
+        .with_writer(|c| {
+            c.execute(
+                "INSERT INTO thumbnails VALUES (2,'atlas',?1,'wgpu_render',4,1024,256,0)",
+                [path],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(read_cached_thumbnail(
+        &cache.db,
+        &cache.root,
+        "2".parse().unwrap(),
+        &OsMetadataInspector
+    )
+    .is_err());
+}
+
+#[test]
 fn rejects_malformed_record_paths_before_inspecting_any_file() {
     struct NoFilesystem;
     use meshcatalog_core::scanner::attr_guard::{EntryMetadata, EntryMetadataInspector};

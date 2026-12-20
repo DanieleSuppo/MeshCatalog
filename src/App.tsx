@@ -104,10 +104,11 @@ function useIndexer(refresh: (changedModels?: ReadonlySet<number>) => void) {
       }),
       ipc.listenIndexer('indexer://batch_updated', batch => {
         if (!alive) return;
-        invalidateViewerMeshes(batch.sourceId, new Set(batch.updatedModelIds));
+        if (batch.previewOnly !== true) invalidateViewerMeshes(batch.sourceId, new Set(batch.updatedModelIds));
         for (const id of batch.updatedModelIds) changedModels.add(id);
         if (batchTimer === undefined) batchTimer = window.setTimeout(() => {
-          batchTimer = undefined; refresh(changedModels); changedModels = new Set();
+          batchTimer = undefined; refresh(changedModels);
+          changedModels = new Set();
         }, 300);
       }),
       ipc.listenIndexer('indexer://error', p => {
@@ -185,7 +186,9 @@ export function App() {
   const [revision, setRevision] = useState(0);
   const [accountRevision, setAccountRevision] = useState(0);
   const refreshDropboxStatus = useCallback(() => setAccountRevision(v => v + 1), []);
-  const [selection, select] = useState<{ modelId: number | null; itemId: number; item: FileCardDto | ModelCardDto; revision: number } | null>(null);
+  const [selection, select] = useState<{
+    modelId: number | null; itemId: number; item: FileCardDto | ModelCardDto; revision: number;
+  } | null>(null);
   const [pieceId, selectPiece] = useState<number>();
   const [quickLook, setQuickLook] = useState(false);
   const modelId = selection?.modelId ?? null;
@@ -193,6 +196,10 @@ export function App() {
   const detail = useCatalogRead(loadDetail, selection?.revision ?? 0);
   const selectedItem = selection?.item;
   const itemFile = selectedItem && 'modelId' in selectedItem ? selectedItem : undefined;
+  const orphanId = modelId === null ? itemFile?.id : undefined;
+  const refreshOrphan = useCallback((file: FileCardDto) => select(s =>
+    s?.modelId === null && s.itemId === file.id && s.item.sourceId === file.sourceId && s.item !== file
+      ? { ...s, item: file } : s), []);
   const modelCard = selectedItem && 'containerKind' in selectedItem ? selectedItem : undefined;
   const { files, pieces, defaultPiece } = useMemo(() => {
     const files = detail.value?.files ?? [];
@@ -225,7 +232,11 @@ export function App() {
   const refresh = useCallback((changedModels?: ReadonlySet<number>) => {
     setRevision(v => v + 1);
     if (!changedModels) refreshDropboxStatus();
-    select(s => s && (!changedModels || (s.modelId !== null && changedModels.has(s.modelId))) ? { ...s, revision: s.revision + 1 } : s);
+    select(s => {
+      if (!s) return s;
+      if (s.modelId !== null && (!changedModels || changedModels.has(s.modelId))) return { ...s, revision: s.revision + 1 };
+      return s;
+    });
   }, [refreshDropboxStatus]);
   const overrideTag: typeof ipc.override_model_tag = async (id, facet, slug, action) => {
     await ipc.override_model_tag(id, facet, slug, action);
@@ -518,7 +529,7 @@ export function App() {
         <h1 ref={heading} tabIndex={-1}>{scope}</h1>
         <p role="status">{page ? `${modelCountLabel(page.totalModels)} · ${formatNumber(page.totalFiles)} file${hasActiveFacets ? ' con i filtri attivi' : text ? ' nella ricerca' : ''}` : catalog.error ? 'Conteggi non disponibili' : 'Lettura del catalogo…'}</p>
       </div>
-      {hasContent ? <CatalogGrid query={query} firstPage={page} revision={revision} selectedItemId={selection?.itemId ?? null} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect} />
+      {hasContent ? <CatalogGrid query={query} firstPage={page} revision={revision} selectedItemId={selection?.itemId ?? null} orphanId={orphanId} onOrphanRead={refreshOrphan} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect} />
         : page && !catalog.error ? <EmptyCatalog title={isFiltered ? 'Nessun risultato' : firstRun ? 'Il catalogo è vuoto' : 'Nessun elemento indicizzato'}>
           <p>{hasActiveFacets ? 'Prova a rimuovere un filtro per ampliare i risultati.' : text ? 'Prova un altro titolo, percorso o formato.' : firstRun ? 'Aggiungi la prima cartella dei modelli. I file originali restano sul disco, in sola lettura.' : 'Avvia una scansione o scegli un’altra cartella.'}</p>
           {page.canRequestAffinity === true && !affinityRequested ? <button type="button" onClick={() => setAffinityRequested(true)}>Mostra affinità tematiche</button> : null}
@@ -529,7 +540,7 @@ export function App() {
       {affinityGateOpen && affinityRead.error ? <div role="alert" className="notice">{affinityRead.error} <button type="button" onClick={affinityRead.retry}>Riprova</button></div> : null}
       {affinity ? <section className="affinity-section">
         <CatalogGrid query={query} firstPage={{ ...page!, items: affinity.items, subfolders: [] }} revision={revision}
-          selectedItemId={selection?.itemId ?? null} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect}
+          selectedItemId={selection?.itemId ?? null} orphanId={orphanId} onOrphanRead={refreshOrphan} onOpen={f => navigate(f.sourceId, f.id)} onInspect={inspect}
           loadPage={loadAffinityPage} headingText="Affinità tematiche" totalOverride={affinity.total}
           viewportLabel="Affinità tematiche" sectionKey={affinityCriteriaKey} />
         {affinity.total === 0 ? <p role="status">Nessuna affinità tematica disponibile per i criteri correnti.</p> : null}

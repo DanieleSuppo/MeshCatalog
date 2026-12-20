@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -20,12 +20,12 @@ use meshcatalog_core::{
     error::IpcError,
     pipeline::{
         run_dropbox_pass1, run_dropbox_pass2, run_dropbox_pass3, run_graphics_scan,
-        run_pending_passes, run_pending_taxonomy, GraphicsPasses, Pass1Stats, PauseGate,
-        PipelineSink, DROPBOX_GEOMETRY_LABEL, DROPBOX_INVENTORY_LABEL, GRAPHICS_INVENTORY_LABEL,
-        RECENT_ERROR_LIMIT, TAXONOMY_LABEL,
+        run_pending_passes, run_pending_taxonomy, run_preview_refresh, GraphicsPasses, Pass1Stats,
+        PauseGate, PipelineSink, PreviewRefresh, DROPBOX_GEOMETRY_LABEL, DROPBOX_INVENTORY_LABEL,
+        GRAPHICS_INVENTORY_LABEL, PREVIEW_REFRESH_LABEL, RECENT_ERROR_LIMIT, TAXONOMY_LABEL,
     },
     scanner::attr_guard::OsMetadataInspector,
-    thumbs::renderer::MeshThumbnailRenderer,
+    thumbs::{renderer::MeshThumbnailRenderer, ThumbnailId},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -58,8 +58,32 @@ struct ActiveSource {
     gate: Arc<PauseGate>,
     work: SourceWork,
     cloud_render_requested: bool,
+    previews: PreviewRequest,
+    checking: BTreeSet<ThumbnailId>,
     running: bool,
     progress: Option<IndexerProgressEvent>,
+}
+
+#[derive(Default)]
+struct PreviewRequest {
+    all: bool,
+    suspects: BTreeSet<ThumbnailId>,
+}
+
+impl PreviewRequest {
+    fn pending(&self) -> bool {
+        self.all || !self.suspects.is_empty()
+    }
+
+    fn merge(&mut self, incoming: &Self, checking: &BTreeSet<ThumbnailId>) {
+        self.all |= incoming.all;
+        if self.all {
+            self.suspects.clear();
+        } else {
+            self.suspects
+                .extend(incoming.suspects.difference(checking).copied());
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -67,6 +91,7 @@ enum SourceWork {
     Inventory,
     Dropbox,
     DropboxRender,
+    Preview,
     Startup {
         taxonomy: bool,
         graphics: bool,
@@ -79,7 +104,7 @@ impl SourceWork {
         match self {
             Self::Inventory | Self::Dropbox => IndexerPass::Inventory,
             Self::DropboxRender => IndexerPass::Geometry,
-            Self::Startup { .. } => IndexerPass::Metadata,
+            Self::Startup { .. } | Self::Preview => IndexerPass::Metadata,
         }
     }
 
@@ -88,6 +113,7 @@ impl SourceWork {
             Self::Inventory => GRAPHICS_INVENTORY_LABEL,
             Self::Dropbox => DROPBOX_INVENTORY_LABEL,
             Self::DropboxRender => DROPBOX_GEOMETRY_LABEL,
+            Self::Preview => PREVIEW_REFRESH_LABEL,
             Self::Startup { taxonomy: true, .. } => TAXONOMY_LABEL,
             Self::Startup { .. } => "Passata 2/3 — Ripresa anteprime",
         }
@@ -153,7 +179,10 @@ impl ScannerService {
             // A scan may already have passed its last toggle check but still own the source.
             for (&id, active) in &mut state.active {
                 if matches!(active.work, SourceWork::Dropbox | SourceWork::DropboxRender)
-                    || (matches!(active.work, SourceWork::Startup { .. }) && sources.contains(&id))
+                    || (matches!(
+                        active.work,
+                        SourceWork::Startup { .. } | SourceWork::Preview
+                    ) && sources.contains(&id))
                 {
                     active.cloud_render_requested = true;
                 }
@@ -324,6 +353,9 @@ impl ScannerService {
         let _gate = self.source_gate();
         // Taxonomy only reads SQLite, including for disconnected Dropbox sources.
         let mut sources = BTreeMap::<i64, (bool, bool, bool)>::new();
+        for source in self.0.db.list_sources()? {
+            sources.entry(source.id).or_default();
+        }
         for id in self.0.db.sources_with_pending_taxonomy()? {
             sources.entry(id).or_default().0 = true;
         }
@@ -340,6 +372,8 @@ impl ScannerService {
             .map(|(id, (taxonomy, graphics, cloud_render))| {
                 let work = if cloud_render && !taxonomy {
                     SourceWork::DropboxRender
+                } else if !taxonomy && !graphics {
+                    SourceWork::Preview
                 } else {
                     SourceWork::Startup {
                         taxonomy,
@@ -350,13 +384,55 @@ impl ScannerService {
                 (id, work)
             })
             .collect();
-        self.schedule(work, None, emit)
+        self.schedule_with_previews(
+            work,
+            None,
+            PreviewRequest {
+                all: true,
+                ..PreviewRequest::default()
+            },
+            emit,
+        )
+    }
+
+    pub(crate) fn request_preview_check(
+        &self,
+        id: ThumbnailId,
+        emit: impl FnMut(ScanEvent) + Send + 'static,
+    ) -> Result<(), IpcError> {
+        let _gate = self.source_gate();
+        let sources = self
+            .0
+            .db
+            .preview_sources_for_thumbnail(id)?
+            .into_iter()
+            .map(|id| (id, SourceWork::Preview))
+            .collect();
+        self.schedule_with_previews(
+            sources,
+            None,
+            PreviewRequest {
+                all: false,
+                suspects: BTreeSet::from([id]),
+            },
+            emit,
+        )
     }
 
     fn schedule(
         &self,
+        sources: BTreeMap<i64, SourceWork>,
+        source_id: Option<i64>,
+        emit: impl FnMut(ScanEvent) + Send + 'static,
+    ) -> Result<(), IpcError> {
+        self.schedule_with_previews(sources, source_id, PreviewRequest::default(), emit)
+    }
+
+    fn schedule_with_previews(
+        &self,
         mut sources: BTreeMap<i64, SourceWork>,
         source_id: Option<i64>,
+        preview: PreviewRequest,
         emit: impl FnMut(ScanEvent) + Send + 'static,
     ) -> Result<(), IpcError> {
         let mut state = self.state();
@@ -366,8 +442,15 @@ impl ScannerService {
         }) {
             return Err(IpcError::ScanAlreadyRunning);
         }
-        // A manual scan can start before startup discovery; it handles its own taxonomy.
-        sources.retain(|id, _| !state.active.contains_key(id));
+        // A manual scan handles its own taxonomy. Cache work still gets the
+        // same source slot after that scan, without creating a second writer.
+        sources.retain(|id, _| match state.active.get_mut(id) {
+            Some(active) => {
+                active.previews.merge(&preview, &active.checking);
+                false
+            }
+            None => true,
+        });
         if sources.is_empty() {
             return Ok(());
         }
@@ -378,6 +461,9 @@ impl ScannerService {
         for (id, work) in sources {
             let token = Arc::new(CancellationToken::new());
             pending.insert(id, token.clone());
+            let mut previews = PreviewRequest::default();
+            let checking = BTreeSet::new();
+            previews.merge(&preview, &checking);
             state.active.insert(
                 id,
                 ActiveSource {
@@ -385,6 +471,8 @@ impl ScannerService {
                     gate: Arc::new(PauseGate::default()),
                     work,
                     cloud_render_requested: false,
+                    previews,
+                    checking,
                     running: false,
                     progress: None,
                 },
@@ -582,12 +670,17 @@ impl Job {
         while let Some((&id, token)) = self.pending.first_key_value() {
             let reservation = self.service.state().reservation(id, token).map(|source| {
                 source.running = true;
-                if !matches!(source.work, SourceWork::Startup { .. }) {
+                if !matches!(
+                    source.work,
+                    SourceWork::Startup { .. } | SourceWork::Preview
+                ) {
                     source.cloud_render_requested = false;
                 }
-                (source.work, source.gate.clone())
+                let previews = std::mem::take(&mut source.previews);
+                source.checking.clone_from(&previews.suspects);
+                (source.work, source.gate.clone(), previews)
             });
-            let Some((work, gate)) = reservation else {
+            let Some((work, gate, previews)) = reservation else {
                 sink.completed.cancelled = true;
                 self.pending.remove(&id);
                 continue;
@@ -598,7 +691,34 @@ impl Job {
                 renderer: service.renderer.as_ref(),
                 gate: &gate,
             };
+            if previews.pending() {
+                let ids: Vec<_> = previews.suspects.into_iter().collect();
+                if let Err(error) = run_preview_refresh(
+                    &service.db,
+                    id,
+                    PreviewRefresh {
+                        cache: &service.cache,
+                        inspector: &OsMetadataInspector,
+                        cancel: token,
+                        gate: &gate,
+                        only: (!previews.all).then_some(ids.as_slice()),
+                    },
+                    &mut sink,
+                ) {
+                    sink.error(IndexerErrorEvent {
+                        source_id: id,
+                        message: error.to_string(),
+                        path: None,
+                        recoverable: true,
+                        notice_id: None,
+                    });
+                }
+            }
             let stats = match work {
+                SourceWork::Preview => Ok(Pass1Stats {
+                    cancelled: token.is_cancelled(),
+                    ..Pass1Stats::default()
+                }),
                 SourceWork::Startup {
                     taxonomy,
                     graphics: pending_graphics,
@@ -713,6 +833,11 @@ impl Job {
             {
                 let mut state = self.service.state();
                 if let Some(active) = state.reservation(id, token) {
+                    active.checking.clear();
+                    if active.previews.pending() && !token.is_cancelled() {
+                        active.work = SourceWork::Preview;
+                        continue;
+                    }
                     if active.cloud_render_requested
                         && !token.is_cancelled()
                         && service.cloud_render_enabled.load(Ordering::Acquire)
@@ -807,6 +932,98 @@ mod tests {
             None,
             ConfigStore::new(root),
         )
+    }
+
+    #[test]
+    fn cache_suspects_coalesce_without_requeuing_ids_already_under_check() {
+        let first = "1".parse().unwrap();
+        let second = "2".parse().unwrap();
+        let requested = PreviewRequest {
+            all: false,
+            suspects: BTreeSet::from([first, second]),
+        };
+        let checking = BTreeSet::from([first]);
+        let mut pending = PreviewRequest::default();
+        pending.merge(&requested, &checking);
+        pending.merge(&requested, &checking);
+        assert_eq!(pending.suspects, BTreeSet::from([second]));
+        pending.merge(
+            &PreviewRequest {
+                all: true,
+                ..PreviewRequest::default()
+            },
+            &checking,
+        );
+        pending.merge(&requested, &checking);
+        assert!(pending.pending() && pending.all && pending.suspects.is_empty());
+    }
+
+    #[test]
+    fn thumbnail_protocol_failure_schedules_only_known_ids_and_deduplicates_an_active_check() {
+        use crate::thumbnail_protocol::{read_and_confirm, ThumbnailCache};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let db = Arc::new(Database::open(&root.join("catalog.db")).unwrap());
+        let source = db.add_local_source(&root, None).unwrap();
+        let service = test_service(&db, &root);
+        let cache = ThumbnailCache::new(db.clone(), service.0.cache.clone());
+        db.with_writer(|c| {
+            let missing = meshcatalog_core::thumbs::thumbnail_relative_path(b"missing");
+            c.execute("INSERT INTO thumbnails VALUES(42,'missing',?1,'creator_image',1,256,256,0)", [missing])?;
+            c.execute("INSERT INTO files(source_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id)
+                VALUES(?1,'fixture://known','known.png','known.png','png','local_resident',1,42)", [source])?;
+            Ok(())
+        }).unwrap();
+        let known = "42".parse().unwrap();
+        let unknown = "999".parse().unwrap();
+        assert!(read_and_confirm(&cache, unknown, |id| service
+            .request_preview_check(id, |_| panic!("unknown ID enqueued work"))
+            .unwrap())
+        .is_err());
+        assert!(service.state().active.is_empty());
+        let (tx, rx) = mpsc::channel();
+        db.with_writer(|_| {
+            // Hold the writer across both protocol faults. The real worker can
+            // start but cannot confirm the fault before the duplicate arrives.
+            assert!(read_and_confirm(&cache, known, |id| service
+                .request_preview_check(id, move |event| tx.send(event).unwrap())
+                .unwrap())
+            .is_err());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !service
+                .state()
+                .active
+                .get(&source)
+                .is_some_and(|active| active.checking.contains(&known))
+            {
+                assert!(Instant::now() < deadline, "protocol did not start a check");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(read_and_confirm(&cache, known, |id| service
+                .request_preview_check(id, |_| panic!("duplicate job"))
+                .unwrap())
+            .is_err());
+            let state = service.state();
+            assert_eq!(state.active.len(), 1);
+            assert!(!state.active[&source].previews.pending());
+            Ok(())
+        })
+        .unwrap();
+        let mut batches = 0;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+                ScanEvent::BatchUpdated(event) => {
+                    assert!(event.preview_only && event.source_id == source);
+                    batches += 1;
+                }
+                ScanEvent::Error(error) => panic!("{error:?}"),
+                ScanEvent::Completed(_) => break,
+                ScanEvent::Progress(_) => (),
+            }
+        }
+        assert_eq!(batches, 1);
+        assert!(service.state().active.is_empty());
+        assert!(db.preview_sources_for_thumbnail(known).unwrap().is_empty());
     }
 
     #[test]

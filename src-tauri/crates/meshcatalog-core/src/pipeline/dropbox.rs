@@ -10,9 +10,12 @@ use crate::{
     },
     dropbox::{account::DropboxConnector, DropboxError, DropboxResult, RemoteRangeReader},
     scanner::grouping::is_image,
-    thumbs::extractors::{
-        ignored_name, preview_rank, remote_preview, remote_thumbnail, Preview, PreviewRank,
-        IMAGE_LIMIT, LYCHEE_LIMIT,
+    thumbs::{
+        extractors::{
+            ignored_name, preview_rank, remote_preview, remote_thumbnail, Preview, PreviewRank,
+            IMAGE_LIMIT, LYCHEE_LIMIT,
+        },
+        ThumbnailLookup,
     },
 };
 use std::{
@@ -96,8 +99,7 @@ impl RemoteContent<'_> {
 
     fn lychee(
         &self,
-        db: &Database,
-        cache: &Path,
+        cache: &mut ThumbnailLookup<'_>,
         asset: &CatalogAsset,
     ) -> Result<Preview, IpcError> {
         if asset.size > LYCHEE_LIMIT {
@@ -120,7 +122,7 @@ impl RemoteContent<'_> {
                     let png = archive
                         .extract(entry, LYCHEE_LIMIT)
                         .map_err(preview_error)?;
-                    return remote_preview(db, cache, "lys_png", &png, false);
+                    return remote_preview(cache, "lys_png", &png, false);
                 }
                 // A Lychee file can be a non-ZIP scene; its bounded RAM fallback is not used for ZIP/3MF.
                 Err(RemoteZipError::Asset(
@@ -135,7 +137,7 @@ impl RemoteContent<'_> {
                 .client
                 .download(access, &path, LYCHEE_LIMIT, self.cancel)
         })?;
-        remote_preview(db, cache, &asset.ext, &bytes, false)
+        remote_preview(cache, &asset.ext, &bytes, false)
     }
 }
 
@@ -261,7 +263,11 @@ pub fn run_dropbox_pass2(
             if warnings.auth_failed || !pause.wait(cancel) {
                 break;
             }
-            let preview = content.lychee(db, cache, &asset);
+            let mut lookup = ThumbnailLookup::new(db, cache);
+            let preview = content.lychee(&mut lookup, &asset);
+            for event in lookup.events {
+                sink.batch_updated(event);
+            }
             if !pause.wait(cancel) {
                 break;
             }
@@ -284,20 +290,24 @@ pub fn run_dropbox_pass2(
                 break;
             }
             let path = asset.local_path.clone();
-            sink.batch_updated(write_previews(db, source_id, &[(asset, preview)])?);
+            for event in write_previews(db, source_id, &[(asset, preview)])? {
+                sink.batch_updated(event);
+            }
             processed += 1;
             sink.progress(progress(processed, path));
         }
         let (ignored, photos): (Vec<_>, Vec<_>) = photos
             .into_iter()
-            .partition(|asset| ignored_name(&asset.filename));
+            .partition(|asset| ignored_name(&asset.filename) || asset.size > IMAGE_LIMIT);
         if !ignored.is_empty() && pause.wait(cancel) {
             let batch: Vec<_> = ignored
                 .into_iter()
                 .map(|asset| (asset, Ok(Preview::Skipped)))
                 .collect();
             processed += batch.len() as u64;
-            sink.batch_updated(write_previews(db, source_id, &batch)?);
+            for event in write_previews(db, source_id, &batch)? {
+                sink.batch_updated(event);
+            }
         }
         let mut photos = photos.into_iter();
         while !warnings.auth_failed && pause.wait(cancel) {
@@ -328,25 +338,32 @@ pub fn run_dropbox_pass2(
                 .into_iter()
                 .map(|reply| (reply.path_normalized, reply.bytes))
                 .collect();
+            let mut lookup = ThumbnailLookup::new(db, cache);
             let batch: Vec<_> = batch
                 .into_iter()
                 .map(|asset| {
                     let preview = replies
                         .remove(&content.path(&asset).to_lowercase())
                         .map_or(Ok(Preview::Skipped), |bytes| {
-                            remote_thumbnail(db, cache, &bytes)
+                            remote_thumbnail(&mut lookup, &bytes)
                         });
                     (asset, preview)
                 })
                 .collect();
+            for event in lookup.events {
+                sink.batch_updated(event);
+            }
             processed += batch.len() as u64;
-            sink.batch_updated(write_previews(db, source_id, &batch)?);
+            for event in write_previews(db, source_id, &batch)? {
+                sink.batch_updated(event);
+            }
             sink.progress(progress(processed, String::new()));
         }
         sink.batch_updated(IndexerBatchUpdatedEvent {
             source_id,
             updated_model_ids: Vec::new(),
             updated_folder_ids: refresh_source_folders(db, source_id)?,
+            preview_only: false,
         });
         if !warnings.auth_failed {
             db.finish_source_scan(source_id, SourceStatus::Idle, false)?;
@@ -435,7 +452,11 @@ fn inspect_archive(
             .filter_map(|entry| preview_rank(&entry.path).map(|rank| (rank, entry)))
             .collect();
         plates.sort_by_key(|(rank, _)| *rank);
-        let mut preview = Ok(Preview::NotApplicable);
+        let mut preview = if plates.is_empty() {
+            Ok(Preview::NotApplicable)
+        } else {
+            Ok(Preview::Skipped)
+        };
         for (rank, entry) in plates {
             if !content.pause.wait(content.cancel) {
                 return Ok(());
@@ -445,8 +466,12 @@ fn inspect_archive(
             }
             match zip.extract(entry, IMAGE_LIMIT) {
                 Ok(bytes) => {
+                    let mut lookup = ThumbnailLookup::new(db, cache);
                     preview =
-                        remote_preview(db, cache, "3mf", &bytes, rank == PreviewRank::FirstPlate);
+                        remote_preview(&mut lookup, "3mf", &bytes, rank == PreviewRank::FirstPlate);
+                    for event in lookup.events {
+                        sink.batch_updated(event);
+                    }
                     if preview.is_ok() {
                         break;
                     }
@@ -485,13 +510,16 @@ fn inspect_archive(
                 continue;
             }
             match zip.extract(entry, limit) {
-                Ok(bytes) => write_remote_entry_preview(
-                    db,
-                    asset,
-                    id,
-                    &ext,
-                    remote_preview(db, cache, &ext, &bytes, false),
-                )?,
+                Ok(bytes) => {
+                    let mut lookup = ThumbnailLookup::new(db, cache);
+                    let preview = remote_preview(&mut lookup, &ext, &bytes, false);
+                    for event in lookup.events {
+                        sink.batch_updated(event);
+                    }
+                    for event in write_remote_entry_preview(db, asset, id, &ext, preview)? {
+                        sink.batch_updated(event);
+                    }
+                }
                 Err(error) => {
                     if report_member(&entry.path, &error, sink)? {
                         return Ok(());
@@ -530,7 +558,9 @@ fn sink_archive_outcome(
     preview: Result<Preview, IpcError>,
     sink: &mut impl PipelineSink,
 ) -> Result<(), IpcError> {
-    sink.batch_updated(finish_remote_archive(db, asset, preview)?);
+    for event in finish_remote_archive(db, asset, preview)? {
+        sink.batch_updated(event);
+    }
     Ok(())
 }
 

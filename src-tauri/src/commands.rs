@@ -14,7 +14,7 @@ use meshcatalog_core::{
     },
     scanner::attr_guard::OsMetadataInspector,
 };
-use tauri::{ipc::Response, AppHandle, Emitter, State};
+use tauri::{ipc::Response, AppHandle, Emitter, Runtime, State};
 use tauri_plugin_dialog::DialogExt;
 use tokio_util::sync::CancellationToken;
 
@@ -137,7 +137,7 @@ pub(crate) async fn start_index_scan(
     blocking(move || scans.start(source_id, move |event| emit_scan_event(&app, event))).await
 }
 
-pub(crate) fn emit_scan_event(app: &AppHandle, event: ScanEvent) {
+pub(crate) fn emit_scan_event<R: Runtime>(app: &AppHandle<R>, event: ScanEvent) {
     let _ = match event {
         ScanEvent::Progress(payload) => app.emit(INDEXER_PROGRESS, payload),
         ScanEvent::BatchUpdated(payload) => app.emit(INDEXER_BATCH_UPDATED, payload),

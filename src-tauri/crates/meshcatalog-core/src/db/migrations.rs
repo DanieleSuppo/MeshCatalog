@@ -15,6 +15,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../../migrations/010_shared_archive_budget.sql"),
     include_str!("../../migrations/011_retry_mesh_previews.sql"),
     include_str!("../../migrations/012_file_search_version.sql"),
+    include_str!("../../migrations/013_smart_preview.sql"),
 ];
 
 pub(super) fn run(connection: &mut Connection) -> Result<(), IpcError> {

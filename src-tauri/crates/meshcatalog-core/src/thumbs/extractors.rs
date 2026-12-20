@@ -10,12 +10,9 @@ use regex::Regex;
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
 
-use super::{lookup_cached_image, store_rgba, CachedImage};
+use super::{store_rgba, CachedImage, ThumbnailLookup};
 use crate::{
-    db::{
-        assets::{read_bounded, read_bounded_with_progress, CatalogAsset},
-        Database,
-    },
+    db::assets::{read_bounded, read_bounded_with_progress, CatalogAsset},
     error::IpcError,
     scanner::attr_guard::{CheckedReadError, EntryMetadataInspector},
 };
@@ -72,8 +69,7 @@ pub(crate) fn extract_viewer_png(
 }
 
 pub(crate) fn extract_preview(
-    db: &Database,
-    cache: &Path,
+    cache: &mut ThumbnailLookup<'_>,
     root: &Path,
     asset: &CatalogAsset,
     inspector: &impl EntryMetadataInspector,
@@ -132,7 +128,7 @@ pub(crate) fn extract_preview(
         _ => return Ok(Preview::NotApplicable),
     };
 
-    cache_preview(db, cache, (origin, key), &bytes, format, rank).map_err(Into::into)
+    cache_preview(cache, (origin, key), &bytes, format, rank).map_err(Into::into)
 }
 
 pub(crate) fn preview_format(bytes: &[u8]) -> Result<ImageFormat, IpcError> {
@@ -147,24 +143,15 @@ pub(crate) fn preview_format(bytes: &[u8]) -> Result<ImageFormat, IpcError> {
 }
 
 pub(crate) fn remote_thumbnail(
-    db: &Database,
-    cache: &Path,
+    cache: &mut ThumbnailLookup<'_>,
     bytes: &[u8],
 ) -> Result<Preview, IpcError> {
     let format = preview_format(bytes)?;
-    cache_preview(
-        db,
-        cache,
-        ("dropbox_thumb", "dropbox_thumb"),
-        bytes,
-        format,
-        0,
-    )
+    cache_preview(cache, ("dropbox_thumb", "dropbox_thumb"), bytes, format, 0)
 }
 
 pub(crate) fn remote_preview(
-    db: &Database,
-    cache: &Path,
+    cache: &mut ThumbnailLookup<'_>,
     ext: &str,
     bytes: &[u8],
     first_plate: bool,
@@ -207,12 +194,11 @@ pub(crate) fn remote_preview(
         ),
         _ => return Ok(Preview::NotApplicable),
     };
-    cache_preview(db, cache, keys, bytes, format, rank)
+    cache_preview(cache, keys, bytes, format, rank)
 }
 
 fn cache_preview(
-    db: &Database,
-    cache: &Path,
+    cache: &mut ThumbnailLookup<'_>,
     (origin, key): (&'static str, &str),
     bytes: &[u8],
     format: ImageFormat,
@@ -232,7 +218,7 @@ fn cache_preview(
         rank = i64::from(w) * i64::from(h);
     }
     let key = format!("{key}:{}", blake3::hash(bytes).to_hex());
-    let image = match lookup_cached_image(db, cache, &key)? {
+    let image = match cache.get(&key)? {
         Some(image) => image,
         None => {
             let decoded = image_reader(bytes, format).decode().map_err(corrupt)?;
@@ -246,7 +232,7 @@ fn cache_preview(
                 ((256 - thumb.width()) / 2).into(),
                 ((256 - thumb.height()) / 2).into(),
             );
-            store_rgba(cache, key, square.as_raw(), 1)?
+            store_rgba(cache.root, key, square.as_raw(), 1)?
         }
     };
     Ok(Preview::Thumbnail {

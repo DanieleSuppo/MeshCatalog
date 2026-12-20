@@ -5,7 +5,7 @@ use meshcatalog_core::{
 };
 
 #[test]
-fn reopening_schema_12_retains_catalog_override_and_settings_without_scanning() {
+fn reopening_schema_13_retains_catalog_override_and_settings_without_scanning() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().canonicalize().unwrap();
     let path = directory.join("catalog.db");
@@ -17,7 +17,7 @@ fn reopening_schema_12_retains_catalog_override_and_settings_without_scanning() 
     };
     {
         let db = Database::open(&path).unwrap();
-        assert_eq!(schema(&db), 12);
+        assert_eq!(schema(&db), 13);
         db.with_writer(|conn| {
             conn.execute_batch(
                 "INSERT INTO sources (id, kind, name, root_uri, created_at)
@@ -44,7 +44,7 @@ fn reopening_schema_12_retains_catalog_override_and_settings_without_scanning() 
     }
 
     let db = Database::open(&path).unwrap();
-    assert_eq!(schema(&db), 12);
+    assert_eq!(schema(&db), 13);
     let detail = db.get_model_detail(1).unwrap();
     assert_eq!(detail.display_title, "Tetraedro");
     assert!(detail

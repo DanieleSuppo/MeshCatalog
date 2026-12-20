@@ -231,6 +231,8 @@ pub struct ThumbnailDto {
     pub frame_count: u8,
     pub width: u32,
     pub height: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_frame: Option<u8>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,6 +457,8 @@ pub struct IndexerBatchUpdatedEvent {
     pub source_id: i64,
     pub updated_folder_ids: Vec<i64>,
     pub updated_model_ids: Vec<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub preview_only: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

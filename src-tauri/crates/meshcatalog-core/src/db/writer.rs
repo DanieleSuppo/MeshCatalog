@@ -27,15 +27,18 @@ use super::{
     assets::CatalogAsset, Database, StoredScrubItem, FOLDER_MOSAIC_LIMIT, FOLDER_SCRUB_LIMIT,
 };
 use crate::thumbs::{
-    extractors::{ignored_name, Preview},
+    extractors::Preview,
+    selection::{self, Rank, Representation},
     CachedImage,
 };
 
 mod dropbox;
+mod thumbnail_changes;
 pub(crate) use dropbox::{
     finish_remote_archive, prepare_remote_archive, write_dropbox_delta, write_remote_entry_preview,
     write_remote_zip_entries, ArchiveAttempt,
 };
+pub(crate) use thumbnail_changes::ThumbnailChanges;
 
 pub(super) fn sync_taxonomy_tags(connection: &mut Connection) -> rusqlite::Result<()> {
     let tx = connection.transaction()?;
@@ -61,33 +64,52 @@ pub(crate) fn write_previews(
     db: &Database,
     source_id: i64,
     batch: &[(CatalogAsset, Result<Preview, IpcError>)],
-) -> Result<IndexerBatchUpdatedEvent, IpcError> {
+) -> Result<Vec<IndexerBatchUpdatedEvent>, IpcError> {
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
         let mut models = BTreeSet::new();
+        let mut changes = ThumbnailChanges::default();
         for (asset, preview) in batch {
-            write_preview(&tx, asset.id, asset.model_id, &asset.ext, preview)?;
-            models.extend(asset.model_id);
+            if asset.is_current(&tx)? {
+                write_preview(
+                    &tx,
+                    &mut changes,
+                    asset.id,
+                    asset.model_id,
+                    &asset.ext,
+                    preview,
+                )?;
+                models.extend(asset.model_id);
+            }
         }
         for model in &models {
             refresh_hero(&tx, *model)?;
         }
+        changes.refresh(&tx, false)?;
+        let event = changes.event(source_id);
+        event.updated_model_ids.extend(models);
+        event.preview_only = false;
         tx.commit()?;
-        Ok(IndexerBatchUpdatedEvent {
-            source_id,
-            updated_model_ids: models.into_iter().collect(),
-            updated_folder_ids: Vec::new(),
-        })
+        Ok(changes.into_events().collect())
     })
 }
 
 fn write_preview(
     tx: &Transaction<'_>,
+    changes: &mut ThumbnailChanges,
     id: i64,
     model: Option<i64>,
     ext: &str,
     preview: &Result<Preview, IpcError>,
 ) -> Result<(), IpcError> {
+    if !tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM files WHERE id=?1 AND preview_state='pending')",
+        )?
+        .query_row([id], |row| row.get::<_, bool>(0))?
+    {
+        return Ok(());
+    }
     let (state, thumb, rank, refs) = match preview {
         Ok(Preview::Thumbnail {
             image,
@@ -95,7 +117,7 @@ fn write_preview(
             rank,
         }) => (
             "extracted",
-            Some(persist_thumb(tx, image, origin)?),
+            Some(persist_thumb(tx, changes, image, origin)?),
             *rank,
             None,
         ),
@@ -104,7 +126,7 @@ fn write_preview(
         Ok(Preview::NotApplicable) => ("not_applicable", None, 0, None),
         Err(_) => ("failed", None, 0, None),
     };
-    let changed = tx.prepare_cached("UPDATE files SET preview_state=?2, thumb_id=?3, preview_rank=?4, index_pass=CASE WHEN storage_state='dropbox_remote' THEN max(index_pass,2) ELSE index_pass END WHERE id=?1 AND preview_state='pending'")?
+    let changed = tx.prepare_cached("UPDATE files SET preview_state=?2, thumb_id=coalesce(?3,thumb_id), preview_rank=?4, index_pass=CASE WHEN storage_state='dropbox_remote' THEN max(index_pass,2) ELSE index_pass END WHERE id=?1 AND preview_state='pending'")?
         .execute(params![id, state, thumb, rank])?;
     if changed == 0 {
         return Ok(());
@@ -143,7 +165,21 @@ fn write_preview(
     Ok(())
 }
 
-fn persist_thumb(tx: &Transaction<'_>, image: &CachedImage, origin: &str) -> Result<i64, IpcError> {
+fn persist_thumb(
+    tx: &Transaction<'_>,
+    changes: &mut ThumbnailChanges,
+    image: &CachedImage,
+    origin: &str,
+) -> Result<i64, IpcError> {
+    let retiring: Option<i64> = tx.prepare_cached("SELECT t.id FROM thumbnails t JOIN thumbnail_analysis a ON a.thumbnail_id=t.id
+        WHERE t.cache_key=?1 AND t.rel_webp_path<>?2 AND t.origin=?3 AND t.frame_count=?4 AND a.status='invalid'")?
+        .query_row(params![image.cache_key,image.relative,origin,image.frame_count],|row|row.get(0)).optional()?;
+    if let Some(old) = retiring {
+        changes.record(tx, old)?;
+        tx.prepare_cached("INSERT OR IGNORE INTO thumbnail_retired_blobs SELECT rel_webp_path FROM thumbnails WHERE id=?1")?.execute([old])?;
+        tx.prepare_cached("DELETE FROM thumbnails WHERE id=?1")?
+            .execute([old])?;
+    }
     tx.prepare_cached(
         "INSERT INTO thumbnails(cache_key,rel_webp_path,origin,frame_count,width,height,created_at)
         VALUES(?1,?2,?3,?4,?4*256,256,?5) ON CONFLICT(cache_key) DO NOTHING",
@@ -155,37 +191,70 @@ fn persist_thumb(tx: &Transaction<'_>, image: &CachedImage, origin: &str) -> Res
         image.frame_count,
         unix_seconds(SystemTime::now()),
     ])?;
-    tx.prepare_cached("SELECT id FROM thumbnails WHERE cache_key=?1 AND rel_webp_path=?2 AND origin=?3 AND frame_count=?4")?
+    let id = tx.prepare_cached("SELECT id FROM thumbnails WHERE cache_key=?1 AND rel_webp_path=?2 AND origin=?3 AND frame_count=?4")?
         .query_row(params![image.cache_key, image.relative, origin, image.frame_count], |row| row.get(0))
-        .optional()?.ok_or(IpcError::CorruptMeshOrAsset)
+        .optional()?.ok_or(IpcError::CorruptMeshOrAsset)?;
+    if let Some(old) = retiring {
+        // Inventory writers detach changed versions before allowing publication.
+        // Surviving file associations are the only evidence for retargeting;
+        // derived model/folder references are rebuilt from those files.
+        tx.prepare_cached("UPDATE files SET thumb_id=?2 WHERE thumb_id=?1")?
+            .execute(params![old, id])?;
+        tx.prepare_cached("UPDATE models SET hero_thumb_id=NULL WHERE hero_thumb_id=?1")?
+            .execute([old])?;
+    }
+    if let Some(result) = image.analysis {
+        if super::assets::store_thumbnail_analysis(tx, id, "valid", Some(result))? {
+            changes.record(tx, id)?;
+        }
+    }
+    Ok(id)
 }
 
-fn refresh_hero(tx: &Transaction<'_>, model_id: i64) -> rusqlite::Result<()> {
-    let mut stmt = tx.prepare_cached("SELECT t.id,t.origin,f.filename FROM files f JOIN thumbnails t ON t.id=f.thumb_id WHERE f.model_id=?1
-        ORDER BY CASE t.origin WHEN 'creator_image' THEN 1 WHEN 'dropbox_thumb' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
-            CASE WHEN t.origin='wgpu_render' THEN f.triangle_count>=2000 ELSE 0 END DESC,
-            CASE WHEN t.origin='wgpu_render' THEN 1.0*f.triangle_count*f.triangle_count*
-                (f.bbox_x_mm*f.bbox_x_mm + f.bbox_y_mm*f.bbox_y_mm + f.bbox_z_mm*f.bbox_z_mm)
-                ELSE f.preview_rank END DESC,f.rel_path,f.id")?;
-    let mut rows = stmt.query([model_id])?;
-    let mut hero = None;
+pub(crate) const COVER_RANK_VERSION: i64 = 1;
+
+pub(crate) fn refresh_hero(tx: &Transaction<'_>, model_id: i64) -> rusqlite::Result<()> {
+    let mut stmt = tx.prepare_cached(
+        "SELECT t.id,t.origin,f.filename,f.uri,t.cache_key,a.visual_quality,
+          m.display_title || ' ' || coalesce(d.name,'')
+        FROM models m JOIN files f ON f.model_id=m.id JOIN ready_thumbnails t ON t.id=f.thumb_id
+        LEFT JOIN folders d ON d.id=m.folder_id
+        LEFT JOIN thumbnail_analysis a ON a.thumbnail_id=t.id AND a.analysis_version=?2
+        WHERE m.id=?1",
+    )?;
+    let mut rows = stmt.query(params![model_id, crate::thumbs::analysis::VERSION])?;
+    let mut best = None::<(Rank, i64)>;
     while let Some(row) = rows.next()? {
-        if matches!(row.get_ref(1)?.as_str()?, "creator_image" | "dropbox_thumb")
-            && ignored_name(row.get_ref(2)?.as_str()?)
-        {
-            continue;
+        if let Some(rank) = representation_rank(row, 1, row.get_ref(6)?.as_str()?)? {
+            if best.as_ref().is_none_or(|(previous, _)| rank < *previous) {
+                best = Some((rank, row.get(0)?));
+            }
         }
-        hero = Some(row.get::<_, i64>(0)?);
-        break;
     }
-    tx.prepare_cached(
-        "UPDATE models SET hero_thumb_id=coalesce(?2, CASE WHEN
-        EXISTS(SELECT 1 FROM files f WHERE f.model_id=?1 AND f.preview_state='pending') AND
-        NOT EXISTS(SELECT 1 FROM files f WHERE f.model_id=?1 AND f.thumb_id=hero_thumb_id)
-        THEN hero_thumb_id END) WHERE id=?1",
-    )?
-    .execute(params![model_id, hero])?;
+    tx.prepare_cached("UPDATE models SET hero_thumb_id=?2,cover_rank_version=?3 WHERE id=?1")?
+        .execute(params![
+            model_id,
+            best.map(|(_, id)| id),
+            COVER_RANK_VERSION
+        ])?;
     Ok(())
+}
+
+fn representation_rank(
+    row: &rusqlite::Row<'_>,
+    start: usize,
+    context: &str,
+) -> rusqlite::Result<Option<Rank>> {
+    Ok(selection::rank(
+        Representation {
+            origin: row.get_ref(start)?.as_str()?,
+            name: row.get_ref(start + 1)?.as_str()?,
+            path: row.get_ref(start + 2)?.as_str()?,
+            cache_key: row.get_ref(start + 3)?.as_str()?,
+            quality: row.get(start + 4)?,
+        },
+        context,
+    ))
 }
 
 pub(crate) struct GeometryWrite {
@@ -193,24 +262,35 @@ pub(crate) struct GeometryWrite {
     pub metrics: Option<(u32, [f32; 3])>,
     pub error: Option<String>,
     pub thumb: Option<CachedImage>,
+    pub discard_cached_render: bool,
 }
 
 pub(crate) fn write_geometry(
     db: &Database,
     asset: &CatalogAsset,
     geometry: GeometryWrite,
-) -> Result<(), IpcError> {
+) -> Result<Vec<IndexerBatchUpdatedEvent>, IpcError> {
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
+        if !asset.is_current(&tx)?
+            || !tx
+                .prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM files WHERE id=?1 AND geometry_state='pending')",
+                )?
+                .query_row([asset.id], |row| row.get::<_, bool>(0))?
+        {
+            return Ok(Vec::new());
+        }
+        let mut changes = ThumbnailChanges::default();
         let thumb = geometry
             .thumb
             .as_ref()
-            .map(|image| persist_thumb(&tx, image, "wgpu_render"))
+            .map(|image| persist_thumb(&tx, &mut changes, image, "wgpu_render"))
             .transpose()?;
         let count = geometry.metrics.map(|m| m.0);
         let bbox = geometry.metrics.map_or([None; 3], |m| m.1.map(Some));
         tx.prepare_cached(
-            "UPDATE files SET geometry_state=?2,pass3_error=?3,thumb_id=coalesce(thumb_id,?4),
+            "UPDATE files SET geometry_state=?2,pass3_error=?3,thumb_id=coalesce(?4,CASE WHEN NOT ?9 THEN thumb_id END),
             triangle_count=?5,bbox_x_mm=?6,bbox_y_mm=?7,bbox_z_mm=?8,index_pass=3
             WHERE id=?1 AND geometry_state='pending'",
         )?
@@ -222,13 +302,15 @@ pub(crate) fn write_geometry(
             count,
             bbox[0],
             bbox[1],
-            bbox[2]
+            bbox[2],
+            geometry.discard_cached_render,
         ])?;
         if let Some(model) = asset.model_id {
             refresh_hero(&tx, model)?;
         }
+        changes.refresh(&tx, false)?;
         tx.commit()?;
-        Ok(())
+        Ok(changes.into_events().collect())
     })
 }
 
@@ -242,6 +324,7 @@ pub(crate) fn write_inventory_batch(
         let (root, source_name) = source(&tx, source_id)?;
         let mut folders = BTreeSet::new();
         let mut models = BTreeSet::new();
+        let mut previews_changed = false;
         for entry in entries {
             match entry {
                 InventoryEntry::Directory { rel_path, name, opaque } => {
@@ -263,12 +346,15 @@ pub(crate) fn write_inventory_batch(
                     let storage = if cloud { "cloud_placeholder" } else { "local_resident" };
                     let (pass, state) = if cloud { (3, "not_applicable") } else { (1, "pending") };
                     let size = i64::try_from(metadata.size_bytes).map_err(|_| IpcError::InternalError)?;
-                    let existing: Option<(Option<i64>, Option<i64>, bool)> = tx.prepare_cached(
-                        "SELECT model_id, folder_id, (storage_state,size_bytes,mtime_unix,ext,filename) IS NOT (?2,?3,?4,?5,?6)
+                    let existing = tx.prepare_cached(
+                        "SELECT model_id, folder_id, (storage_state,size_bytes,mtime_unix,ext,filename) IS NOT (?2,?3,?4,?5,?6),
+                            (size_bytes,ext) IS NOT (?3,?5) OR (mtime_unix IS NOT NULL AND ?4 IS NOT NULL AND mtime_unix<>?4),thumb_id IS NOT NULL
                          FROM files WHERE uri=?1",
-                    )?.query_row(params![uri, storage, size, metadata.mtime_unix, ext, name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()?;
+                    )?.query_row(params![uri, storage, size, metadata.mtime_unix, ext, name], |r| Ok((r.get::<_,Option<i64>>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,bool>(2)?,r.get::<_,bool>(3)?,r.get::<_,bool>(4)?))).optional()?;
+                    let version_changed = existing.is_some_and(|(_,_,_,changed,_)| changed);
+                    let retain_offline = cloud && existing.is_some() && !version_changed;
                     let (model, folder) = match &existing {
-                        Some((model, current_folder, _)) => (*model, current_folder.unwrap_or(folder)),
+                        Some((model, current_folder, _, _, _)) => (*model, current_folder.unwrap_or(folder)),
                         None if is_image(ext) => (None, folder),
                         None => {
                             let kind = if ext == "zip" { "zip_archive" } else { "single_file" };
@@ -284,21 +370,31 @@ pub(crate) fn write_inventory_batch(
                              mtime_unix = excluded.mtime_unix, index_pass = excluded.index_pass,
                              preview_state = excluded.preview_state, geometry_state = excluded.geometry_state,
                              content_hash = NULL, pass3_error = NULL,
-                             thumb_id = CASE WHEN excluded.storage_state='cloud_placeholder' THEN files.thumb_id END,
-                             preview_rank = CASE WHEN excluded.storage_state='cloud_placeholder' THEN files.preview_rank ELSE 0 END,
+                             thumb_id = CASE WHEN ?12 THEN files.thumb_id END,
+                             preview_rank = CASE WHEN ?12 THEN files.preview_rank ELSE 0 END,
                              triangle_count = NULL, bbox_x_mm = NULL, bbox_y_mm = NULL, bbox_z_mm = NULL
                          WHERE excluded.storage_state='cloud_placeholder'
                              OR (files.storage_state, files.size_bytes) <> (excluded.storage_state, excluded.size_bytes)
                              OR files.mtime_unix IS NULL OR files.mtime_unix IS NOT excluded.mtime_unix
                          RETURNING id",
-                    )?.query_row(params![model, source_id, folder, uri, name, ext, storage, size, metadata.mtime_unix, pass, state], |r| r.get(0)).optional()?;
+                    )?.query_row(params![model, source_id, folder, uri, name, ext, storage, size, metadata.mtime_unix, pass, state, retain_offline], |r| r.get(0)).optional()?;
                     let id = changed.map_or_else(|| tx.prepare_cached("UPDATE files SET folder_id=?2 WHERE uri=?1 RETURNING id")?
                         .query_row(params![uri, folder], |r| r.get(0)), Ok)?;
+                    if ext == "zip" && version_changed {
+                        let children = tx.prepare_cached("SELECT id FROM files WHERE parent_archive_id=?1")?
+                            .query_map([id],|r|r.get(0))?.collect::<Result<Vec<i64>,_>>()?;
+                        previews_changed |= !children.is_empty();
+                        delete_disk_files(&tx,&children)?;
+                    }
+                    previews_changed |= changed.is_some() && !retain_offline && existing.is_some_and(|(_,_,_,_,had_thumb)| had_thumb);
                     sync_file_fts(&tx, id)?;
                     if let Some(model) = model {
-                        if let Some((_, _, metadata_changed)) = existing {
+                        if let Some((_, _, metadata_changed, _, had_thumb)) = existing {
                             if metadata_changed || (ext == "3mf" && !cloud && changed.is_some()) {
                                 invalidate_model(&tx, model)?;
+                            }
+                            if metadata_changed || (changed.is_some() && had_thumb && !retain_offline) {
+                                refresh_hero(&tx,model)?;
                             }
                         } else {
                             tx.prepare_cached("UPDATE models SET primary_file_id=?2, taxonomy_version=0 WHERE id=?1")?.execute(params![model, id])?;
@@ -312,11 +408,15 @@ pub(crate) fn write_inventory_batch(
         for &model in &models {
             sync_model(&tx, &root, model)?;
         }
+        if previews_changed {
+            folders.extend(refresh_folders(&tx,source_id)?);
+        }
         tx.commit()?;
         Ok(IndexerBatchUpdatedEvent {
             source_id,
             updated_folder_ids: folders.into_iter().collect(),
             updated_model_ids: models.into_iter().collect(),
+            preview_only: false,
         })
     })
 }
@@ -337,6 +437,7 @@ pub(crate) fn write_groups(
             source_id,
             updated_model_ids,
             updated_folder_ids,
+            preview_only: false,
         })
     })
 }
@@ -401,6 +502,12 @@ fn write_groups_in(
     }
     for &id in model_ids.union(&previous_models) {
         sync_model(tx, &root, id)?;
+        let pending = tx
+            .prepare_cached("SELECT cover_rank_version<>?2 FROM models WHERE id=?1")?
+            .query_row(params![id, COVER_RANK_VERSION], |row| row.get::<_, bool>(0))?;
+        if pending {
+            refresh_hero(tx, id)?;
+        }
     }
     // Models emptied by regrouping need not survive until move reconciliation unless historical.
     let empty = tx.prepare_cached(
@@ -452,7 +559,7 @@ fn assign_file(
 }
 
 fn invalidate_model(tx: &Transaction<'_>, model: i64) -> rusqlite::Result<()> {
-    tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1 AND taxonomy_version<>0")?
+    tx.prepare_cached("UPDATE models SET taxonomy_version=0,cover_rank_version=0 WHERE id=?1 AND (taxonomy_version<>0 OR cover_rank_version<>0)")?
         .execute([model])?;
     Ok(())
 }
@@ -543,7 +650,7 @@ pub(crate) fn write_analysis(
             models.push(model);
         }
         tx.commit()?;
-        Ok(IndexerBatchUpdatedEvent { source_id, updated_model_ids: models, updated_folder_ids: Vec::new() })
+        Ok(IndexerBatchUpdatedEvent { source_id, updated_model_ids: models, updated_folder_ids: Vec::new(), preview_only: false })
     })
 }
 
@@ -748,9 +855,6 @@ fn finish_scan_in(
                 prune_files.push(file.id);
             }
         }
-        if !remote {
-            delete_disk_files(tx, &prune_files)?;
-        }
     }
     let mut preserved_files = BTreeSet::new();
     let mut restore_candidates = BTreeSet::new();
@@ -762,6 +866,9 @@ fn finish_scan_in(
             continue;
         };
         if let Some([(original, stale)]) = originals {
+            if !remote {
+                reuse_local_members(tx, *original, *destination)?;
+            }
             // Only the confirmed move's old rows are removed on a partial walk.
             if coverage.incomplete {
                 delete_disk_files(tx, stale)?;
@@ -786,7 +893,7 @@ fn finish_scan_in(
             restore_candidates.insert(*destination);
         }
     }
-    if remote && !coverage.incomplete {
+    if !coverage.incomplete {
         prune_files.retain(|id| !preserved_files.contains(id));
         delete_disk_files(tx, &prune_files)?;
     }
@@ -824,11 +931,19 @@ fn finish_scan_in(
     for &id in resync.intersection(&active) {
         sync_model(tx, &root, id)?;
     }
+    let pending = tx
+        .prepare_cached("SELECT id FROM models WHERE source_id=?1 AND cover_rank_version<>?2")?
+        .query_map(params![source_id, COVER_RANK_VERSION], |r| r.get(0))?
+        .collect::<Result<Vec<i64>, _>>()?;
+    for id in pending {
+        refresh_hero(tx, id)?;
+    }
     let folders = refresh_folders(tx, source_id)?;
     Ok(IndexerBatchUpdatedEvent {
         source_id,
         updated_folder_ids: folders,
         updated_model_ids: active.into_iter().collect(),
+        preview_only: false,
     })
 }
 
@@ -853,11 +968,15 @@ fn read_scan_files(
 
 fn delete_disk_files(tx: &Transaction<'_>, ids: &[i64]) -> rusqlite::Result<()> {
     let mut fts = tx.prepare_cached("DELETE FROM files_fts WHERE rowid=?1 OR rowid IN (SELECT id FROM files WHERE parent_archive_id=?1)")?;
-    let mut invalidate = tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE taxonomy_version<>0 AND id IN
+    let mut invalidate = tx.prepare_cached("UPDATE models SET taxonomy_version=0,cover_rank_version=0
+        WHERE (taxonomy_version<>0 OR cover_rank_version<>0) AND id IN
         (SELECT model_id FROM files WHERE id=?1 UNION SELECT model_id FROM files WHERE parent_archive_id=?1)")?;
+    let mut folders = tx.prepare_cached("UPDATE sources SET folder_preview_version=0 WHERE folder_preview_version<>0 AND id IN
+        (SELECT source_id FROM files WHERE id=?1 UNION SELECT source_id FROM files WHERE parent_archive_id=?1)")?;
     let mut files = tx.prepare_cached("DELETE FROM files WHERE id=?1")?;
     for id in ids {
         invalidate.execute([id])?;
+        folders.execute([id])?;
         fts.execute([id])?;
         files.execute([id])?;
     }
@@ -869,6 +988,26 @@ fn delete_model(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<()> {
         .execute([id])?;
     tx.prepare_cached("DELETE FROM models WHERE id=?1")?
         .execute([id])?;
+    Ok(())
+}
+
+fn reuse_local_members(
+    tx: &Transaction<'_>,
+    original: i64,
+    destination: i64,
+) -> rusqlite::Result<()> {
+    tx.prepare_cached("WITH matches AS (
+        SELECT n.id,min(o.thumb_id) AS thumb FROM files n
+        LEFT JOIN files np ON np.id=n.parent_archive_id
+        JOIN files o ON o.model_id=?1 AND o.source_id=n.source_id AND o.ext=n.ext
+        LEFT JOIN files op ON op.id=o.parent_archive_id
+        JOIN ready_thumbnails t ON t.id=o.thumb_id
+        WHERE n.model_id=?2 AND n.thumb_id IS NULL AND (
+            (op.id IS NULL AND np.id IS NULL AND n.content_hash IS NOT NULL AND n.content_hash=o.content_hash)
+            OR (op.ext='zip' AND np.ext='zip' AND np.content_hash IS NOT NULL AND np.content_hash=op.content_hash AND n.rel_path=o.rel_path)
+        ) GROUP BY n.id HAVING count(DISTINCT o.thumb_id)=1
+    ) UPDATE files SET thumb_id=matches.thumb FROM matches WHERE files.id=matches.id")?
+        .execute(params![original,destination])?;
     Ok(())
 }
 
@@ -885,14 +1024,14 @@ fn reconcile_move(tx: &Transaction<'_>, original: i64, destination: i64) -> rusq
     let mut update = tx.prepare_cached(
         "UPDATE models SET folder_id=?2, container_kind=?3, canonical_uri=?4, raw_name=?5,
           display_title=?6, primary_file_id=?7, primary_ext=?8, fingerprint=?9, updated_at=?10,
-          hero_thumb_id=coalesce(?11, hero_thumb_id), taxonomy_version=0 WHERE id=?1",
+          taxonomy_version=0,cover_rank_version=0 WHERE id=?1",
     )?;
     let mut snapshot = tx.prepare_cached(
-        "SELECT folder_id,container_kind,canonical_uri,raw_name,display_title,primary_file_id,primary_ext,fingerprint,updated_at,hero_thumb_id FROM models WHERE id=?1",
+        "SELECT folder_id,container_kind,canonical_uri,raw_name,display_title,primary_file_id,primary_ext,fingerprint,updated_at FROM models WHERE id=?1",
     )?;
     let mut values = vec![rusqlite::types::Value::Integer(original)];
     snapshot.query_row([destination], |row| {
-        for column in 0..10 {
+        for column in 0..9 {
             values.push(row.get(column)?);
         }
         Ok(())
@@ -1025,6 +1164,9 @@ fn upsert_model(
            taxonomy_version=CASE WHEN (models.folder_id, models.container_kind, models.raw_name, models.primary_ext, models.display_title)
                 IS NOT (excluded.folder_id, excluded.container_kind, excluded.raw_name, excluded.primary_ext, excluded.display_title)
                 THEN 0 ELSE models.taxonomy_version END,
+           cover_rank_version=CASE WHEN (models.folder_id,models.container_kind,models.raw_name,models.primary_ext,models.display_title)
+                IS NOT (excluded.folder_id,excluded.container_kind,excluded.raw_name,excluded.primary_ext,excluded.display_title)
+                THEN 0 ELSE models.cover_rank_version END,
            has_cloud_placeholder=excluded.has_cloud_placeholder, updated_at=excluded.updated_at
          RETURNING id",
     )?.query_row(params![source, folder, kind, uri, name, title, ext, cloud, unix_seconds(SystemTime::now())], |r| r.get(0))
@@ -1117,10 +1259,7 @@ fn sync_model(tx: &Transaction<'_>, root: &str, model: i64) -> rusqlite::Result<
         "WITH totals(n, bytes, cloud) AS (
             SELECT count(*), coalesce(sum(size_bytes),0), coalesce(max(storage_state='cloud_placeholder'),0)
             FROM files WHERE model_id=?1
-         ) UPDATE models SET file_count=n,total_bytes=bytes,has_cloud_placeholder=cloud,
-             hero_thumb_id=CASE WHEN container_kind='single_file' AND n=1
-                 THEN (SELECT thumb_id FROM files WHERE id=primary_file_id)
-                 ELSE hero_thumb_id END
+         ) UPDATE models SET file_count=n,total_bytes=bytes,has_cloud_placeholder=cloud
          FROM totals WHERE id=?1 AND (file_count,total_bytes,has_cloud_placeholder) IS NOT (n,bytes,cloud)",
     )?.execute([model])?;
     sync_model_fts(tx, root, model)
@@ -1470,6 +1609,7 @@ pub(crate) fn apply_taxonomy_batch(
                 source_id,
                 updated_model_ids: ids,
                 updated_folder_ids: folders,
+                preview_only: false,
             },
             units,
         )))
@@ -1641,7 +1781,6 @@ struct DirectAggregate {
     formats: BTreeMap<String, i64>,
     storage: StorageCounts,
     tech: [i64; 2],
-    previews: FolderPreviews,
 }
 
 #[derive(Default)]
@@ -1653,7 +1792,6 @@ struct Aggregate {
     formats: BTreeMap<String, i64>,
     storage: StorageCounts,
     tech: [i64; 2],
-    children: Vec<(String, i64, FolderPreviews)>,
 }
 
 #[derive(Default)]
@@ -1683,8 +1821,8 @@ struct FolderPreviews {
 }
 
 impl FolderPreviews {
-    fn fill_from_children(&mut self, children: &mut [(String, i64, Self)]) {
-        children.sort_unstable_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
+    fn fill_from_children(&mut self, children: &mut [(String, String, Self)]) {
+        children.sort_unstable_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         // Compare direct candidates first; if none exist, compare the selected child
         // Heroes by the same rank. Poster-only folders never contribute to scrub.
         self.hero = self
@@ -1744,36 +1882,38 @@ impl FolderPreviews {
 fn load_folder_previews(
     tx: &Transaction<'_>,
     source: i64,
-    direct: &mut BTreeMap<i64, DirectAggregate>,
+    direct: &mut BTreeMap<i64, FolderPreviews>,
 ) -> rusqlite::Result<()> {
     let mut stmt = tx.prepare("WITH candidates AS (
-        SELECT m.folder_id, m.id AS model_id, m.display_title, t.id AS thumb_id, t.origin,
-            f.filename, f.triangle_count, f.bbox_x_mm, f.bbox_y_mm, f.bbox_z_mm, f.id AS file_id
-        FROM models m JOIN thumbnails t ON t.id=m.hero_thumb_id
-        LEFT JOIN files f ON f.model_id=m.id AND f.thumb_id=t.id
-        WHERE m.source_id=?1 AND m.folder_id IS NOT NULL AND t.frame_count IN (1,4)
+        SELECT m.folder_id, m.id AS model_id, m.display_title, m.hero_thumb_id AS thumb_id,
+            f.filename, f.uri, m.display_title || ' ' || d.name AS context
+        FROM models m JOIN folders d ON d.id=m.folder_id
+        JOIN files f ON f.model_id=m.id AND f.thumb_id=m.hero_thumb_id
+        WHERE m.source_id=?1
         UNION ALL
-        SELECT f.folder_id, NULL, f.filename, t.id, t.origin, f.filename,
-            f.triangle_count, f.bbox_x_mm, f.bbox_y_mm, f.bbox_z_mm, f.id
-        FROM files f JOIN thumbnails t ON t.id=f.thumb_id
-        WHERE f.source_id=?1 AND f.model_id IS NULL AND f.folder_id IS NOT NULL AND t.frame_count IN (1,4)
-    ) SELECT folder_id, model_id, display_title, thumb_id, origin, filename FROM candidates
-    ORDER BY CASE origin WHEN 'creator_image' THEN 1 WHEN 'dropbox_thumb' THEN 1 WHEN '3mf_plate' THEN 2 WHEN 'lys_preview' THEN 3 WHEN 'wgpu_render' THEN 4 ELSE 5 END,
-        CASE WHEN origin='wgpu_render' THEN coalesce(triangle_count>=2000,0) ELSE 0 END DESC,
-        CASE WHEN origin='wgpu_render' THEN 1.0*triangle_count*triangle_count*
-            coalesce(bbox_x_mm*bbox_x_mm + bbox_y_mm*bbox_y_mm + bbox_z_mm*bbox_z_mm,1) END DESC,
-        display_title COLLATE NOCASE, model_id, file_id")?;
-    let mut rows = stmt.query([source])?;
-    let mut rank = 0;
+        SELECT f.folder_id, NULL, f.filename, f.thumb_id, f.filename, f.uri, d.name
+        FROM files f JOIN folders d ON d.id=f.folder_id
+        WHERE f.source_id=?1 AND f.model_id IS NULL
+    ) SELECT c.folder_id,c.model_id,c.display_title,t.id,t.origin,c.filename,c.uri,t.cache_key,a.visual_quality,c.context
+      FROM candidates c JOIN ready_thumbnails t ON t.id=c.thumb_id
+      LEFT JOIN thumbnail_analysis a ON a.thumbnail_id=t.id AND a.analysis_version=?2")?;
+    let mut candidates = Vec::new();
+    let mut rows = stmt.query(params![source, crate::thumbs::analysis::VERSION])?;
     while let Some(row) = rows.next()? {
-        if matches!(row.get_ref(4)?.as_str()?, "creator_image" | "dropbox_thumb")
-            && row.get_ref(5)?.as_str_or_null()?.is_some_and(ignored_name)
-        {
-            continue;
+        if let Some(key) = representation_rank(row, 4, row.get_ref(9)?.as_str()?)? {
+            candidates.push((
+                key,
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+            ));
         }
-        let previews = &mut direct.entry(row.get(0)?).or_default().previews;
-        let thumb_id = row.get(3)?;
-        if let Some(model_id) = row.get(1)? {
+    }
+    candidates.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    for (rank, (_, folder, model, title, thumb_id)) in candidates.into_iter().enumerate() {
+        let previews = direct.entry(folder).or_default();
+        if let Some(model_id) = model {
             if previews.samples.len() < FOLDER_SCRUB_LIMIT
                 && !previews
                     .samples
@@ -1784,7 +1924,7 @@ fn load_folder_previews(
                     rank,
                     item: StoredScrubItem {
                         model_id,
-                        display_title: row.get(2)?,
+                        display_title: title,
                         thumb_id,
                     },
                 });
@@ -1792,7 +1932,6 @@ fn load_folder_previews(
         } else if previews.hero.is_none() {
             previews.hero = Some((rank, thumb_id));
         }
-        rank += 1;
     }
     Ok(())
 }
@@ -1806,8 +1945,49 @@ pub(crate) fn refresh_source_folders(db: &Database, source: i64) -> Result<Vec<i
     })
 }
 
-fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcError> {
+pub(crate) fn refresh_folders(tx: &Transaction<'_>, source: i64) -> Result<Vec<i64>, IpcError> {
     refresh_folder_aggregates(tx, source, true)
+}
+
+pub(crate) fn refresh_cached_folder_previews(
+    tx: &Transaction<'_>,
+    source: i64,
+) -> Result<Vec<i64>, IpcError> {
+    let mut direct = BTreeMap::new();
+    load_folder_previews(tx, source, &mut direct)?;
+    let folders=tx.prepare_cached("SELECT id,parent_id,is_visible,lower(name),rel_path FROM folders WHERE source_id=?1 ORDER BY rel_path COLLATE BINARY DESC")?
+        .query_map([source],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,bool>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?
+        .collect::<Result<Vec<_>,_>>()?;
+    let mut children = BTreeMap::<i64, Vec<_>>::new();
+    let mut changed = Vec::new();
+    let mut update=tx.prepare_cached("UPDATE folders SET hero_thumb_id=?2,preview_json=?3,scrub_json=?4 WHERE id=?1
+        AND (hero_thumb_id,coalesce(preview_json,'[]'),coalesce(scrub_json,'[]')) IS NOT (?2,?3,?4)")?;
+    for (id, parent, visible, name, path) in folders {
+        let mut previews = direct.remove(&id).unwrap_or_default();
+        previews.fill_from_children(&mut children.remove(&id).unwrap_or_default());
+        let (hero, mosaic) = previews.hero_and_mosaic();
+        let scrub: Vec<_> = previews.samples.iter().map(|sample| &sample.item).collect();
+        if update.execute(params![
+            id,
+            hero,
+            json!(mosaic).to_string(),
+            json!(scrub).to_string()
+        ])? != 0
+        {
+            changed.push(id);
+        }
+        if let Some(parent) = parent.filter(|_| visible) {
+            children
+                .entry(parent)
+                .or_default()
+                .push((name, path, previews));
+        }
+    }
+    tx.execute(
+        "UPDATE sources SET folder_preview_version=?2 WHERE id=?1",
+        params![source, COVER_RANK_VERSION],
+    )?;
+    Ok(changed)
 }
 
 fn refresh_folder_aggregates(
@@ -1816,8 +1996,8 @@ fn refresh_folder_aggregates(
     refresh_previews: bool,
 ) -> Result<Vec<i64>, IpcError> {
     // Canonical relative paths sort strictly after their ancestors.
-    let folders = tx.prepare("SELECT id, parent_id, is_visible, lower(name) FROM folders WHERE source_id=?1 ORDER BY rel_path COLLATE BINARY DESC")?
-        .query_map([source], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?, r.get::<_, String>(3)?)))?.collect::<Result<Vec<_>, _>>()?;
+    let folders = tx.prepare("SELECT id, parent_id, is_visible FROM folders WHERE source_id=?1 ORDER BY rel_path COLLATE BINARY DESC")?
+        .query_map([source], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<i64>>(1)?, r.get::<_, bool>(2)?)))?.collect::<Result<Vec<_>, _>>()?;
     let mut direct = BTreeMap::<i64, DirectAggregate>::new();
     let mut stmt = tx.prepare("SELECT folder_id, display_title FROM models WHERE source_id=?1 AND folder_id IS NOT NULL ORDER BY folder_id, display_title COLLATE NOCASE, id")?;
     let mut rows = stmt.query([source])?;
@@ -1853,25 +2033,14 @@ fn refresh_folder_aggregates(
         let index = usize::from(row.get::<_, bool>(1)?);
         direct.entry(row.get(0)?).or_default().tech[index] = row.get(2)?;
     }
-    // A semantic update may change display titles, but must not reselect folder covers.
-    let (preview_set, preview_columns, preview_values) = if refresh_previews {
-        load_folder_previews(tx, source, &mut direct)?;
-        (
-            ",hero_thumb_id=?9,preview_json=?10,scrub_json=?11",
-            ",hero_thumb_id,preview_json,scrub_json",
-            ",?9,?10,?11",
-        )
-    } else {
-        ("", "", "")
-    };
     let mut recursive = BTreeMap::<i64, Aggregate>::new();
-    let mut update = tx.prepare(&format!("UPDATE folders SET model_count=?2,file_count=?3,recursive_model_count=?4,
-        recursive_file_count=?5,nested_folder_count=?6,sample_titles_json=?7,summary_json=?8{preview_set} WHERE id=?1
-        AND (model_count,file_count,recursive_model_count,recursive_file_count,nested_folder_count,sample_titles_json,summary_json{preview_columns})
-            IS NOT (?2,?3,?4,?5,?6,?7,?8{preview_values})"))?;
+    let mut update = tx.prepare("UPDATE folders SET model_count=?2,file_count=?3,recursive_model_count=?4,
+        recursive_file_count=?5,nested_folder_count=?6,sample_titles_json=?7,summary_json=?8 WHERE id=?1
+        AND (model_count,file_count,recursive_model_count,recursive_file_count,nested_folder_count,sample_titles_json,summary_json)
+            IS NOT (?2,?3,?4,?5,?6,?7,?8)")?;
     let mut ids = Vec::with_capacity(folders.len());
-    for (id, parent, visible, name) in folders {
-        let mut here = direct.remove(&id).unwrap_or_default();
+    for (id, parent, visible) in folders {
+        let here = direct.remove(&id).unwrap_or_default();
         let mut tree = recursive.remove(&id).unwrap_or_default();
         let (model_count, file_count) = (here.models, here.files);
         let here_titles = here.titles.into_vec();
@@ -1895,43 +2064,25 @@ fn refresh_folder_aggregates(
         summary["fdm"] = json!(tree.tech[1]);
         let titles = json!(tree.titles).to_string();
         let summary = summary.to_string();
-        let base = [
-            &id as &dyn rusqlite::ToSql,
-            &model_count,
-            &file_count,
-            &tree.models,
-            &tree.files,
-            &tree.folder_count,
-            &titles,
-            &summary,
-        ];
-        if refresh_previews {
-            here.previews
-                .fill_from_children(&mut std::mem::take(&mut tree.children));
-            let (hero, mosaic) = here.previews.hero_and_mosaic();
-            let scrub: Vec<_> = here
-                .previews
-                .samples
-                .iter()
-                .map(|sample| &sample.item)
-                .collect();
-            update.execute(rusqlite::params_from_iter(base.into_iter().chain([
-                &hero as &dyn rusqlite::ToSql,
-                &json!(mosaic).to_string(),
-                &json!(scrub).to_string(),
-            ])))?;
-        } else {
-            update.execute(base.as_slice())?;
-        }
+        update.execute(params![
+            id,
+            model_count,
+            file_count,
+            tree.models,
+            tree.files,
+            tree.folder_count,
+            titles,
+            summary
+        ])?;
         ids.push(id);
         if let Some(parent) = parent {
             tree.folder_count += i64::from(visible);
-            let parent = recursive.entry(parent).or_default();
-            parent.merge(tree);
-            if visible && refresh_previews {
-                parent.children.push((name, id, here.previews));
-            }
+            recursive.entry(parent).or_default().merge(tree);
         }
+    }
+    // Taxonomy-only refreshes update badges without changing preview selection.
+    if refresh_previews {
+        refresh_cached_folder_previews(tx, source)?;
     }
     Ok(ids)
 }

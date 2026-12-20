@@ -1,5 +1,5 @@
 import { convertFileSrc } from '@tauri-apps/api/core';
-import type { PointerEvent } from 'react';
+import type { CSSProperties, PointerEvent } from 'react';
 import type { ThumbnailDto } from '../types/catalog';
 
 function scrubFrame(event: PointerEvent<HTMLSpanElement>) {
@@ -10,14 +10,19 @@ function scrubFrame(event: PointerEvent<HTMLSpanElement>) {
   node.style.setProperty('--scrub-frame', String(frame));
 }
 
-export function ThumbnailPreview({ thumb, scrub = false }: { thumb?: ThumbnailDto | null; scrub?: boolean }) {
+export function ThumbnailPreview({ thumb, scrub = false, context }: {
+  thumb?: ThumbnailDto | null; scrub?: boolean; context?: string;
+}) {
   if (!thumb || !Number.isSafeInteger(thumb.id) || thumb.id <= 0) return null;
   const src = convertFileSrc(String(thumb.id), 'mcthumb');
-  const interactive = scrub && thumb.frameCount === 4;
-  return <span key={thumb.id} className="thumbnail" data-frames={thumb.frameCount} aria-hidden="true"
-    style={{ backgroundImage: `url("${src}")` }}
+  const atlas = thumb.frameCount === 4 && thumb.width === 1024 && thumb.height === 256;
+  const frame = thumb.preferredFrame;
+  const preferred = atlas && typeof frame === 'number' && Number.isInteger(frame) && frame >= 0 && frame <= 3 ? frame : 0;
+  const interactive = scrub && atlas;
+  return <span key={`${context ?? ''}:${thumb.id}:${atlas}:${preferred}:${interactive}`} className="thumbnail" data-frames={thumb.frameCount} aria-hidden="true"
+    style={{ backgroundImage: `url("${src}")`, '--preferred-frame': preferred } as CSSProperties}
     onPointerMove={interactive ? scrubFrame : undefined}
-    onPointerLeave={interactive ? event => event.currentTarget.style.setProperty('--scrub-frame', '0') : undefined}>
+    onPointerLeave={interactive ? event => event.currentTarget.style.removeProperty('--scrub-frame') : undefined}>
     {interactive && <span className="scrub-dots"><i /><i /><i /><i /></span>}
   </span>;
 }

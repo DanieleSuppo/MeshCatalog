@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use rusqlite::{OptionalExtension, Row};
+use rusqlite::{params, OptionalExtension, Row};
 use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use zip::ZipArchive;
@@ -20,6 +20,24 @@ use crate::{
         EntryMetadataInspector,
     },
 };
+
+pub(crate) fn store_thumbnail_analysis(
+    tx: &rusqlite::Transaction<'_>,
+    id: i64,
+    status: &str,
+    analysis: Option<crate::thumbs::analysis::Analysis>,
+) -> rusqlite::Result<bool> {
+    let changed = tx.prepare_cached("INSERT INTO thumbnail_analysis(thumbnail_id,analysis_version,status,preferred_frame,visual_quality)
+        SELECT id,?2,?3,CASE WHEN ?3='valid' AND frame_count=4 AND width=1024 AND height=256 THEN ?4 END,?5
+        FROM thumbnails WHERE id=?1
+        ON CONFLICT(thumbnail_id) DO UPDATE SET analysis_version=excluded.analysis_version,status=excluded.status,
+            preferred_frame=excluded.preferred_frame,visual_quality=excluded.visual_quality
+        WHERE thumbnail_analysis.analysis_version<=excluded.analysis_version AND (
+            thumbnail_analysis.analysis_version<>excluded.analysis_version OR thumbnail_analysis.status<>excluded.status OR
+            thumbnail_analysis.preferred_frame IS NOT excluded.preferred_frame OR thumbnail_analysis.visual_quality IS NOT excluded.visual_quality)")?
+        .execute(rusqlite::params![id,crate::thumbs::analysis::VERSION,status,analysis.and_then(|a|a.preferred_frame),analysis.map(|a|a.visual_quality)])?;
+    Ok(changed != 0)
+}
 
 pub(crate) struct CatalogAsset {
     pub id: i64,
@@ -43,6 +61,8 @@ pub(crate) struct CatalogAsset {
     archive_csize: Option<i64>,
     archive_method: Option<i64>,
     pub triangle_count: Option<u64>,
+    pub model_context: String,
+    member_hash: Option<String>,
 }
 
 const ASSET_COLUMNS: &str = "f.id,f.model_id,f.source_id,f.rel_path,f.filename,f.ext,
@@ -50,15 +70,19 @@ const ASSET_COLUMNS: &str = "f.id,f.model_id,f.source_id,f.rel_path,f.filename,f
     CASE WHEN p.id IS NULL THEN f.mtime_unix ELSE p.mtime_unix END,f.zip_entry_offset,
     s.root_uri,p.storage_state,f.thumb_id IS NOT NULL,(f.model_id IS NULL OR m.hero_thumb_id IS NULL),
     f.mtime_unix,f.parent_archive_id,f.zip_entry_csize,f.zip_entry_method,coalesce(p.dropbox_rev,f.dropbox_rev),
-    CASE WHEN p.id IS NULL THEN f.content_hash ELSE p.content_hash END,f.triangle_count";
+    CASE WHEN p.id IS NULL THEN f.content_hash ELSE p.content_hash END,f.triangle_count,coalesce(m.display_title,''),f.content_hash";
 const ASSET_TABLES: &str = "files f JOIN sources s ON s.id=f.source_id
     LEFT JOIN files p ON p.id=f.parent_archive_id AND p.source_id=f.source_id
     LEFT JOIN models m ON m.id=f.model_id";
-const DROPBOX_GEOMETRY: &str = "s.kind='dropbox' AND s.cursor_token IS NOT NULL AND m.id IS NOT NULL AND m.hero_thumb_id IS NULL
+const DROPBOX_GEOMETRY: &str =
+    "s.kind='dropbox' AND s.cursor_token IS NOT NULL AND m.id IS NOT NULL
     AND f.geometry_state='pending' AND (f.storage_state='dropbox_remote'
       OR (f.storage_state='zip_entry' AND p.storage_state='dropbox_remote'))
     AND NOT EXISTS (SELECT 1 FROM files x WHERE x.model_id=m.id AND
-      (x.preview_state='pending' OR (x.storage_state='dropbox_remote' AND x.ext IN ('zip','3mf') AND x.index_pass=1)
+      ((x.cloud_geometry_selected=1 AND x.id<>f.id) OR x.preview_state='pending'
+      OR (x.storage_state='dropbox_remote' AND x.ext IN ('zip','3mf') AND x.index_pass=1)
+      OR (x.ext IN ('zip','3mf','lys','lyt') AND x.preview_state IN ('failed','skipped'))
+      OR (x.ext IN ('3mf','lys') AND x.preview_state='extracted')
       OR x.geometry_state IN ('done','skipped_triangles','skipped_no_adapter','failed')))";
 const RESIDENT_ASSET: &str = "f.storage_state IN ('local_resident','zip_entry')
     AND (f.storage_state='local_resident' OR p.storage_state='local_resident')";
@@ -103,6 +127,8 @@ fn map_asset(row: &Row<'_>) -> rusqlite::Result<CatalogAsset> {
         triangle_count: row
             .get::<_, Option<i64>>(22)?
             .and_then(|n| u64::try_from(n).ok()),
+        model_context: row.get(23)?,
+        member_hash: row.get(24)?,
     })
 }
 
@@ -126,13 +152,28 @@ impl Database {
         self.pending_assets(source, "geometry_state")
     }
 
+    pub(crate) fn geometry_thumbnail(
+        &self,
+        file: i64,
+    ) -> Result<Option<(String, String)>, IpcError> {
+        self.with_reader(|conn| Ok(conn.prepare_cached("SELECT t.cache_key,t.origin FROM files f JOIN thumbnails t ON t.id=f.thumb_id WHERE f.id=?1")?
+            .query_row([file],|row|Ok((row.get(0)?,row.get(1)?))).optional()?))
+    }
+
     pub fn sources_with_pending_cloud_render(&self) -> Result<Vec<i64>, IpcError> {
-        self.with_reader(|conn| {
+        let sources: Vec<i64> = self.with_reader(|conn| {
             let sql = format!("SELECT DISTINCT s.id FROM {ASSET_TABLES} WHERE s.status!='unavailable' AND {DROPBOX_GEOMETRY} ORDER BY s.id");
             let mut query = conn.prepare_cached(&sql)?;
             let rows = query.query_map([], |row| row.get(0))?;
             Ok(rows.collect::<Result<_, _>>()?)
-        })
+        })?;
+        let mut pending = Vec::new();
+        for source in sources {
+            if !self.pending_dropbox_geometry(source)?.is_empty() {
+                pending.push(source);
+            }
+        }
+        Ok(pending)
     }
 
     pub(crate) fn pending_dropbox_geometry(
@@ -140,10 +181,30 @@ impl Database {
         source: i64,
     ) -> Result<Vec<CatalogAsset>, IpcError> {
         self.with_reader(|conn| {
-            let sql = format!("SELECT {ASSET_COLUMNS} FROM {ASSET_TABLES} WHERE s.id=?1 AND s.status!='unavailable' AND {DROPBOX_GEOMETRY} ORDER BY m.id,f.size_bytes DESC,f.id");
-            let mut query = conn.prepare_cached(&sql)?;
-            let rows = query.query_map([source], map_asset)?;
-            Ok(rows.collect::<Result<_, _>>()?)
+            let tx=conn.unchecked_transaction()?;
+            let mut blockers=std::collections::BTreeSet::new();
+            let mut photos=tx.prepare_cached("SELECT model_id,filename FROM files WHERE source_id=?1 AND model_id IS NOT NULL
+                AND ext IN ('jpg','jpeg','png','webp')")?;
+            for row in photos.query_map([source],|row|Ok((row.get::<_,i64>(0)?,row.get::<_,String>(1)?)))? {
+                let (model,filename)=row?;
+                if !crate::thumbs::extractors::ignored_name(&filename) {blockers.insert(model);}
+            }
+            let sql = format!("SELECT {ASSET_COLUMNS} FROM {ASSET_TABLES} WHERE s.id=?1 AND s.status!='unavailable' AND {DROPBOX_GEOMETRY} ORDER BY m.id");
+            let mut query = tx.prepare_cached(&sql)?;
+            let rows=query.query_map([source],map_asset)?.collect::<Result<Vec<_>,_>>()?;
+            Ok(rows.into_iter().filter(|asset|asset.model_id.is_none_or(|id|!blockers.contains(&id))).collect())
+        })
+    }
+
+    pub(crate) fn select_cloud_geometry(&self, asset: &CatalogAsset) -> Result<bool, IpcError> {
+        self.with_writer(|conn| {
+            let tx=conn.transaction()?;
+            if !asset.is_current(&tx)? { return Ok(false); }
+            let changed=tx.prepare_cached("UPDATE files SET cloud_geometry_selected=1 WHERE id=?1 AND source_id=?2 AND geometry_state='pending'
+                AND NOT EXISTS(SELECT 1 FROM files other WHERE other.model_id=files.model_id AND other.id<>files.id AND other.cloud_geometry_selected=1)")?
+                .execute(params![asset.id,asset.source_id])?;
+            tx.commit()?;
+            Ok(changed==1)
         })
     }
 
@@ -219,6 +280,35 @@ impl Database {
 }
 
 impl CatalogAsset {
+    pub(crate) fn is_current(&self, tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<bool> {
+        let current = tx
+            .prepare_cached(&format!(
+                "SELECT {ASSET_COLUMNS} FROM {ASSET_TABLES} WHERE f.id=?1"
+            ))?
+            .query_row([self.id], map_asset)
+            .optional()?;
+        Ok(current.is_some_and(|now| {
+            self.source_id == now.source_id
+                && self.model_id == now.model_id
+                && self.rel_path == now.rel_path
+                && self.filename == now.filename
+                && self.ext == now.ext
+                && self.storage == now.storage
+                && self.size == now.size
+                && self.dropbox_rev == now.dropbox_rev
+                && self.remote_hash == now.remote_hash
+                && self.local_path == now.local_path
+                && self.local_size == now.local_size
+                && self.local_mtime == now.local_mtime
+                && self.archive_offset == now.archive_offset
+                && self.mtime == now.mtime
+                && self.archive_parent == now.archive_parent
+                && self.archive_csize == now.archive_csize
+                && self.archive_method == now.archive_method
+                && self.member_hash == now.member_hash
+        }))
+    }
+
     pub(crate) fn remote_stamp(&self) -> Result<Option<String>, IpcError> {
         let identity = serde_json::to_vec(&(
             "dropbox",
@@ -649,25 +739,26 @@ mod archive_budget_tests {
     fn legacy_reservations_fail_closed_after_migration() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("catalog.db");
-        let db = Database::open(&path).unwrap();
-        let source = db.add_dropbox_source("account", "/Remote", None).unwrap();
-        db.with_writer(|conn| {
-            conn.execute_batch(
-                "ALTER TABLE files DROP COLUMN search_version; DROP TABLE remote_archive_attempts",
-            )?;
-            conn.execute_batch(include_str!(
-                "../../migrations/009_remote_archive_budget.sql"
-            ))?;
-            conn.execute(
-                "INSERT INTO remote_archive_attempts VALUES ('account','legacy','hash',500000000)",
-                [],
-            )?;
-            conn.pragma_update(None, "user_version", 9)?;
-            Ok(())
-        })
-        .unwrap();
-        drop(db);
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        for sql in [
+            include_str!("../../migrations/001_initial_schema.sql"),
+            include_str!("../../migrations/002_allow_unassociated_images.sql"),
+            include_str!("../../migrations/003_folder_visibility.sql"),
+            include_str!("../../migrations/004_m2_thumbnails_and_geometry.sql"),
+            include_str!("../../migrations/005_m2_zup_and_sliced_3mf.sql"),
+            include_str!("../../migrations/006_m3_taxonomy_and_smart_folders.sql"),
+            include_str!("../../migrations/007_unresolved_model_overrides.sql"),
+            include_str!("../../migrations/008_m4_dropbox_connector.sql"),
+            include_str!("../../migrations/009_remote_archive_budget.sql"),
+        ] {
+            legacy.execute_batch(sql).unwrap();
+        }
+        legacy.execute_batch("INSERT INTO remote_archive_attempts VALUES ('account','legacy','hash',500000000); PRAGMA user_version=9;").unwrap();
+        drop(legacy);
         let reopened = Database::open(&path).unwrap();
+        let source = reopened
+            .add_dropbox_source("account", "/Remote", None)
+            .unwrap();
         assert!(
             !reserve_archive_bytes(&reopened, source, "legacy", "hash", 500_000_000, 1).unwrap()
         );

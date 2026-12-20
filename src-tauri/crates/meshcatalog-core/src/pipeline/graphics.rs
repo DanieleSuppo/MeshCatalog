@@ -35,9 +35,8 @@ use crate::{
         walker::WalkCoverage,
     },
     thumbs::{
-        lookup_cached_image,
         renderer::{MeshThumbnailRenderer, RenderError, ThumbnailAxes},
-        store_rgba,
+        store_rgba, ThumbnailLookup,
     },
 };
 
@@ -287,20 +286,29 @@ fn run_geometry<S: PipelineSink>(
             is_paused: None,
         };
         inventory.sink.progress(progress(processed));
+        let mut lookup = ThumbnailLookup::new(inventory.db, graphics.cache);
         let saved_geometry = {
             let _guard = inventory.db.lock_thumbnail_writes()?;
-            compute_geometry(inventory.db, root, &asset, inspector, graphics)
+            compute_geometry(&mut lookup, root, &asset, inspector, graphics.renderer)
                 .map(|result| {
-                    let saved = (result.thumb.is_some(), geometry_warning(&result));
-                    write_geometry(inventory.db, &asset, result)?;
-                    Ok::<_, IpcError>(saved)
+                    let visible = result.thumb.is_some()
+                        || (asset.has_thumbnail && !result.discard_cached_render);
+                    let warning = geometry_warning(&result);
+                    let events = write_geometry(inventory.db, &asset, result)?;
+                    Ok::<_, IpcError>((visible, warning, events))
                 })
-                .transpose()?
+                .transpose()
         };
+        for event in lookup.events {
+            inventory.sink.batch_updated(event);
+        }
         let mut visible = asset.has_thumbnail;
-        if let Some((new_thumb, issue)) = saved_geometry {
+        if let Some((has_thumb, issue, events)) = saved_geometry? {
             geometry_written = true;
-            visible |= new_thumb;
+            visible = has_thumb;
+            for event in events {
+                inventory.sink.batch_updated(event);
+            }
             if let Some(issue) = issue {
                 let path = archive_notice_path(&asset)
                     .unwrap_or_else(|| root.join(&asset.local_path).to_string_lossy().into_owned());
@@ -316,6 +324,7 @@ fn run_geometry<S: PipelineSink>(
                 source_id: inventory.source_id,
                 updated_model_ids: std::mem::take(&mut changed).into_iter().collect(),
                 updated_folder_ids: Vec::new(),
+                preview_only: false,
             });
             saved = Instant::now();
             unreported = 0;
@@ -323,7 +332,7 @@ fn run_geometry<S: PipelineSink>(
         Ok(visible)
     };
     'scan: for mut pieces in priority.into_values() {
-        pieces.sort_by_key(|a| (std::cmp::Reverse(a.size), a.id));
+        pieces.sort_by_cached_key(geometry_priority);
         let mut pieces = pieces.into_iter();
         while let Some(asset) = pieces.next() {
             if !control.wait() {
@@ -346,6 +355,7 @@ fn run_geometry<S: PipelineSink>(
             source_id: inventory.source_id,
             updated_model_ids: changed.into_iter().collect(),
             updated_folder_ids: Vec::new(),
+            preview_only: false,
         });
     }
     if geometry_written {
@@ -399,11 +409,13 @@ pub fn run_dropbox_pass3(
                 continue;
             }
             if asset.size > AUTOMATIC_BYTE_LIMIT {
-                write_geometry(db, asset, oversized_geometry())?;
+                for event in write_geometry(db, asset, oversized_geometry())? {
+                    sink.batch_updated(event);
+                }
                 changed = true;
-            } else if candidate
-                .is_none_or(|current: &CatalogAsset| service_part(current) && !service_part(asset))
-            {
+            } else if candidate.is_none_or(|current: &CatalogAsset| {
+                geometry_priority(asset) < geometry_priority(current)
+            }) {
                 candidate = Some(asset);
             }
         }
@@ -414,17 +426,21 @@ pub fn run_dropbox_pass3(
             if !content.ready() {
                 break;
             }
+            if !db.select_cloud_geometry(asset)? {
+                continue;
+            }
             let input = load_cloud_geometry(db, &content, asset);
             if !content.enabled() {
                 break;
             }
             let notice_path =
                 archive_notice_path(asset).unwrap_or_else(|| asset.local_path.clone());
+            let mut lookup = ThumbnailLookup::new(db, graphics.cache);
             let (result, guard) = match input {
                 Ok((mesh, key)) => {
                     let guard = db.lock_thumbnail_writes()?;
                     (
-                        rendered_geometry(db, asset, &graphics, &mesh, key),
+                        rendered_geometry(&mut lookup, asset, graphics.renderer, &mesh, key),
                         Some(guard),
                     )
                 }
@@ -456,13 +472,20 @@ pub fn run_dropbox_pass3(
                         metrics: None,
                         error: Some(err.to_string()),
                         thumb: None,
+                        discard_cached_render: false,
                     },
                     None,
                 ),
             };
             let warning = geometry_warning(&result);
-            write_geometry(db, asset, result)?;
+            let events = write_geometry(db, asset, result);
             drop(guard);
+            for event in lookup.events {
+                sink.batch_updated(event);
+            }
+            for event in events? {
+                sink.batch_updated(event);
+            }
             if let Some(message) = warning {
                 notices.report(
                     db,
@@ -482,6 +505,7 @@ pub fn run_dropbox_pass3(
             source_id,
             updated_model_ids: first.model_id.into_iter().collect(),
             updated_folder_ids: Vec::new(),
+            preview_only: false,
         });
         sink.progress(progress(processed as u64 + 1, item));
     }
@@ -490,22 +514,21 @@ pub fn run_dropbox_pass3(
             source_id,
             updated_model_ids: Vec::new(),
             updated_folder_ids: refresh_source_folders(db, source_id)?,
+            preview_only: false,
         });
     }
     Ok(())
 }
 
-fn service_part(asset: &CatalogAsset) -> bool {
-    asset
-        .filename
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| {
-            [
-                "service", "spacer", "pin", "peg", "screw", "test", "vite", "perno",
-            ]
-            .iter()
-            .any(|name| word.eq_ignore_ascii_case(name))
-        })
+fn geometry_priority(asset: &CatalogAsset) -> (std::cmp::Reverse<u8>, String, String) {
+    (
+        std::cmp::Reverse(crate::thumbs::selection::subject_priority(
+            &asset.filename,
+            &asset.model_context,
+        )),
+        asset.rel_path.to_lowercase(),
+        asset.rel_path.clone(),
+    )
 }
 
 fn load_cloud_geometry(
@@ -562,6 +585,7 @@ fn oversized_geometry() -> GeometryWrite {
         metrics: None,
         error: Some("La mesh supera il limite automatico di 100 MiB.".into()),
         thumb: None,
+        discard_cached_render: false,
     }
 }
 
@@ -578,21 +602,23 @@ fn mesh_error_geometry(err: MeshError) -> GeometryWrite {
         metrics: None,
         error,
         thumb: None,
+        discard_cached_render: false,
     }
 }
 
 fn compute_geometry(
-    db: &Database,
+    cache: &mut ThumbnailLookup<'_>,
     root: &Path,
     asset: &CatalogAsset,
     inspector: &impl EntryMetadataInspector,
-    graphics: &GraphicsPasses<'_>,
+    renderer: &dyn MeshThumbnailRenderer,
 ) -> Option<GeometryWrite> {
     let mut result = GeometryWrite {
         state: "not_applicable",
         metrics: None,
         error: None,
         thumb: None,
+        discard_cached_render: false,
     };
     if !is_mesh_ext(&asset.ext) || !matches!(asset.storage.as_str(), "local_resident" | "zip_entry")
     {
@@ -622,13 +648,9 @@ fn compute_geometry(
         Ok(mesh) => mesh,
         Err(err) => return Some(mesh_error_geometry(err)),
     };
-    let key = if asset.has_thumbnail {
-        String::new()
-    } else {
-        geometry_key(&asset.ext, &bytes)
-    };
+    let key = geometry_key(&asset.ext, &bytes);
     drop(bytes);
-    Some(rendered_geometry(db, asset, graphics, &mesh, key))
+    Some(rendered_geometry(cache, asset, renderer, &mesh, key))
 }
 
 fn geometry_key(ext: &str, bytes: &[u8]) -> String {
@@ -642,9 +664,9 @@ fn geometry_key(ext: &str, bytes: &[u8]) -> String {
 }
 
 fn rendered_geometry(
-    db: &Database,
+    cache: &mut ThumbnailLookup<'_>,
     asset: &CatalogAsset,
-    graphics: &GraphicsPasses<'_>,
+    renderer: &dyn MeshThumbnailRenderer,
     mesh: &NormalizedMesh,
     key: String,
 ) -> GeometryWrite {
@@ -653,15 +675,30 @@ fn rendered_geometry(
         metrics: Some((mesh.triangle_count(), mesh.bbox_mm())),
         error: None,
         thumb: None,
+        discard_cached_render: false,
     };
     if asset.has_thumbnail {
-        return result;
+        match cache.db.geometry_thumbnail(asset.id) {
+            // Do not turn a publication with a native preview into another render.
+            Ok(Some((_, origin))) if origin != "wgpu_render" => return result,
+            Ok(Some((cached, _))) if cached != key => {
+                // Only an already pending mesh reaches this path. Its verified
+                // bytes and axes decide which render can remain associated.
+                result.discard_cached_render = true;
+            }
+            Err(error) => {
+                result.state = "failed";
+                result.error = Some(error.to_string());
+                return result;
+            }
+            _ => {}
+        }
     }
     let axes = ThumbnailAxes::for_extension(&asset.ext);
-    match lookup_cached_image(db, graphics.cache, &key) {
+    match cache.get(&key) {
         Ok(Some(image)) => result.thumb = Some(image),
-        Ok(None) => match graphics.renderer.render_four_angles_with_axes(mesh, axes) {
-            Ok(pixels) => match store_rgba(graphics.cache, key, &pixels, 4) {
+        Ok(None) => match renderer.render_four_angles_with_axes(mesh, axes) {
+            Ok(pixels) => match store_rgba(cache.root, key, &pixels, 4) {
                 Ok(image) => result.thumb = Some(image),
                 Err(err) => {
                     result.state = "failed";

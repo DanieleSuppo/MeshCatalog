@@ -18,6 +18,70 @@ use meshcatalog_core::{
 use tokio_util::sync::CancellationToken;
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
+#[test]
+fn resident_pass2_checks_bytes_before_opening_over_budget_files() {
+    use meshcatalog_core::{
+        pipeline::{run_pending_passes, GraphicsPasses, PauseGate},
+        scanner::attr_guard::{EntryMetadata, EntryMetadataInspector, OsMetadataInspector},
+        thumbs::renderer::MockThumbnailRenderer,
+    };
+    use std::{cell::RefCell, collections::BTreeSet, path::Path};
+    #[derive(Default)]
+    struct Seen(RefCell<BTreeSet<String>>);
+    impl EntryMetadataInspector for Seen {
+        fn inspect(&self, path: &Path) -> std::io::Result<EntryMetadata> {
+            if let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| n.starts_with("edge-"))
+            {
+                self.0.borrow_mut().insert(name.to_owned());
+            }
+            OsMetadataInspector.inspect(path)
+        }
+    }
+    let f = Fixture::new();
+    f.db.with_writer(|c| {
+        c.execute("INSERT INTO models(id,source_id,container_kind,canonical_uri,display_title,raw_name,updated_at) VALUES(90,?1,'folder_pack','fixture://test','Pack','Pack',0)",[f.source])?;
+        for (ext,limit) in [("png",50i64<<20),("lys",32i64<<20),("lyt",32i64<<20)] {
+            for (i,size) in [limit-1,limit,limit+1].into_iter().enumerate() {
+                let name=format!("edge-{i}.{ext}");
+                f.file(&name,b"small stand-in; intentional metadata drift");
+                c.execute("INSERT INTO files(model_id,source_id,uri,rel_path,filename,ext,storage_state,size_bytes,preview_state,geometry_state)
+                    SELECT 90,id,root_uri || '/' || ?2,?2,?2,?3,'local_resident',?4,'pending','not_applicable' FROM sources WHERE id=?1",rusqlite::params![f.source,name,ext,size])?;
+            }
+        }
+        Ok(())
+    }).unwrap();
+    let guard = Seen::default();
+    let cache = initialize_cache(&f.root.with_file_name("app")).unwrap();
+    run_pending_passes(
+        &f.db,
+        f.source,
+        &guard,
+        &CancellationToken::new(),
+        &mut Events::default(),
+        GraphicsPasses {
+            cache: &cache,
+            gate: &PauseGate::default(),
+            renderer: &MockThumbnailRenderer,
+        },
+    )
+    .unwrap();
+    let inspected = guard.0.into_inner();
+    assert_eq!(
+        inspected.into_iter().collect::<Vec<_>>(),
+        [
+            "edge-0.lys",
+            "edge-0.lyt",
+            "edge-0.png",
+            "edge-1.lys",
+            "edge-1.lyt",
+            "edge-1.png"
+        ]
+    );
+}
+
 fn png(color: u8, width: u32, height: u32) -> Vec<u8> {
     let mut bytes = Vec::new();
     PngEncoder::new(&mut bytes)
@@ -337,7 +401,7 @@ fn previews_are_guarded_deduplicated_and_visible_without_cache_paths() {
         assert_eq!(count("SELECT count(*) FROM files WHERE filename IN ('banner.png','wide.png','too-small.png') AND preview_state='skipped' AND thumb_id IS NULL")?, 3);
         assert_eq!(count("SELECT count(*) FROM files WHERE filename LIKE 'offline.%' AND preview_state='not_applicable' AND thumb_id IS NULL")?, 5);
         assert_eq!(count("SELECT count(*) FROM file_references")?, 6);
-        assert_eq!(count("SELECT count(*) FROM models m JOIN files f ON f.model_id=m.id AND f.thumb_id=m.hero_thumb_id WHERE f.filename='cover.png' AND f.preview_rank=4096")?, 1);
+        assert_eq!(count("SELECT count(*) FROM files WHERE filename='cover.png' AND preview_rank=4096 AND thumb_id IS NOT NULL")?, 1);
         for relative in conn.prepare("SELECT rel_webp_path FROM thumbnails")?.query_map([], |r| r.get::<_, String>(0))? {
             let relative = relative?;
             assert_eq!(&relative[..2], &relative[3..5]);
@@ -380,7 +444,7 @@ fn previews_are_guarded_deduplicated_and_visible_without_cache_paths() {
     };
     assert_eq!(
         pack.hero_thumbnail.as_ref().unwrap().origin,
-        ThumbnailOrigin::CreatorImage
+        ThumbnailOrigin::ThreeMfPlate
     );
     let detail = fixture.db.get_model_detail(pack.id).unwrap();
     let layout = detail.files.iter().find(|file| file.ext == "lyt").unwrap();

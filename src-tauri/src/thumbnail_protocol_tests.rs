@@ -31,6 +31,21 @@ fn request_must_be_a_plain_get_for_one_canonical_id() {
 }
 
 #[test]
+fn cache_faults_are_candidates_for_confirmation_but_bad_requests_are_not() {
+    for err in [
+        IpcError::FileNotFound,
+        IpcError::CloudPlaceholderBlocked,
+        IpcError::CorruptMeshOrAsset,
+        IpcError::SourceUnavailable,
+    ] {
+        assert!(should_confirm(&err));
+    }
+    for err in [IpcError::InvalidPath, IpcError::InternalError] {
+        assert!(!should_confirm(&err));
+    }
+}
+
+#[test]
 fn only_success_is_immutable_and_errors_have_no_sensitive_body() {
     let ok = response(Ok(vec![1, 2]));
     assert_eq!(ok.status(), http::StatusCode::OK);

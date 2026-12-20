@@ -48,6 +48,21 @@ Predefinire esito atteso e seed/dati di **26 archetipi**. Usare miniature WebP s
 
 **Gate**: 100% degli archetipi, incluso ogni esito di Storia 1. Nei test frontend ispezionare lo stile iniziale, i quattro indici e il ripristino; rendere fallimentare ogni tentativo di analisi pixel o montaggio 3D da una card. Verificare aggiornamento dopo `indexer://batch_updated` con ricerca/filtri/scroll in corso. Nei test core verificare 100% riuso sui casi compatibili verificati, zero riferimenti obsoleti dopo rilevamento e zero renderer nelle prove cache-only. Registrare risultati dei gate e completare peer review prima di Windows.
 
+### Evidenze WSL2 — T030 e T031 (2026-12-20)
+
+Branch `007-smart-preview-v2`, specifica `524194b`, confronto con `main` (`ed39d0a`). Dopo le correzioni della peer review sono stati ripetuti tutti e sei i comandi del §1. `npm ci` (0 vulnerabilità), `cargo fmt --all --check`, Clippy con `-D warnings` e `npm run build`: PASS. `cargo test` core: 279 superati, 0 falliti, 2 ignorati. `npm test`: 97 superati, 0 falliti, 0 saltati. Il test ignorato `active_range_outlives_the_idle_deadline` è passato separatamente con `--lib active_range_outlives_the_idle_deadline -- --ignored`. Il test GPU `headless_renderer_returns_four_rgba_views` richiede un adattatore nativo: eseguirlo esplicitamente con `-- --ignored` in T032.
+
+| Matrice sintetica automatica (fixture `smart_preview_007.md`) | Esito |
+|---|---|
+| 01–10: scelta del soggetto, copertina, cartelle e determinismo | 10/10 PASS |
+| 11–16: analisi sprite, preferenza, scrub e versione | 6/6 PASS |
+| 17–22: identità, cache, migrazione, rivalutazione e fallback | 6/6 PASS |
+| 23–26: Dropbox, guard e viewer con fixture e mock | 4/4 PASS |
+
+**Peer review indipendente `ponytail-review`** sul diff completo, Principi I–V, specifica e contratto: 7 rilievi risolti. I test di regressione coprono i render propri di mesh con nomi ambigui, la rimozione della copertina da un pack, la propagazione tra sorgenti con miniature condivise, il dettaglio degli orfani dopo riordino, l'accodamento da errore del protocollo, il riuso solo con chiave compatibile e lo scarto di analisi concorrenti obsolete. Ripristinato anche l'azzeramento dell'hash locale sui segnaposto. Nessuna nuova dipendenza, licenza o comando IPC; nessuna modifica alle regole di raggruppamento, tassonomia, FTS, override o accesso al viewer. La rivalutazione usa solo DB e cache, senza render retroattivo.
+
+Il 26/26 riguarda le prove automatiche WSL2. Non sostituisce l'esecuzione di `thumbnail_protocol_tests.rs`, WebView2, GPU, i controlli Win32 e le misure dei §§2–3. T032–T034 restano aperti.
+
 ## 2. Gate Windows 10/11 nativo e misurazioni sintetiche
 
 Clone su NTFS locale **fuori da Dropbox**, toolchain Rust MSVC x64, Visual Studio C++ Build Tools, Node LTS ≥ 22.12.0, WebView2 Runtime, adattatore grafico supportato. Non sovrascrivere il profilo dati in uso: usare utente/profilo di test, oppure copie coerenti di DB/cache a processo chiuso. Dal clone:

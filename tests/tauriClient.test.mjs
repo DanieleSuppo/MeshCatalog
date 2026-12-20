@@ -171,8 +171,9 @@ test('indexer listener forwards payload and returns the unsubscribe function', a
   const payload = { sourceId: 1, updatedFolderIds: [2], updatedModelIds: [3] };
   const received = [];
   const unlisten = await client.listenIndexer('indexer://batch_updated', (data) => received.push(data));
-  callback({ event: 'indexer://batch_updated', id: 42, payload });
-  assert.deepEqual(received, [payload]);
+  const previewOnly = { sourceId: 1, updatedFolderIds: [], updatedModelIds: [], previewOnly: true };
+  for (const batch of [payload, previewOnly]) callback({ event: 'indexer://batch_updated', id: 42, payload: batch });
+  assert.deepEqual(received, [payload, previewOnly]);
   await unlisten();
   assert.deepEqual(calls.splice(0), [
     ['plugin:event|listen', { event: 'indexer://batch_updated', target: { kind: 'Any' }, handler: 7 }],

@@ -62,7 +62,12 @@ struct Model<'a> {
 }
 
 fn model(c: &Connection, source: i64, m: Model<'_>) -> rusqlite::Result<()> {
-    let uri = format!("fixture://{source}/{}", m.id);
+    let path: String = c.query_row(
+        "SELECT rel_path FROM folders WHERE id=?1",
+        [m.folder],
+        |r| r.get(0),
+    )?;
+    let uri = format!("fixture://{source}/{path}/{}/{}", m.title, m.filename);
     c.execute("INSERT INTO models(id,source_id,folder_id,container_kind,canonical_uri,display_title,raw_name,hero_thumb_id,updated_at,taxonomy_version)
         VALUES(?1,?2,?3,'single_file',?4,?5,?5,?6,0,?7)",params![m.id,source,m.folder,uri,m.title,m.thumb,TAXONOMY_RULES_VERSION])?;
     c.execute("INSERT INTO files(id,model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id,triangle_count,bbox_x_mm,bbox_y_mm,bbox_z_mm)
@@ -120,18 +125,24 @@ fn summary(f: &Fixture, folder: i64) -> Value {
 }
 
 #[test]
-fn hero_priority_is_deterministic_and_adapts_as_candidates_disappear() {
+fn folder_hero_uses_representative_names_across_origins_and_adapts_as_candidates_disappear() {
     let f = Fixture::new();
     f.db.with_writer(|c| {
         folder(c, f.source, 1, None, "Priority", true)?;
         for (id, origin, title, filename, triangles) in [
             (1, "wgpu_render", "A micro", "bit.stl", Some(1999)),
             (2, "wgpu_render", "B rich", "body.stl", Some(2000)),
-            (3, "lys_preview", "C Lychee", "body.lys", None),
-            (4, "3mf_plate", "D Plate", "body.3mf", None),
-            (5, "creator_image", "E creator", "beauty.png", None),
+            (3, "lys_preview", "C Lychee", "Lychee.lys", None),
+            (4, "3mf_plate", "D Plate", "Plate Complete.3mf", None),
+            (
+                5,
+                "creator_image",
+                "E creator",
+                "Creator Complete.png",
+                None,
+            ),
             (6, "creator_image", "A ignored", "studio-BANNER.png", None),
-            (7, "creator_image", "e CREATOR", "render.png", None),
+            (7, "creator_image", "F creator", "Creator render.png", None),
         ] {
             thumb(c, id, origin, "unused")?;
             model(
@@ -152,12 +163,12 @@ fn hero_priority_is_deterministic_and_adapts_as_candidates_disappear() {
     })
     .unwrap();
     for (hero, mosaic) in [
-        (Some(5), vec![7, 4, 3]),
-        (Some(7), vec![4, 3, 2]),
-        (Some(4), vec![3, 2, 1]),
-        (Some(3), vec![2, 1]),
-        (Some(2), vec![1]),
-        (Some(1), vec![]),
+        (Some(4), vec![5, 3, 7]),
+        (Some(5), vec![3, 7, 1]),
+        (Some(3), vec![7, 1, 2]),
+        (Some(7), vec![1, 2]),
+        (Some(1), vec![2]),
+        (Some(2), vec![]),
         (None, vec![]),
     ] {
         refresh(&f);
@@ -190,6 +201,72 @@ fn hero_priority_is_deterministic_and_adapts_as_candidates_disappear() {
 }
 
 #[test]
+fn canonical_folder_ties_ignore_model_and_thumbnail_id_order() {
+    for swapped in [false, true] {
+        let f = Fixture::new();
+        let (alpha, zeta) = if swapped { (20, 10) } else { (10, 20) };
+        f.db.with_writer(|c| {
+            folder(c, f.source, 1, None, "Shelf", true)?;
+            let mut candidates = [(zeta, "Zeta"), (alpha, "Alpha")];
+            candidates.sort_unstable_by_key(|(id, _)| *id);
+            for (id, title) in candidates {
+                thumb(c, id, "wgpu_render", title)?;
+            }
+            for (id, title) in [(zeta, "Zeta"), (alpha, "Alpha")] {
+                model(
+                    c,
+                    f.source,
+                    Model {
+                        id,
+                        folder: 1,
+                        title,
+                        filename: "Complete.stl",
+                        thumb: Some(id),
+                        triangles: Some(1),
+                        storage: "local_resident",
+                    },
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        refresh(&f);
+        let card = &cards(&f, None)["Shelf"];
+        assert_eq!(card.hero_thumbnail.as_ref().map(|t| t.id), Some(alpha));
+        assert_eq!(
+            card.scrub_items
+                .iter()
+                .map(|s| s.display_title.as_str())
+                .collect::<Vec<_>>(),
+            ["Alpha", "Zeta"]
+        );
+    }
+}
+
+#[test]
+fn orphan_guide_and_bad_asset_do_not_block_child_hero() {
+    let f = Fixture::new();
+    f.db.with_writer(|c| {
+        folder(c,f.source,1,None,"Knight",true)?;
+        folder(c,f.source,2,Some(1),"Knight/Child",true)?;
+        for (id, name) in [(31,"Knight Guide.png"),(32,"Knight Complete.png")] {
+            thumb(c,id,"creator_image",name)?;
+            c.execute("INSERT INTO files(id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes,thumb_id)
+              VALUES(?1,?2,1,'fixture:///' || ?1,?3,?3,'png','local_resident',1,?1)",params![id,f.source,name])?;
+        }
+        c.execute("INSERT INTO thumbnail_analysis VALUES(32,1,'invalid',NULL,NULL)",[])?;
+        thumb(c,33,"wgpu_render","child")?;
+        model(c,f.source,Model{id:33,folder:2,title:"Knight",filename:"Knight Whole.stl",thumb:Some(33),triangles:Some(1),storage:"local_resident"})?;
+        Ok(())
+    }).unwrap();
+    refresh(&f);
+    let card = &cards(&f, None)["Knight"];
+    assert_eq!(card.hero_thumbnail.as_ref().map(|t| t.id), Some(33));
+    assert_eq!(card.scrub_items.len(), 1);
+    assert!(card.mosaic_thumbnails.is_empty());
+}
+
+#[test]
 fn orphan_release_poster_competes_by_rank_without_entering_model_scrub() {
     let f = Fixture::new();
     f.db.with_writer(|c| {
@@ -211,9 +288,9 @@ fn orphan_release_poster_competes_by_rank_without_entering_model_scrub() {
         Ok(())
     }).unwrap();
     for (hero, mosaic) in [
-        (90, vec![12, 14, 13]),
-        (91, vec![12, 14, 13]),
-        (12, vec![14, 13, 11]),
+        (90, vec![14, 13, 12]),
+        (91, vec![14, 13, 12]),
+        (14, vec![13, 12, 11]),
     ] {
         refresh(&f);
         let card = &cards(&f, None)["Release"];
@@ -230,7 +307,7 @@ fn orphan_release_poster_competes_by_rank_without_entering_model_scrub() {
                 .iter()
                 .map(|s| s.model_id)
                 .collect::<Vec<_>>(),
-            [12, 14, 15, 13, 11]
+            [14, 13, 15, 12, 11]
         );
         if hero >= 90 {
             f.db.with_writer(|c| {
@@ -377,7 +454,7 @@ fn recursive_sampling_round_robins_visible_children_and_aggregates_badges() {
         thumb(c,24,"creator_image","unused")?;
         c.execute_batch("UPDATE models SET hero_thumb_id=NULL WHERE id IN (1,2);
             UPDATE models SET hero_thumb_id=24 WHERE id=4;
-            UPDATE files SET thumb_id=24 WHERE id=4;
+            UPDATE files SET thumb_id=24,filename='zeta Complete.stl' WHERE id=4;
             INSERT INTO files(model_id,source_id,folder_id,parent_archive_id,uri,rel_path,filename,ext,storage_state,size_bytes)
             SELECT model_id,source_id,folder_id,id,uri||'/member','entry.stl','entry.stl','stl','zip_entry',0
             FROM files WHERE id IN (21,23);")?;

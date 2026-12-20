@@ -6,7 +6,7 @@ use meshcatalog_core::{
     scanner::attr_guard::OsMetadataInspector,
     thumbs::{read_cached_thumbnail, ThumbnailId},
 };
-use tauri::{http, Manager, Runtime};
+use tauri::{http, AppHandle, Manager, Runtime};
 use tokio::sync::Semaphore;
 
 #[derive(Clone)]
@@ -26,8 +26,11 @@ impl ThumbnailCache {
     }
 }
 
-pub(crate) fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
-    builder.register_asynchronous_uri_scheme_protocol("mcthumb", |ctx, request, responder| {
+pub(crate) fn register<R: Runtime>(
+    builder: tauri::Builder<R>,
+    confirm: fn(&AppHandle<R>, ThumbnailId),
+) -> tauri::Builder<R> {
+    builder.register_asynchronous_uri_scheme_protocol("mcthumb", move |ctx, request, responder| {
         let Some(id) = request_id(&request) else {
             responder.respond(response(Err(IpcError::InvalidPath)));
             return;
@@ -37,11 +40,12 @@ pub(crate) fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             return;
         };
         let cache = cache.inner().clone();
+        let app = ctx.app_handle().clone();
         tauri::async_runtime::spawn(async move {
             let result = match cache.readers.clone().acquire_owned().await {
                 Ok(permit) => tauri::async_runtime::spawn_blocking(move || {
                     let _permit = permit;
-                    read_cached_thumbnail(&cache.db, &cache.root, id, &OsMetadataInspector)
+                    read_and_confirm(&cache, id, |id| confirm(&app, id))
                 })
                 .await
                 .unwrap_or(Err(IpcError::InternalError)),
@@ -50,6 +54,28 @@ pub(crate) fn register<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder
             responder.respond(response(result));
         });
     })
+}
+
+pub(crate) fn read_and_confirm(
+    cache: &ThumbnailCache,
+    id: ThumbnailId,
+    confirm: impl FnOnce(ThumbnailId),
+) -> Result<Vec<u8>, IpcError> {
+    let result = read_cached_thumbnail(&cache.db, &cache.root, id, &OsMetadataInspector);
+    if result.as_ref().is_err_and(should_confirm) {
+        confirm(id);
+    }
+    result
+}
+
+fn should_confirm(error: &IpcError) -> bool {
+    matches!(
+        error,
+        IpcError::FileNotFound
+            | IpcError::CorruptMeshOrAsset
+            | IpcError::CloudPlaceholderBlocked
+            | IpcError::SourceUnavailable
+    )
 }
 
 fn request_id(request: &http::Request<Vec<u8>>) -> Option<ThumbnailId> {

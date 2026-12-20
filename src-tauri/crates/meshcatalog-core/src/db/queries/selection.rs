@@ -465,8 +465,8 @@ impl<'a> Selection<'a> {
 
     fn items_statement(&self, facets: &[ActiveFacet]) -> (Statement, String) {
         let (columns, joins, name) = match self.view {
-            ViewMode::Models => (MODEL_COLUMNS, "LEFT JOIN thumbnails t ON t.id=i.hero_thumb_id", "i.display_title"),
-            ViewMode::Files => (FILE_COLUMNS, "LEFT JOIN files p ON p.id=i.parent_archive_id AND p.source_id=i.source_id LEFT JOIN thumbnails t ON t.id=i.thumb_id", "i.filename"),
+            ViewMode::Models => (MODEL_COLUMNS, "LEFT JOIN ready_thumbnails t ON t.id=i.hero_thumb_id", "i.display_title"),
+            ViewMode::Files => (FILE_COLUMNS, "LEFT JOIN files p ON p.id=i.parent_archive_id AND p.source_id=i.source_id LEFT JOIN ready_thumbnails t ON t.id=i.thumb_id", "i.filename"),
         };
         let ranked = !self.groups.is_empty();
         let (class, order) = if ranked {

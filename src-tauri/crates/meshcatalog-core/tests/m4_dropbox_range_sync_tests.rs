@@ -106,6 +106,38 @@ fn archive(members: &[(&str, &[u8], CompressionMethod)]) -> Vec<u8> {
     zip.finish().unwrap().into_inner()
 }
 
+#[test]
+fn remote_members_reach_integrity_checks_at_each_automatic_byte_boundary() {
+    let reader = sparse(archive(&[(
+        "member.dat",
+        b"short",
+        CompressionMethod::Stored,
+    )]));
+    let mut zip = RemoteZip::for_indexing(&reader);
+    let mut entries = zip.inspect().unwrap();
+    let entry = entries.first_mut().unwrap();
+    let before = reader.requests.lock().unwrap().len();
+    for limit in [32u64 << 20, 50u64 << 20, 100u64 << 20] {
+        for size in [limit - 1, limit, limit + 1] {
+            entry.size = size;
+            let error = zip.extract(entry, limit).unwrap_err();
+            if size > limit {
+                assert!(matches!(error, RemoteZipError::EntryTooLarge));
+            } else {
+                assert!(
+                    matches!(error, RemoteZipError::Asset(IpcError::CorruptMeshOrAsset)),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+    assert_eq!(
+        reader.requests.lock().unwrap().len(),
+        before,
+        "size probes must not download archive bodies"
+    );
+}
+
 fn eocd(bytes: &[u8]) -> usize {
     bytes.windows(4).rposition(|w| w == b"PK\x05\x06").unwrap()
 }
@@ -583,7 +615,7 @@ fn pass2_indexes_and_caches_remote_assets_without_downloading_meshes() {
         assert_eq!(count("SELECT count(*) FROM files WHERE filename IN ('Unsupported.zip','Encrypted.zip') AND model_id IS NOT NULL AND index_pass=2 AND preview_state='failed'"), 2);
         assert_eq!(count("SELECT count(*) FROM thumbnails WHERE origin IN ('creator_image','3mf_plate','lys_preview','dropbox_thumb')"), 4);
         assert_eq!(count("SELECT count(*) FROM file_references WHERE ref_path IN ('part.stl','second.obj')"), 3);
-        assert_eq!(count("SELECT count(*) FROM files f JOIN models m ON m.id=f.model_id JOIN thumbnails t ON t.id=m.hero_thumb_id WHERE f.filename='Plate.3mf' AND t.origin='dropbox_thumb'"), 1);
+        assert_eq!(count("SELECT count(*) FROM files f JOIN models m ON m.id=f.model_id JOIN thumbnails t ON t.id=m.hero_thumb_id WHERE f.filename='Plate.3mf' AND t.origin='3mf_plate'"), 1);
         assert_eq!(count("SELECT count(*) FROM folders f JOIN thumbnails t ON t.id=f.hero_thumb_id WHERE f.rel_path='PhotoOnly' AND t.origin='dropbox_thumb'"), 1);
         assert_eq!(count("SELECT count(*) FROM files WHERE filename='banner.png' AND thumb_id IS NOT NULL"), 0);
         Ok(())

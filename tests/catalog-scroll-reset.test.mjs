@@ -63,6 +63,10 @@ test('scroll resets on criteria change, never on refresh/pagination', async () =
   await until(() => scroll.textContent.includes('Titolo aggiornato'), 'Deep page displays the refreshed title');
   assert.equal($('[aria-label="Risultati del catalogo"]'), scroll, 'Refresh must not remount the viewport');
   assert.equal(scroll.scrollTop, position, 'Refresh must preserve scroll position');
+  const orphanRefresh = queries().length;
+  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [], previewOnly: true });
+  await until(() => queries().slice(orphanRefresh).some(q => q.folderId === 12 && q.offset === deepQuery.offset), 'Orphan-only preview batch also refreshes visible page');
+  assert.equal(scroll.scrollTop, position, 'Preview-only refresh keeps the scroll anchor');
   // Criteria change (view mode) must reset scroll to top (viewport remounts on new scope).
   button(document, 'Singoli File').click();
   await until(() => queries().at(-1)?.viewMode === 'files', 'View mode switched');

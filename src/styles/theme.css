@@ -204,12 +204,12 @@ h1 { margin: 7px 0 4px; font-size: 1.65rem; font-weight: 600; letter-spacing: -.
 .cloud-badge { color: var(--badge-cloud-text); background: var(--badge-cloud-background); font-size: .6875rem; padding: 2px 5px; }
 .card-title { margin-top: 13px; }
 .thumbnail { position: relative; display: block; aspect-ratio: 1; width: min(100%, 152px); margin: 0 auto 8px; overflow: hidden; border-radius: 4px; background: var(--studio-background) center / contain no-repeat; }
-.thumbnail[data-frames='4'] { background-size: 400% 100%; background-position-x: calc(var(--scrub-frame, 0) * 33.333333%); }
+.thumbnail[data-frames='4'] { background-size: 400% 100%; background-position-x: calc(var(--scrub-frame, var(--preferred-frame, 0)) * 33.333333%); }
 .folder-bento .thumbnail { width: 100%; height: 100%; margin: 0; }
-.folder-bento .thumbnail[data-frames='4'] { width: min(100cqw, 100cqh); height: auto; background-position: 0% 0%; }
+.folder-bento .thumbnail[data-frames='4'] { width: min(100cqw, 100cqh); height: auto; background-position-y: 0%; }
 .scrub-dots { position: absolute; inset: auto 0 5px; display: flex; justify-content: center; gap: 4px; pointer-events: none; }
 .scrub-dots i { width: 5px; height: 5px; border-radius: 50%; background: var(--muted); }
-.scrub-dots::after { content: ''; position: absolute; left: calc(50% - 16px + var(--scrub-frame, 0) * 9px); width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+.scrub-dots::after { content: ''; position: absolute; left: calc(50% - 16px + var(--scrub-frame, var(--preferred-frame, 0)) * 9px); width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
 .empty-catalog { margin: auto; padding: 32px; max-width: 420px; text-align: center; }
 .empty-catalog > .icon { width: 42px; height: 42px; color: var(--accent); }
 .empty-catalog h2 { margin: 10px 0 5px; font-size: 1.25rem; }

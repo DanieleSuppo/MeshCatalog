@@ -316,6 +316,100 @@ fn opt_in_renders_one_uncovered_mesh_per_model_and_persists_only_sprites() {
 }
 
 #[test]
+fn loose_dropbox_automatic_byte_limits_are_inclusive_at_the_network_port() {
+    let f = Fixture::new();
+    let mut entries = Vec::new();
+    for (ext, limit) in [
+        ("png", 50u64 << 20),
+        ("lyt", 32u64 << 20),
+        ("stl", 100u64 << 20),
+    ] {
+        for (i, size) in [limit - 1, limit, limit + 1].into_iter().enumerate() {
+            entries.push(file(
+                &format!("/Remote/{ext}-{i}.{ext}"),
+                size,
+                Some(&format!("{ext}{i}")),
+            ));
+        }
+    }
+    f.client.downloads.lock().unwrap().extend([
+        ("/Remote/lyt-0.lyt".into(), b"{}".to_vec()),
+        ("/Remote/lyt-1.lyt".into(), b"{}".to_vec()),
+        ("rev:r1".into(), Vec::new()),
+    ]);
+    f.inventory(f.source, entries);
+    f.metadata();
+    let calls = f.client.calls.lock().unwrap();
+    let thumbnails = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::Thumbnails(paths) => Some(paths),
+            _ => None,
+        })
+        .flatten()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(thumbnails, ["/Remote/png-0.png", "/Remote/png-1.png"]);
+    let downloads = calls
+        .iter()
+        .filter_map(|call| match call {
+            Call::Download(path) => Some(path.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(downloads, ["/Remote/lyt-0.lyt", "/Remote/lyt-1.lyt"]);
+    drop(calls);
+    f.client.calls.lock().unwrap().clear();
+    // Transfer failure is expected: the fake supplies no giant body.
+    render_cloud(&f, &AtomicBool::new(true), &mut Sink::default());
+    f.db.with_reader(|c| {
+        assert_eq!(c.query_row("SELECT count(*) FROM files WHERE filename='stl-2.stl' AND geometry_state='skipped_size'",[],|r|r.get::<_,i64>(0))?,1);
+        assert_eq!(c.query_row("SELECT count(*) FROM files WHERE filename IN ('stl-0.stl','stl-1.stl') AND cloud_geometry_selected=1",[],|r|r.get::<_,i64>(0))?,2);
+        Ok(())
+    }).unwrap();
+}
+
+#[test]
+fn cloud_eligibility_does_not_depend_on_the_selected_or_cached_cover() {
+    let f = Fixture::new();
+    let zip = f.zip(
+        "/Remote/Pack.zip",
+        &[("main.stl", STL), ("service.stl", &[0; 512])],
+        "gate",
+    );
+    f.inventory(f.source, vec![zip]);
+    f.metadata();
+    for (name, ext, state) in [
+        ("Guide.png", "png", "not_applicable"),
+        ("Embedded.3mf", "3mf", "extracted"),
+        ("Unknown.3mf", "3mf", "failed"),
+        ("TooBig.lys", "lys", "skipped"),
+    ] {
+        f.db.with_writer(|c| {
+            c.execute("INSERT INTO files(model_id,source_id,folder_id,uri,rel_path,filename,ext,storage_state,size_bytes,dropbox_rev,index_pass,preview_state,geometry_state)
+                SELECT id,source_id,folder_id,'fixture://' || ?1,?1,?1,?2,'dropbox_remote',1,'r1',2,?3,'not_applicable' FROM models",rusqlite::params![name,ext,state])?;
+            Ok(())
+        }).unwrap();
+        f.client.calls.lock().unwrap().clear();
+        assert!(
+            f.db.sources_with_pending_cloud_render().unwrap().is_empty(),
+            "{name}"
+        );
+        render_cloud(&f, &AtomicBool::new(true), &mut Sink::default());
+        assert!(f.client.calls.lock().unwrap().is_empty(), "{name}");
+        f.db.with_writer(|c| {
+            c.execute("DELETE FROM files WHERE filename=?1", [name])?;
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(
+        f.db.sources_with_pending_cloud_render().unwrap(),
+        [f.source]
+    );
+}
+
+#[test]
 fn pass3_persists_distinct_archive_member_notices_alongside_pass2_notices() {
     let f = Fixture::new();
     let pieces: &[(&str, &[u8])] = &[("parts/body.stl", b"broken")];

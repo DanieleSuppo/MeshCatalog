@@ -2,6 +2,7 @@
 
 mod dropbox;
 mod graphics;
+mod preview_refresh;
 pub use dropbox::{run_dropbox_pass1, run_dropbox_pass2, DROPBOX_INVENTORY_LABEL};
 use graphics::FlowControl;
 pub use graphics::{
@@ -9,6 +10,7 @@ pub use graphics::{
     PauseGate, DROPBOX_GEOMETRY_LABEL, TAXONOMY_LABEL,
 };
 use graphics::{run_taxonomy, TWO_PASS_TAXONOMY_LABEL};
+pub use preview_refresh::{run_preview_refresh, PreviewRefresh, PREVIEW_REFRESH_LABEL};
 
 use std::{collections::BTreeSet, fs, io::Seek, path::Path, thread};
 
@@ -35,7 +37,7 @@ use crate::{
         grouping::{group, Grouping},
         walker::{check_source_directory, walk_inventory, InventoryEntry, WalkCoverage},
     },
-    thumbs::{extractors::extract_preview, prune_orphan_cache},
+    thumbs::{extractors::extract_preview, prune_orphan_cache, ThumbnailLookup},
 };
 
 const BATCH_SIZE: usize = 500;
@@ -602,12 +604,13 @@ impl<S: PipelineSink> Inventory<'_, S> {
         let mut previews_written = false;
         while assets.peek().is_some() && control.wait() {
             let guard = self.db.lock_thumbnail_writes()?;
+            let mut lookup = ThumbnailLookup::new(self.db, cache);
             let started = std::time::Instant::now();
             while control.ready() && batch.len() < 25 && started.elapsed().as_millis() < 250 {
                 let Some((i, asset)) = assets.next() else {
                     break;
                 };
-                let preview = extract_preview(self.db, cache, root, &asset, inspector);
+                let preview = extract_preview(&mut lookup, root, &asset, inspector);
                 if let Err(CheckedReadError::Other(err)) = &preview {
                     let path = archive_notice_path(&asset).unwrap_or_else(|| {
                         root.join(&asset.local_path).to_string_lossy().into_owned()
@@ -628,11 +631,19 @@ impl<S: PipelineSink> Inventory<'_, S> {
                     batch.push((asset, preview.map_err(IpcError::from)));
                 }
             }
-            if !batch.is_empty() {
-                let event = write_previews(self.db, self.source_id, &batch)?;
+            let committed = if batch.is_empty() {
+                Ok(Vec::new())
+            } else {
                 previews_written = true;
+                let events = write_previews(self.db, self.source_id, &batch);
                 batch.clear();
-                drop(guard);
+                events
+            };
+            drop(guard);
+            for event in lookup.events {
+                self.sink.batch_updated(event);
+            }
+            for event in committed? {
                 self.sink.batch_updated(event);
             }
         }
@@ -650,6 +661,7 @@ impl<S: PipelineSink> Inventory<'_, S> {
             source_id: self.source_id,
             updated_model_ids: Vec::new(),
             updated_folder_ids: folders,
+            preview_only: false,
         });
         Ok(())
     }

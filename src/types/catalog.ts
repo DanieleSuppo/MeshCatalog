@@ -112,6 +112,7 @@ export interface ThumbnailDto {
   frameCount: 1 | 4;
   width: number;
   height: number;
+  preferredFrame?: number | null;
 }
 
 export interface GeometryMetricsDto {
@@ -261,6 +262,7 @@ export interface IndexerBatchUpdatedEvent {
   sourceId: number;
   updatedFolderIds: number[];
   updatedModelIds: number[];
+  previewOnly?: true;
 }
 
 export interface IndexerErrorEvent {

@@ -180,7 +180,8 @@ function assertThumb(el, id) {
   if (id % 2) {
     const style = window.getComputedStyle(el);
     assert.equal(style.backgroundSize, '400% 100%');
-    assert.equal(style.backgroundPosition, '0% 0%');
+    assert.equal(el.style.getPropertyValue('--preferred-frame'), '0');
+    assert.equal(el.style.getPropertyValue('--scrub-frame'), '');
   }
 }
 async function pointer(target, event, clientX, pointerType = 'mouse') {

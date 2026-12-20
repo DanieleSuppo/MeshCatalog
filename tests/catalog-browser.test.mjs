@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { JSDOM } from 'jsdom';
 import { createSsrTestServer } from './fixtures/viteSsr.mjs';
-import { mockIPC } from '@tauri-apps/api/mocks';
+import { mockConvertFileSrc, mockIPC } from '@tauri-apps/api/mocks';
 import { emit } from '@tauri-apps/api/event';
 import { catalogFixture } from './fixtures/catalog.mjs';
 
 let server, dom, deferred, failNextPage = false;
 let affinityCalls = 0, affinityDeferred = null, directAppeared = false;
+let deepOrphanThumb = 810;
 const affinityRequests = () => calls.filter(([cmd, args]) => cmd === 'search_catalog' && args.requestAffinity);
 const ordinaryCalls = () => calls.filter(([cmd, args]) => cmd === 'search_catalog' && !args.requestAffinity);
 const calls = [];
@@ -50,8 +51,15 @@ before(async () => {
     if (cmd === 'search_catalog' && args.query.offset > 0 && failNextPage) {
       failNextPage = false; throw { code: 'DATABASE_ERROR', message: 'Pagina temporaneamente non disponibile' };
     }
-    return catalogFixture(cmd, args);
+    const result = catalogFixture(cmd, args);
+    if (cmd === 'search_catalog' && args.requestAffinity && args.query.viewMode === 'files' && args.query.offset === 96) {
+      const orphan = result.affinity.items[0];
+      orphan.thumbnail = { id: deepOrphanThumb, origin: 'creator_image', frameCount: 1, width: 256, height: 256 };
+      if (deepOrphanThumb !== 810) result.affinity.items.splice(0, 2, result.affinity.items[1], orphan);
+    }
+    return result;
   }, { shouldMockEvents: true });
+  mockConvertFileSrc('windows');
   server = await createSsrTestServer();
   await server.ssrLoadModule('/src/main.tsx');
 });
@@ -215,4 +223,24 @@ test('affinity is explicit-only, separate, paginated, and retired when a direct 
   type(input, 'errore');
   await until(() => $('main').textContent.includes('Conteggi non disponibili'), 'Direct error state');
   assert.ok(![...document.querySelectorAll('button')].some(el => el.textContent.includes('Mostra affinità tematiche')), 'No affinity button on direct error');
+});
+
+test('orphan Inspector follows the refreshed affinity window by ID', async () => {
+  button(document, 'Singoli File').click();
+  type($('input[type="search"]'), 'drago');
+  (await until(() => [...document.querySelectorAll('button')].find(el => el.textContent.includes('Mostra affinità tematiche')), 'Explicit affinity request')).click();
+  const scroll = await until(() => $('[aria-label="Affinità tematiche"]'), 'Affinity viewport');
+  scroll.scrollTop = 48 * 300 + 100;
+  scroll.dispatchEvent(new window.Event('scroll'));
+  const card = await until(() => [...scroll.querySelectorAll('.item-card')].find(el => el.textContent.includes('Affinita_96.png')), 'Orphan on second affinity page');
+  card.click();
+  const showsThumb = id => $('#inspector .thumbnail')?.style.backgroundImage.includes(`/${id}`);
+  await until(() => showsThumb(810), 'Initial selected orphan preview');
+  const before = calls.length;
+  deepOrphanThumb = 811;
+  await emit('indexer://batch_updated', { sourceId: 1, updatedFolderIds: [], updatedModelIds: [], previewOnly: true });
+  await until(() => showsThumb(811), 'Refreshed page updates the orphan after reorder');
+  const searches = calls.slice(before).filter(([cmd]) => cmd === 'search_catalog');
+  assert.ok(searches.some(([, args]) => args.requestAffinity && args.query.offset === 96));
+  assert.ok(searches.every(([, { query }]) => query.limit === 96 && [0, 96].includes(query.offset)));
 });

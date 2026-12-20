@@ -433,12 +433,22 @@ pub(crate) fn write_remote_entry_preview(
     id: i64,
     ext: &str,
     preview: Result<Preview, IpcError>,
-) -> Result<(), IpcError> {
+) -> Result<Vec<IndexerBatchUpdatedEvent>, IpcError> {
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
-        write_preview(&tx, id, parent.model_id, ext, &preview)?;
+        let mut changes = ThumbnailChanges::default();
+        if parent.is_current(&tx)?
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE id=?1 AND parent_archive_id=?2)",
+                params![id, parent.id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            write_preview(&tx, &mut changes, id, parent.model_id, ext, &preview)?;
+        }
+        changes.refresh(&tx, false)?;
         tx.commit()?;
-        Ok(())
+        Ok(changes.into_events().collect())
     })
 }
 
@@ -446,20 +456,24 @@ pub(crate) fn finish_remote_archive(
     db: &Database,
     parent: &CatalogAsset,
     preview: Result<Preview, IpcError>,
-) -> Result<IndexerBatchUpdatedEvent, IpcError> {
+) -> Result<Vec<IndexerBatchUpdatedEvent>, IpcError> {
     db.with_writer(|conn| {
         let tx = conn.transaction()?;
-        if parent.ext == "zip" {
-            tx.execute("UPDATE files SET preview_state='skipped' WHERE parent_archive_id=?1 AND preview_state='pending'", [parent.id])?;
+        let mut changes = ThumbnailChanges::default();
+        let current=parent.is_current(&tx)?;
+        if current {
+            if parent.ext == "zip" {
+                tx.execute("UPDATE files SET preview_state='skipped' WHERE parent_archive_id=?1 AND preview_state='pending'", [parent.id])?;
+            }
+            write_preview(&tx, &mut changes, parent.id, parent.model_id, &parent.ext, &preview)?;
+            if let Some(model)=parent.model_id { refresh_hero(&tx,model)?; }
         }
-        write_preview(&tx, parent.id, parent.model_id, &parent.ext, &preview)?;
-        if let Some(model) = parent.model_id { refresh_hero(&tx, model)?; }
+        changes.refresh(&tx, false)?;
+        let event = changes.event(parent.source_id);
+        event.updated_model_ids.extend(parent.model_id.filter(|_| current));
+        event.preview_only = false;
         tx.commit()?;
-        Ok(IndexerBatchUpdatedEvent {
-            source_id: parent.source_id,
-            updated_model_ids: parent.model_id.into_iter().collect(),
-            updated_folder_ids: Vec::new(),
-        })
+        Ok(changes.into_events().collect())
     })
 }
 
@@ -493,7 +507,7 @@ fn upsert_file(
          ON CONFLICT(uri) DO UPDATE SET size_bytes=excluded.size_bytes,mtime_unix=excluded.mtime_unix,
              content_hash=excluded.content_hash,dropbox_rev=excluded.dropbox_rev,index_pass=1,
              preview_state=excluded.preview_state,geometry_state=excluded.geometry_state,
-             pass3_error=NULL,thumb_id=NULL,preview_rank=0,triangle_count=NULL,bbox_x_mm=NULL,bbox_y_mm=NULL,bbox_z_mm=NULL
+             cloud_geometry_selected=0,pass3_error=NULL,thumb_id=NULL,preview_rank=0,triangle_count=NULL,bbox_x_mm=NULL,bbox_y_mm=NULL,bbox_z_mm=NULL
          WHERE (files.size_bytes,files.content_hash) IS NOT (excluded.size_bytes,excluded.content_hash)
              OR (files.content_hash IS NULL AND files.dropbox_rev IS NOT excluded.dropbox_rev)
          RETURNING id,model_id",
@@ -521,8 +535,7 @@ fn upsert_file(
         if let Some(model) = model {
             tx.prepare_cached("DELETE FROM file_references WHERE file_id=?1")?
                 .execute([id])?;
-            tx.prepare_cached("UPDATE models SET taxonomy_version=0 WHERE id=?1")?
-                .execute([model])?;
+            invalidate_model(tx, model)?;
             refresh_hero(tx, model)?;
         }
     }
